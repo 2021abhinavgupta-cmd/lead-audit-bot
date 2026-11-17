@@ -56,7 +56,7 @@ def is_paused() -> bool:
 
 def domain_of(email: str) -> str:
     """Lower case domain of an address (display names allowed); "" if there is none."""
-    address = parseaddr(email or "")[1].strip()
+    address = parseaddr((email or "").strip())[1].strip()
     if "@" not in address:
         return ""
     return address.rsplit("@", 1)[1].strip().lower().rstrip(".")
@@ -67,7 +67,10 @@ def is_main_domain(domain: str) -> bool:
     d = (domain or "").strip().lower().rstrip(".")
     if not d:
         return False
-    return any(d == m or d.endswith("." + m) for m in config.MAIN_SENDING_DOMAINS)
+    # Re-normalised on every call, so a list set at runtime (empty, "@x.", " x ")
+    # can never turn the check off.
+    main = config.parse_main_sending_domains(config.MAIN_SENDING_DOMAINS)
+    return any(d == m or d.endswith("." + m) for m in main)
 
 
 def unpause_blockers() -> list[str]:

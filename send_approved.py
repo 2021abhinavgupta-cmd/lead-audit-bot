@@ -3,6 +3,7 @@ import os
 import sys
 
 from emailer import get_sender
+from emailer import send_guard
 from storage.sheets import SheetsStorage
 from analyzer.visuals import generate_audit_screenshot
 
@@ -10,7 +11,11 @@ async def send_approved_emails():
     """
     Finds all leads in Google Sheets with Status="approved",
     sends the drafted email via SES, and marks them as "emailed".
+    Does nothing (no Sheets read, no screenshots) while sending is paused.
     """
+    if send_guard.is_paused():
+        print("[SendApproved] Sending is paused; nothing to do.")
+        return
     try:
         ses = get_sender()
         sheets = SheetsStorage()

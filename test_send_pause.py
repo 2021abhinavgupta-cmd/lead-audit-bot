@@ -186,10 +186,106 @@ def test_base_sender_refuses_a_main_domain_from_when_unpaused(fresh_db):
     assert sender.transport_calls == []
 
 
-def test_send_followup_returns_false_while_paused(fresh_db):
+def test_send_followup_returns_false_while_paused(fresh_db, capsys):
     sender = _RecordingSender()
     assert sender.send_followup("x@y.com", "Subject", "Body", in_reply_to="<a@b>") is False
     assert sender.transport_calls == []
+    out = capsys.readouterr().out
+    assert "Follow-up refused" in out and send_guard.PAUSED_MESSAGE in out
+
+
+class _FlakySender(_RecordingSender):
+    """First transport attempt fails transiently; any later one would succeed."""
+
+    def _transport_send(self, msg, to_email):
+        self.transport_calls.append(to_email)
+        if len(self.transport_calls) == 1:
+            from emailer.base_sender import TransientSendError
+            raise TransientSendError("421 try again later")
+
+
+@pytest.fixture
+def unpaused_ready(fresh_db, monkeypatch):
+    monkeypatch.setattr(config, "OUTREACH_FROM_EMAIL", "k@outreach-example.com")
+    send_guard.set_paused(False)
+
+
+def _pause_during_retry_sleep(monkeypatch):
+    from emailer import base_sender as base_sender_module
+    sleeps = []
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        send_guard.set_paused(True)   # the operator pressed "Pause now"
+    monkeypatch.setattr(base_sender_module.time, "sleep", sleep)
+    return sleeps
+
+
+@pytest.mark.parametrize("method", ["send_email", "send_designed_email"])
+def test_pause_during_the_retry_wait_stops_the_retry(unpaused_ready, monkeypatch, method):
+    sleeps = _pause_during_retry_sleep(monkeypatch)
+    sender = _FlakySender()
+    args = ("x@y.com", "Subject", "Body") if method == "send_email" else (
+        "x@y.com", "Subject", "Text", "<p>Html</p>", [])
+    with pytest.raises(SendRefused) as exc:
+        getattr(sender, method)(*args)
+    assert exc.value.code == "sending_paused"
+    assert sleeps and sender.transport_calls == ["x@y.com"]   # no second attempt
+
+
+def test_pause_during_the_followup_retry_wait_stops_the_retry(unpaused_ready, monkeypatch, capsys):
+    _pause_during_retry_sleep(monkeypatch)
+    sender = _FlakySender()
+    assert sender.send_followup("x@y.com", "Subject", "Body") is False
+    assert sender.transport_calls == ["x@y.com"]
+    assert send_guard.PAUSED_MESSAGE in capsys.readouterr().out
+
+
+def test_an_unpaused_retry_still_happens(unpaused_ready, monkeypatch):
+    from emailer import base_sender as base_sender_module
+    monkeypatch.setattr(base_sender_module.time, "sleep", lambda s: None)
+    sender = _FlakySender()
+    assert sender.send_email("x@y.com", "Subject", "Body")
+    assert sender.transport_calls == ["x@y.com", "x@y.com"]
+
+
+@pytest.mark.parametrize("value", ["", "false", "0 ", "1", "no", "paused"])
+def test_any_pause_value_other_than_0_means_paused(fresh_db, value):
+    db.set_setting("sending_paused", value)
+    assert send_guard.is_paused() is True
+
+
+@pytest.mark.parametrize("sender", ["k@mmga.agency.", " k@MMGA.agency. ", "Kshitij <k@mail.mmga.agency.>"])
+def test_main_domain_sender_with_trailing_dot_or_space_refused(unpaused_ready, sender):
+    with pytest.raises(SendRefused) as exc:
+        send_guard.check(sender, "x@y.com")
+    assert exc.value.code == "main_domain_sender"
+
+
+# ---- MAIN_SENDING_DOMAINS can never fail open ----------------------------------
+
+@pytest.mark.parametrize("raw,expected", [
+    ("", ["mmga.agency"]),
+    (" , ,", ["mmga.agency"]),
+    ("@MMGA.agency.", ["mmga.agency"]),
+    (" mmga.agency ,", ["mmga.agency"]),
+    ("mmga.agency, Other.COM", ["mmga.agency", "other.com"]),
+])
+def test_parse_main_sending_domains(raw, expected):
+    assert config.parse_main_sending_domains(raw) == expected
+
+
+@pytest.mark.parametrize("configured", [[], [""], ["@MMGA.agency."], [" mmga.agency ", ""], None])
+def test_a_bad_main_domains_setting_still_blocks_the_main_domain(fresh_db, monkeypatch, configured):
+    monkeypatch.setattr(config, "MAIN_SENDING_DOMAINS", configured)
+    monkeypatch.setattr(config, "OUTREACH_FROM_EMAIL", "k@mmga.agency")
+    assert any("main domain" in p for p in send_guard.unpause_blockers())
+    with pytest.raises(SendRefused):
+        send_guard.set_paused(False)
+    db.set_setting("sending_paused", "0")   # even if someone forced it open
+    with pytest.raises(SendRefused) as exc:
+        send_guard.check("k@mmga.agency", "x@y.com")
+    assert exc.value.code == "main_domain_sender"
 
 
 # ---- routes ----------------------------------------------------------------
@@ -308,6 +404,48 @@ def test_a_refusal_after_the_claim_puts_the_import_lead_back(routes, monkeypatch
     assert lead["status"] == "approved" and not lead["sent_at"]
 
 
+def test_social_route_guards_the_senders_real_from(routes, monkeypatch):
+    client, _ = routes
+    monkeypatch.setattr(config, "OUTREACH_FROM_EMAIL", "k@outreach-example.com")
+    monkeypatch.setattr(config, "FROM_EMAIL", "k@outreach-example.com")
+    send_guard.set_paused(False)
+    main_domain_sender = _RecordingSender(from_email="k@mmga.agency")
+    monkeypatch.setattr(app_module, "get_sender", lambda: main_domain_sender)
+    seen = []
+    real_check = send_guard.check
+
+    def spy(from_email, to_email, **k):
+        seen.append(from_email)
+        return real_check(from_email, to_email, **k)
+    monkeypatch.setattr(send_guard, "check", spy)
+    r = client.post("/api/social/send", json={
+        "company": "Acme", "target": "jane@acme.com", "subject": "Your feed", "body": "Hello there",
+    })
+    assert r.status_code == 409, r.text
+    assert r.json()["detail"]["code"] == "main_domain_sender"
+    assert seen[0] == "k@mmga.agency"
+    assert main_domain_sender.transport_calls == []
+
+
+def test_followup_route_423_when_the_sender_refuses_after_the_route_guard(routes, monkeypatch):
+    client, sender = routes
+    db.log_email("Acme", "acme.com", "jane@acme.com", "k@outreach-example.com",
+                 "Hello", "Body", message_id="<orig2@x.com>")
+    history_id = db.get_email_history_by_message_id("<orig2@x.com>")["id"]
+    calls = {"n": 0}
+    real_check = send_guard.check
+
+    def pass_once_then_real(*a, **k):
+        calls["n"] += 1
+        return None if calls["n"] == 1 else real_check(*a, **k)
+    monkeypatch.setattr(send_guard, "check", pass_once_then_real)
+    r = client.post("/api/send-followup", json={
+        "history_id": history_id, "subject": "Re: Hello", "body": "Just following up",
+    })
+    _assert_paused(r)
+    assert sender.transport_calls == []
+
+
 # ---- scheduler, warm-up ------------------------------------------------------
 
 class _Recorder:
@@ -335,14 +473,51 @@ def test_run_batch_and_run_followups_do_nothing_while_paused(fresh_db, monkeypat
     assert ses.calls == []
 
 
-def test_warmup_send_refused_while_paused(fresh_db, monkeypatch):
+def _warmup_env(monkeypatch, sender):
     import warmup_send
-    sender = _RecordingSender()
-    monkeypatch.setattr(warmup_send, "_load_recipients", lambda: ["a@b.com", "c@d.com"])
+    sleeps, loaded = [], []
+    monkeypatch.setattr(warmup_send, "_load_recipients",
+                        lambda: loaded.append(1) or ["a@b.com", "c@d.com", "e@f.com"])
     monkeypatch.setattr(warmup_send, "get_sender", lambda: sender)
-    monkeypatch.setattr(warmup_send.time, "sleep", lambda s: None)
+    monkeypatch.setattr(warmup_send.time, "sleep", lambda s: sleeps.append(s))
+    return warmup_send, sleeps, loaded
+
+
+def test_warmup_send_refused_while_paused(fresh_db, monkeypatch, capsys):
+    sender = _RecordingSender()
+    warmup_send, sleeps, loaded = _warmup_env(monkeypatch, sender)
     warmup_send.run_warmup()
     assert sender.transport_calls == []
+    assert sleeps == [] and loaded == []
+    assert "paused" in capsys.readouterr().out.lower()
+
+
+def test_warmup_stops_at_the_first_refusal_without_sleeping(unpaused_ready, monkeypatch, capsys):
+    sender = _RecordingSender(from_email="k@mmga.agency")   # unpaused, but a main domain From
+    warmup_send, sleeps, _ = _warmup_env(monkeypatch, sender)
+    warmup_send.run_warmup()
+    assert sender.transport_calls == []
+    assert sleeps == []
+    out = capsys.readouterr().out
+    assert "main_domain_sender" in out
+    assert "c@d.com" not in out and "e@f.com" not in out   # stopped, not tried per recipient
+
+
+def test_send_approved_does_nothing_while_paused(fresh_db, monkeypatch, capsys):
+    import send_approved
+    touched = []
+
+    def record(name):
+        def f(*a, **k):
+            touched.append(name)
+            raise AssertionError(f"{name} must not run while paused")
+        return f
+    monkeypatch.setattr(send_approved, "get_sender", record("get_sender"))
+    monkeypatch.setattr(send_approved, "SheetsStorage", record("SheetsStorage"))
+    monkeypatch.setattr(send_approved, "generate_audit_screenshot", record("generate_audit_screenshot"))
+    asyncio.run(send_approved.send_approved_emails())
+    assert touched == []
+    assert "paused" in capsys.readouterr().out.lower()
 
 
 # ---- source checks ---------------------------------------------------------
@@ -367,5 +542,9 @@ def test_frontend_banner_rendered_on_every_view():
     banner_src = (ROOT / "frontend" / "src" / "SendingBanner.jsx").read_text(encoding="utf-8")
     assert "/api/sending/status" in banner_src
     assert "/api/sending/pause" in banner_src
-    assert re.search(r"disabled=\{[^}]*unpause_blockers\.length", banner_src)
+    assert "const blockers = status?.unpause_blockers || [];" in banner_src
+    assert re.search(r"disabled=\{[^}]*\bblockers\.length > 0", banner_src)
+    # a successful poll clears a stale error
+    load_body = banner_src[banner_src.index("const load = useCallback"):banner_src.index("useEffect(")]
+    assert "setError('')" in load_body
     assert "window.confirm" in banner_src

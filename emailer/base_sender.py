@@ -844,15 +844,21 @@ class BaseSender:
                 **({"extra_to": extras} if extras else {}),
                 **({"pdf_path": pdf_path, "pdf_name": pdf_name} if pdf_path else {}),
             ),
+            send_kind=send_kind,
         )
 
-    def _send_with_retry(self, to_email: str, build):
+    def _send_with_retry(self, to_email: str, build, send_kind: str = "first_touch"):
         """
         Shared first-touch send loop: build (fresh Message-ID per attempt),
         hand to the transport, retry a TransientSendError, re-raise anything
         else with the server's real error. Returns the Message-ID.
+
+        The guard is checked again before every retry, so "Pause now" pressed
+        during the retry wait stops the retry (raises send_guard.SendRefused).
         """
         for attempt in range(self._RETRIES + 1):
+            if attempt:
+                send_guard.check(self.from_email, to_email, kind=send_kind)
             message_id = make_msgid(domain=self._msgid_domain())
             msg = build(message_id)
             try:
@@ -885,7 +891,16 @@ class BaseSender:
             to_email,
             lambda message_id: self._build_designed_message(
                 to_email, subject, text_body, html_body, images, message_id),
+            send_kind=send_kind,
         )
+
+    def _followup_allowed(self, to_email: str) -> bool:
+        try:
+            send_guard.check(self.from_email, to_email, kind="followup")
+            return True
+        except send_guard.SendRefused as e:
+            print(f"[{self.provider_name}] Follow-up refused ({e.code}): {e.message}")
+            return False
 
     def send_followup(
         self, to_email: str, original_subject: str, body: str, in_reply_to: str = ""
@@ -900,12 +915,10 @@ class BaseSender:
         Unlike send_email this swallows every failure to False, matching the
         original SES behaviour — its only caller is main.py's batch runner,
         which has no error path to surface a raise into. A send_guard refusal
-        (paused, wrong From) is printed and returns False too.
+        (paused, wrong From) is printed and returns False too, including one
+        found when re-checking before a retry.
         """
-        try:
-            send_guard.check(self.from_email, to_email, kind="followup")
-        except send_guard.SendRefused as e:
-            print(f"[{self.provider_name}] Follow-up refused: {e.message}")
+        if not self._followup_allowed(to_email):
             return False
         if db.is_suppressed(to_email):
             print(f"Skipping follow-up to {to_email}: on the unsubscribe/suppression list")
@@ -916,6 +929,8 @@ class BaseSender:
             subject = f"Re: {subject}"
 
         for attempt in range(self._RETRIES + 1):
+            if attempt and not self._followup_allowed(to_email):
+                return False
             try:
                 msg = self._build_followup_message(to_email, subject, body, in_reply_to)
                 self._transport_send(msg, to_email)

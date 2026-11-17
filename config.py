@@ -140,8 +140,25 @@ DAILY_EMAIL_LIMIT = int(os.getenv("DAILY_EMAIL_LIMIT", "50"))
 
 # === Outreach sender (emailer/send_guard.py) ===
 # Domains cold outreach must never be sent from (the agency's own domain and
-# every subdomain of it). Comma separated.
-MAIN_SENDING_DOMAINS = [d.strip().lower() for d in os.getenv("MAIN_SENDING_DOMAINS", "mmga.agency").split(",") if d.strip()]
+# every subdomain of it). Comma separated. Never empty: a blank or malformed
+# value falls back to the default instead of silently allowing every domain.
+DEFAULT_MAIN_SENDING_DOMAINS = ("mmga.agency",)
+
+
+def parse_main_sending_domains(raw) -> list[str]:
+    """Normalise a comma separated string (or a list) of domains: trimmed,
+    lower case, no leading "@" or surrounding dots, no empties, no repeats.
+    An empty result falls back to DEFAULT_MAIN_SENDING_DOMAINS."""
+    items = raw.split(",") if isinstance(raw, str) else list(raw or [])
+    domains = []
+    for item in items:
+        d = str(item or "").strip().lower().strip(".").lstrip("@").strip().strip(".")
+        if d and d not in domains:
+            domains.append(d)
+    return domains or list(DEFAULT_MAIN_SENDING_DOMAINS)
+
+
+MAIN_SENDING_DOMAINS = parse_main_sending_domains(os.getenv("MAIN_SENDING_DOMAINS", "mmga.agency"))
 # The mailbox on the separate outreach domain. Empty -> sending stays paused.
 OUTREACH_FROM_EMAIL = (os.getenv("OUTREACH_FROM_EMAIL") or "").strip()
 # When on (the default), every send must come From the outreach domain and

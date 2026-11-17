@@ -18,6 +18,7 @@ import random
 import datetime
 
 from emailer import get_sender
+from emailer import send_guard
 
 _BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 # Checked in this order: the Railway persistent volume first (survives
@@ -96,7 +97,14 @@ def run_warmup():
     main.py's inter-send delay). A missing recipients file is allowed to
     raise here rather than being caught — scheduler.py's caller decides
     whether that should crash the whole scheduler or just skip today's run.
+
+    While sending is paused (emailer/send_guard.py) it returns at once, and a
+    guard refusal mid run stops the run instead of failing (and waiting
+    between) every remaining recipient.
     """
+    if send_guard.is_paused():
+        print("[Warmup] Sending is paused; nothing to do.")
+        return
     recipients = _load_recipients()
     ses = get_sender()
     for i, email in enumerate(recipients):
@@ -104,6 +112,9 @@ def run_warmup():
         try:
             message_id = ses.send_email(email, subject, body)
             print(f"[{i+1}/{len(recipients)}] Sent to {email} ({subject!r}): {message_id}")
+        except send_guard.SendRefused as e:
+            print(f"[Warmup] Stopped: send refused ({e.code}): {e.message}")
+            break
         except Exception as e:
             print(f"[{i+1}/{len(recipients)}] FAILED {email}: {e}")
 

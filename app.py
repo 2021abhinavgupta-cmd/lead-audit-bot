@@ -1984,6 +1984,10 @@ async def send_followup_route(
         raise HTTPException(status_code=500, detail=str(e))
 
     if not success:
+        # send_followup returns False for a guard refusal too (paused between
+        # the check above and the send, or during a retry wait). Ask the guard
+        # again so that case answers 423/409, not the suppression message.
+        await _guard_send(_sender_address(ses), to_email, "followup")
         raise HTTPException(status_code=400, detail="Send failed — recipient may be on the suppression list, or the transport rejected it. Check server logs.")
 
     await asyncio.to_thread(db.log_cost, "AWS SES", 0.0001, description=f"Follow-up to {to_email}")
@@ -2190,11 +2194,15 @@ async def social_send(
     """Real send for a social EMAIL draft only. Thin wrapper over the
     configured sender: no screenshot, no review_warnings gate, no staleness
     check (that machinery is website-draft specific)."""
-    # Outside the try below, which would turn the refusal into {"sent": false}.
-    await _guard_send(config.FROM_EMAIL or "", req.target, "social")
-    _enforce_presend_gate(req.target, req.subject, req.body)
     try:
         sender = get_sender()
+    except Exception as e:  # noqa: BLE001
+        return {"sent": False, "error": str(e)}
+    # The sender's real From, outside the try below, which would turn the
+    # refusal into {"sent": false}.
+    await _guard_send(_sender_address(sender), req.target, "social")
+    _enforce_presend_gate(req.target, req.subject, req.body)
+    try:
         message_id = await asyncio.to_thread(
             sender.send_email, req.target, req.subject, req.body
         )

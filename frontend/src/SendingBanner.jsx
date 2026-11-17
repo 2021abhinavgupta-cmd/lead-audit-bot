@@ -24,6 +24,7 @@ export default function SendingBanner() {
     try {
       const res = await axios.get(`${API_BASE}/api/sending/status`);
       setStatus(res.data);
+      setError('');
     } catch (err) {
       setError(errorText(err));
     }
@@ -45,8 +46,10 @@ export default function SendingBanner() {
       const res = await axios.post(`${API_BASE}/api/sending/pause`, { paused });
       setStatus(res.data);
     } catch (err) {
+      // Refresh first: a successful poll clears the error, which must not
+      // wipe the message for the action that just failed.
+      await load();
       setError(errorText(err));
-      load();
     } finally {
       setBusy(false);
     }
@@ -79,7 +82,7 @@ export default function SendingBanner() {
         <div style={{ display: 'flex', gap: 8 }}>
           <BannerButton
             label="Resume sending" icon={Play} busy={busy} onClick={() => setPaused(false)}
-            disabled={busy || !status || status.unpause_blockers.length > 0}
+            disabled={busy || !status || blockers.length > 0}
           />
           <BannerButton label="Pause now" icon={Pause} busy={busy} onClick={() => setPaused(true)} disabled={busy} />
         </div>
