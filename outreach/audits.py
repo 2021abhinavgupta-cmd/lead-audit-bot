@@ -353,10 +353,22 @@ def _shot_dir(lead_id: int) -> str:
     return folder
 
 
+def _matches_name(path: str, name: str) -> bool:
+    """True when the file's sha256 starts with the 16 hex digits of its name."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 16), b""):
+            digest.update(chunk)
+    return digest.hexdigest()[:16] == name.split(".", 1)[0]
+
+
 def migrate_legacy_screenshots() -> int:
     """Move screenshots the first version wrote under LEGACY_SHOTS_DIR/<id>/
     into SHOTS_DIR/<id>/ (the stored list holds bare file names, so nothing in
-    the database changes). Returns how many files moved. Safe to run often."""
+    the database changes). When the destination already exists it is kept
+    only if its sha256 prefix matches its name and its size matches the
+    source; otherwise the source replaces it. A file that fails is logged and
+    left for the next run. Returns how many files moved. Safe to run often."""
     legacy = os.path.realpath(LEGACY_SHOTS_DIR)
     if not os.path.isdir(legacy):
         return 0
@@ -365,18 +377,30 @@ def migrate_legacy_screenshots() -> int:
         src_dir = os.path.join(legacy, entry)
         if not entry.isdigit() or not os.path.isdir(src_dir):
             continue
-        dest_dir = _shot_dir(int(entry))
-        os.makedirs(dest_dir, exist_ok=True)
-        for name in os.listdir(src_dir):
+        try:
+            dest_dir = _shot_dir(int(entry))
+            os.makedirs(dest_dir, exist_ok=True)
+            names = os.listdir(src_dir)
+        except Exception as e:
+            print(f"[Outreach] screenshot migration skipped folder {entry}: {e}")
+            continue
+        for name in names:
             src = os.path.join(src_dir, name)
             if not _SHOT_NAME_RE.fullmatch(name) or not os.path.isfile(src):
                 continue
             dest = os.path.join(dest_dir, name)
-            if os.path.exists(dest):
-                os.remove(src)  # same name = same content (sha256 prefix)
-            else:
-                shutil.move(src, dest)
-                moved += 1
+            try:
+                if os.path.exists(dest) and _matches_name(dest, name) and \
+                        os.path.getsize(dest) == os.path.getsize(src):
+                    os.remove(src)  # the destination already holds this exact file
+                elif os.path.exists(dest):
+                    os.replace(src, dest)  # a damaged copy: the original wins
+                    moved += 1
+                else:
+                    shutil.move(src, dest)
+                    moved += 1
+            except Exception as e:  # one bad file never stops the rest; retried next start
+                print(f"[Outreach] screenshot migration failed for {entry}/{name}: {e}")
         try:
             os.rmdir(src_dir)
         except OSError:

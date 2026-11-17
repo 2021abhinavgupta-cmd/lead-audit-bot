@@ -245,15 +245,45 @@ def test_numbers_right_after_punctuation_are_checked(env, text, number):
 
 
 @pytest.mark.parametrize("word,value", [("three", 3), ("twice", 2), ("thrice", 3), ("dozen", 12),
-                                        ("twenty", 20), ("hundreds", 100), ("lakh", 100000), ("crore", 10000000)])
+                                        ("twenty", 20), ("hundreds", 100), ("lakh", 100000), ("crore", 10000000),
+                                        ("zero", 0), ("billion", 1_000_000_000), ("half", 0.5),
+                                        ("couple", 2), ("double", 2), ("triple", 3), ("threefold", 3),
+                                        ("tenfold", 10), ("Twofold", 2)])
 def test_number_words_need_a_recorded_number(env, word, value):
     lead_id = _lead()
     text = f"The page posted {word} in a month."
     problems = _problems_for(text, lead_id)
-    assert any(f"'{word}'" in x for x in problems), problems
+    assert any(f"'{word.lower()}'" in x for x in problems), problems
     numbers = {"followers": 12400, "other": [{"label": "count", "value": str(value)}]}
     assert _problems_for(text, lead_id, numbers) == []
     assert _problems_for("One thing stands out.", lead_id) == []
+
+
+def test_fold_needs_a_number_word_in_front():
+    assert rules.number_problems("The grid is a manifold of styles, like scaffold.", set()) == []
+
+
+@pytest.mark.parametrize("char", ["\N{BRAILLE PATTERN BLANK}", "\N{HANGUL FILLER}", "\N{HANGUL CHOSEONG FILLER}",
+                                  "\N{HANGUL JUNGSEONG FILLER}", "\N{HALFWIDTH HANGUL FILLER}",
+                                  "\N{COMBINING GRAPHEME JOINER}", "\N{VARIATION SELECTOR-1}",
+                                  "\N{VARIATION SELECTOR-16}", "\N{MONGOLIAN FREE VARIATION SELECTOR ONE}",
+                                  "\N{KHMER VOWEL INHERENT AQ}", "\N{TAG LATIN SMALL LETTER A}",
+                                  "\N{VARIATION SELECTOR-17}", "\U000E0FFF"])
+def test_default_ignorable_and_blank_lookalikes_are_hidden(env, char):
+    text = f"Bio{char}link"
+    assert rules.hidden_chars(text) == [f"U+{ord(char):04X}"]
+    assert rules.normalise(text) == "Biolink"
+    problems = _problems_for(f"The bio{char} link is old.", _lead())
+    assert any("hidden characters" in x for x in problems), problems
+    lead_id = _lead()
+    clean, _ = _validate(_payload(brand_observation=f"The bio{char} link is old."), lead_id)
+    assert clean is None
+
+
+def test_emoji_found_after_normalising():
+    assert rules.has_emoji("Next \N{HALFWIDTH RIGHTWARDS ARROW} here")
+    assert any("emoji" in p for p in rules.text_problems("Next \N{HALFWIDTH BLACK SQUARE} here",
+                                                         field="t", allowed=set()))
 
 
 @pytest.mark.parametrize("text", ["Reels\N{SUPERSCRIPT TWO} work.", "See \N{CIRCLED DIGIT ONE} below.",
@@ -645,6 +675,61 @@ def test_legacy_screenshots_are_moved_out_of_the_public_folder(env):
     assert audits.migrate_legacy_screenshots() == 0  # rerun is a no op
     r = _client().get(f"/api/outreach/leads/{lead_id}/audit/screenshots/{shot['file']}")
     assert r.status_code == 200 and r.content == PNG
+
+
+def _legacy_copy(lead_id: int, content: bytes) -> tuple[str, str]:
+    """Write a screenshot as the first version would have; (legacy path, name)."""
+    import hashlib
+    name = f"{hashlib.sha256(content).hexdigest()[:16]}.png"
+    legacy = os.path.join(audits.LEGACY_SHOTS_DIR, str(lead_id))
+    os.makedirs(legacy, exist_ok=True)
+    path = os.path.join(legacy, name)
+    with open(path, "wb") as fh:
+        fh.write(content)
+    return path, name
+
+
+def test_legacy_clash_with_a_good_destination_drops_the_source(env):
+    src, name = _legacy_copy(7, PNG)
+    dest_dir = os.path.join(audits.SHOTS_DIR, "7")
+    os.makedirs(dest_dir)
+    with open(os.path.join(dest_dir, name), "wb") as fh:
+        fh.write(PNG)
+    assert audits.migrate_legacy_screenshots() == 0
+    assert not os.path.exists(src)
+    with open(os.path.join(dest_dir, name), "rb") as fh:
+        assert fh.read() == PNG
+
+
+def test_legacy_clash_with_a_bad_destination_replaces_it(env):
+    src, name = _legacy_copy(7, PNG)
+    dest_dir = os.path.join(audits.SHOTS_DIR, "7")
+    os.makedirs(dest_dir)
+    with open(os.path.join(dest_dir, name), "wb") as fh:
+        fh.write(PNG[:20])  # truncated: its hash no longer matches its name
+    assert audits.migrate_legacy_screenshots() == 1
+    assert not os.path.exists(src)
+    with open(os.path.join(dest_dir, name), "rb") as fh:
+        assert fh.read() == PNG
+
+
+def test_legacy_migration_continues_past_a_file_that_fails(env, monkeypatch):
+    bad_src, bad_name = _legacy_copy(7, PNG)
+    _, good_name = _legacy_copy(7, _image("PNG", (1, 2, 3)))
+    real_move = audits.shutil.move
+
+    def move(src, dest):
+        if os.path.basename(src) == bad_name:
+            raise OSError("disk says no")
+        return real_move(src, dest)
+
+    monkeypatch.setattr(audits.shutil, "move", move)
+    assert audits.migrate_legacy_screenshots() == 1
+    assert os.path.exists(bad_src)  # left in place for the next run
+    assert os.path.exists(os.path.join(audits.SHOTS_DIR, "7", good_name))
+    monkeypatch.setattr(audits.shutil, "move", real_move)
+    assert audits.migrate_legacy_screenshots() == 1
+    assert os.path.exists(os.path.join(audits.SHOTS_DIR, "7", bad_name))
 
 
 def test_backup_copies_outreach_shots_and_skips_folders_in_screenshots(tmp_path):

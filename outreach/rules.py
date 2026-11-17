@@ -17,8 +17,8 @@ The rules (plan Global Constraints, owner decision D1):
     rupee sign);
   - no emoji or pictographs;
   - no number the auditor did not record, written in digits or in words
-    ("three", "twice", "lakh"). Numbers in the brand name or the Instagram
-    handle are fine.
+    ("three", "twice", "lakh", "half", "double", "threefold"). Numbers in
+    the brand name or the Instagram handle are fine.
 
 Every check runs on the normalised text (normalise(): hidden characters
 removed, NFKC, runs of whitespace as one space) and the phrase checks also on
@@ -98,9 +98,21 @@ NUMBER_WORDS = {
     "thirty": 30, "forty": 40, "fifty": 50, "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90,
     "hundred": 100, "hundreds": 100, "thousand": 1_000, "thousands": 1_000,
     "lakh": 100_000, "lakhs": 100_000, "crore": 10_000_000, "crores": 10_000_000,
-    "million": 1_000_000, "millions": 1_000_000,
+    "million": 1_000_000, "millions": 1_000_000, "billion": 1_000_000_000, "billions": 1_000_000_000,
+    "zero": 0, "half": 0.5, "couple": 2, "double": 2, "triple": 3,
     "twice": 2, "thrice": 3, "dozen": 12, "dozens": 12,
 }
+# "<number word>fold" ("threefold", "tenfold") counts as that number.
+_FOLD = "fold"
+
+
+def _number_word(word: str):
+    """The value of a number word (or "<number word>fold"), else None."""
+    word = word.lower()
+    value = NUMBER_WORDS.get(word)
+    if value is None and word.endswith(_FOLD):
+        value = NUMBER_WORDS.get(word[:-len(_FOLD)])
+    return value
 _WORD_RE = re.compile(r"[A-Za-z]+")
 
 _MONTHS = {
@@ -141,11 +153,34 @@ _CONFUSABLE_PAIRS = (
 _SKELETON = str.maketrans({pair[0]: pair[1] for pair in _CONFUSABLE_PAIRS})
 
 
+# Unicode Default_Ignorable_Code_Point (DerivedCoreProperties.txt; Python's
+# unicodedata does not expose it) plus characters that render as a blank but
+# are letters or symbols: U+2800 braille blank, the Hangul fillers (U+3164,
+# U+115F, U+1160, U+FFA0, already in the property) and U+034F.
+_IGNORABLE_RANGES = (
+    (0x00AD, 0x00AD), (0x034F, 0x034F), (0x061C, 0x061C), (0x115F, 0x1160), (0x17B4, 0x17B5),
+    (0x180B, 0x180F), (0x200B, 0x200F), (0x202A, 0x202E), (0x2060, 0x206F), (0x2800, 0x2800),
+    (0x3164, 0x3164), (0xFE00, 0xFE0F), (0xFEFF, 0xFEFF), (0xFFA0, 0xFFA0), (0xFFF0, 0xFFF8),
+    (0x1BCA0, 0x1BCA3), (0x1D173, 0x1D17A), (0xE0000, 0xE0FFF),
+)
+_IGNORABLE = frozenset(c for lo, hi in _IGNORABLE_RANGES for c in range(lo, hi + 1))
+
+
+def _is_hidden(c: str) -> bool:
+    return ord(c) in _IGNORABLE or unicodedata.category(c) == "Cf"
+
+
+def _strip_hidden(text: str) -> str:
+    return "".join(c for c in text if not _is_hidden(c))
+
+
 # ---------------------------------------------------------------- normalising
 
 def hidden_chars(text: str) -> list[str]:
-    """Format characters (category Cf) in the text, as U+XXXX codes."""
-    return sorted({f"U+{ord(c):04X}" for c in text or "" if unicodedata.category(c) == "Cf"})
+    """Hidden characters in the text (format characters, category Cf; Default
+    Ignorable code points such as variation selectors and the Hangul fillers;
+    the braille blank), as U+XXXX codes."""
+    return sorted({f"U+{ord(c):04X}" for c in text or "" if _is_hidden(c)})
 
 
 def odd_digits(text: str) -> list[str]:
@@ -156,10 +191,10 @@ def odd_digits(text: str) -> list[str]:
 
 
 def normalise(text: str) -> str:
-    """Hidden characters removed, NFKC, every run of whitespace (including no
+    """Hidden characters (hidden_chars) removed, NFKC, every run of whitespace (including no
     break spaces and newlines) as one space, trimmed."""
-    text = "".join(c for c in text or "" if unicodedata.category(c) != "Cf")
-    text = unicodedata.normalize("NFKC", text)
+    # Stripped before and after NFKC: NFKC maps U+FFA0 and U+3164 to U+1160.
+    text = _strip_hidden(unicodedata.normalize("NFKC", _strip_hidden(text or "")))
     return re.sub(r"\s+", " ", text).strip()
 
 
@@ -208,7 +243,9 @@ def pricing_hits(text: str) -> list[str]:
 
 
 def has_emoji(text: str) -> bool:
-    return bool(_EMOJI_RE.search(text or ""))
+    """An emoji or pictograph in the text as written or once normalised
+    (a halfwidth arrow becomes an arrow)."""
+    return bool(_EMOJI_RE.search(text or "")) or bool(_EMOJI_RE.search(normalise(text)))
 
 
 # ---------------------------------------------------------------- numbers
@@ -348,7 +385,7 @@ def number_problems(text: str, allowed: set[str]) -> list[str]:
         bad.add(value)
     words = set()
     for word in _WORD_RE.findall(plain):
-        value = NUMBER_WORDS.get(word.lower())
+        value = _number_word(word)
         if value is not None and str(value) not in allowed:
             words.add((word.lower(), value))
     out = [f"the number {n} was not recorded; add it to the recorded numbers or remove it"
