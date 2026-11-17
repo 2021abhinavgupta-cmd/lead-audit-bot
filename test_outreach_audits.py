@@ -2,11 +2,15 @@
 authenticated API, the copy rules they must pass, screenshots, and the long
 client PDF taking each finding's own why/fix text."""
 import base64
+import importlib.util
 import os
 import sqlite3
+from datetime import date, timedelta
+from io import BytesIO
 
 import pytest
 from fastapi.testclient import TestClient
+from PIL import Image
 
 import app as app_module
 import test_social_pdf
@@ -16,16 +20,26 @@ from reporting import social_pdf
 from storage import db
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
-PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
-JPEG = b"\xff\xd8\xff\xe0" + b"\x00" * 64
+TODAY = date.today()
+LAST_POST = TODAY - timedelta(days=35)
+
+
+def _image(fmt: str, color=(200, 30, 30), size=(8, 6), mode="RGB") -> bytes:
+    buf = BytesIO()
+    Image.new(mode, size, color if mode == "RGB" else 0).save(buf, format=fmt)
+    return buf.getvalue()
+
+
+PNG = _image("PNG")
+JPEG = _image("JPEG", (10, 120, 200))
 
 
 @pytest.fixture
 def env(monkeypatch, tmp_path):
     use_temp_db(monkeypatch, tmp_path)
-    shots = tmp_path / "screenshots"
-    shots.mkdir()
-    monkeypatch.setattr(audits, "SCREENSHOTS_DIR", str(shots))
+    shots = tmp_path / "outreach_shots"
+    monkeypatch.setattr(audits, "SHOTS_DIR", str(shots))
+    monkeypatch.setattr(audits, "LEGACY_SHOTS_DIR", str(tmp_path / "screenshots" / "outreach"))
     return shots
 
 
@@ -41,12 +55,12 @@ def _lead(**over) -> int:
 def _payload(**over) -> dict:
     p = {
         "auditor": "Claude",
-        "audited_on": "2026-11-17",
+        "audited_on": TODAY.isoformat(),
         "brand_observation": "The bio link still opens the Diwali gift page, and the contact line is cut off.",
         "stat_choice": "",
         "numbers": {
             "followers": 12400, "following": 310, "posts_count": 486, "posts_last_30_days": 2,
-            "median_likes": 85, "median_comments": 4, "last_post_date": "2026-10-13",
+            "median_likes": 85, "median_comments": 4, "last_post_date": LAST_POST.isoformat(),
             "other": [{"label": "days since last post", "value": "35"}],
         },
         "findings": [
@@ -75,6 +89,15 @@ def _finding(**over) -> dict:
 
 def _validate(payload, lead_id):
     return audits.validate_manual_audit(payload, lead=store.get_lead(lead_id))
+
+
+def _problems_for(text, lead_id, numbers=None, field="brand_observation"):
+    numbers = {"followers": 12400} if numbers is None else numbers
+    if field == "brand_observation":
+        p = _payload(numbers=numbers, brand_observation=text, findings=[_finding()])
+    else:
+        p = _payload(numbers=numbers, findings=[_finding(**{field: text})])
+    return _validate(p, lead_id)[1]
 
 
 # ---------------------------------------------------------------- migration
@@ -109,11 +132,11 @@ def test_valid_manual_audit_saves_and_is_effective(env):
     lead_id = _lead(auto_snapshot={"profile": {"analyzed": True, "followers": 9000, "activity_known": True,
                                                "posts_last_30_days": 9},
                                    "issues": [{"severity": "low", "label": "Thin or empty bio", "detail": "x"}]})
-    clean, problems = _validate(_payload(stat_choice="last_post"), lead_id)
+    clean, problems = _validate(_payload(stat_choice="last_post", source="manual"), lead_id)
     assert problems == []
     assert clean["source"] == "manual" and len(clean["findings"]) == 3
     assert clean["stat_choice"] == "last_post"
-    assert clean["numbers"]["followers"] == 12400 and clean["numbers"]["last_post_date"] == "2026-10-13"
+    assert clean["numbers"]["followers"] == 12400 and clean["numbers"]["last_post_date"] == LAST_POST.isoformat()
 
     # before the manual audit, the effective audit is the automatic snapshot
     before = audits.effective_audit(lead_id)
@@ -156,17 +179,18 @@ def test_auto_audit_is_stored_in_the_same_shape(env):
     assert audits.effective_audit(_lead(instagram_handle="other")) is None
 
 
-@pytest.mark.parametrize("dash", ["-", "‐", "‑", "‒", "–", "—", "―", "−"])
+DASH_CHARS = ["-", "\N{HYPHEN}", "\N{NON-BREAKING HYPHEN}", "\N{FIGURE DASH}", "\N{EN DASH}", "\N{EM DASH}",
+              "\N{HORIZONTAL BAR}", "\N{MINUS SIGN}", "\N{SOFT HYPHEN}", "\N{FULLWIDTH HYPHEN-MINUS}",
+              "\N{SMALL HYPHEN-MINUS}", "\N{TWO-EM DASH}", "\N{WAVE DASH}"]
+
+
+@pytest.mark.parametrize("dash", DASH_CHARS)
 @pytest.mark.parametrize("field", ["brand_observation", "label", "detail", "why", "fix"])
 def test_dash_anywhere_is_refused(env, dash, field):
     lead_id = _lead()
     text = f"The bio link {dash} still old"
-    if field == "brand_observation":
-        payload = _payload(brand_observation=text)
-    else:
-        payload = _payload(findings=[_finding(**{field: text})])
-    clean, problems = _validate(payload, lead_id)
-    assert problems and any("dash" in p for p in problems), problems
+    problems = _problems_for(text, lead_id, field=field)
+    assert any("dash" in p for p in problems), problems
     assert rules.has_dash(text)
 
 
@@ -185,14 +209,59 @@ def test_number_not_recorded_is_refused(env):
     assert _validate(p, lead_id)[1] == []
 
 
+def test_recorded_date_parts_do_not_unlock_bare_numbers(env):
+    lead_id = _lead()
+    numbers = {"followers": 12400, "last_post_date": "2026-03-05"}
+    problems = _problems_for("The page posts 3 times a week.", lead_id, numbers)
+    assert any("number 3 was not recorded" in x for x in problems), problems
+    assert any("number 5 " in x for x in _problems_for("It has 5 reels.", lead_id, numbers))
+    # the date written as a date is fine, and so is the year on its own
+    for text in ("The last post went up on 5 March.", "The last post went up on March 5th, 2026.",
+                 "The last post went up on 5/3/2026.", "The last post went up on 2026/03/05.",
+                 "The last post went up on 5 Mar 2026.", "Nothing new since 2026 began."):
+        assert _problems_for(text, lead_id, numbers) == [], text
+    # another date is not
+    assert _problems_for("The last post went up on 6 March.", lead_id, numbers)
+    assert "3" not in rules.allowed_numbers(numbers, brand="", handle="")
+    assert "5" not in rules.allowed_numbers(numbers, brand="", handle="")
+
+
 def test_recorded_numbers_pass_in_comma_and_k_forms(env):
     lead_id = _lead()
     for text in ("The page has 12,400 followers.", "The page has 12.4K followers.",
                  "The page has 12400 followers.", "The page has 12k followers."):
-        p = _payload(numbers={"followers": 12400}, brand_observation=text, findings=[_finding()])
-        assert _validate(p, lead_id)[1] == [], text
+        assert _problems_for(text, lead_id) == [], text
+    # an abbreviation is fine, the same rounded value written out is not
+    assert any("12000" in x for x in _problems_for("The page has 12,000 followers.", lead_id))
     assert rules.numbers_in("12,400 and 12.4K and 1,24,000 and 4.5") == {"12400", "124000", "4.5"}
     assert "12400" in rules.allowed_numbers({"followers": 12400}, brand="", handle="")
+
+
+@pytest.mark.parametrize("text,number", [("Prices start at rs.500 here.", "500"), ("Typical likes,40 a post.", "40"),
+                                         ("About 7.5 posts.", "7.5")])
+def test_numbers_right_after_punctuation_are_checked(env, text, number):
+    problems = _problems_for(text, _lead())
+    assert any(f"number {number} " in x for x in problems), problems
+
+
+@pytest.mark.parametrize("word,value", [("three", 3), ("twice", 2), ("thrice", 3), ("dozen", 12),
+                                        ("twenty", 20), ("hundreds", 100), ("lakh", 100000), ("crore", 10000000)])
+def test_number_words_need_a_recorded_number(env, word, value):
+    lead_id = _lead()
+    text = f"The page posted {word} in a month."
+    problems = _problems_for(text, lead_id)
+    assert any(f"'{word}'" in x for x in problems), problems
+    numbers = {"followers": 12400, "other": [{"label": "count", "value": str(value)}]}
+    assert _problems_for(text, lead_id, numbers) == []
+    assert _problems_for("One thing stands out.", lead_id) == []
+
+
+@pytest.mark.parametrize("text", ["Reels\N{SUPERSCRIPT TWO} work.", "See \N{CIRCLED DIGIT ONE} below.",
+                                  "Half \N{VULGAR FRACTION ONE HALF} done."])
+def test_unusual_digits_are_refused(env, text):
+    problems = _problems_for(text, _lead(), {"followers": 12400, "other": [{"label": "n", "value": "2"},
+                                                                          {"label": "n", "value": "1"}]})
+    assert any("unusual digit" in x for x in problems), problems
 
 
 def test_brand_and_handle_digits_are_allowed(env):
@@ -214,6 +283,45 @@ def test_benchmark_and_banned_phrases_refused(env, text):
     assert any("findings[1].fix" in x for x in problems), problems
 
 
+@pytest.mark.parametrize("text,expect", [
+    ("Reels get 3\N{NO-BREAK SPACE}x more reach", "claim"),
+    ("Reels get 3\nx more reach", "claim"),
+    ("Reels get 3  x more reach", "claim"),
+    ("We offer guar\N{ZERO WIDTH SPACE}anteed results", "hidden"),
+    ("We offer guar\N{ZERO WIDTH SPACE}anteed results", "claim"),
+    ("We offer guar\N{ZERO WIDTH NON-JOINER}antee", "hidden"),
+    ("We offer guar\N{ZERO WIDTH JOINER}antee", "hidden"),
+    ("We offer guar\N{WORD JOINER}antee", "hidden"),
+    ("Below the bench\N{SOFT HYPHEN}mark", "hidden"),
+    ("Text \N{RIGHT-TO-LEFT OVERRIDE}reversed", "hidden"),
+    ("Reels get \N{FULLWIDTH DIGIT THREE}\N{FULLWIDTH LATIN SMALL LETTER X} more reach", "claim"),
+    ("Reels get 3\N{CYRILLIC SMALL LETTER HA} more reach", "claim"),
+    ("Reels get 3\N{CYRILLIC SMALL LETTER HA} more reach", "mixes"),
+    ("A gu\N{CYRILLIC SMALL LETTER A}rantee", "mixes"),
+    ("A gu\N{CYRILLIC SMALL LETTER A}rantee", "claim"),
+    ("Clear R\N{GREEK CAPITAL LETTER OMICRON}I", "claim"),
+    ("Our \N{FULLWIDTH LATIN SMALL LETTER P}ricing", "pricing"),
+    ("Grid \N{BLACK RIGHT-POINTING TRIANGLE} here", "emoji"),
+    ("Arrow \N{RIGHTWARDS ARROW} here", "emoji"),
+    ("Clock \N{WATCH} here", "emoji"),
+    ("Square \N{BLACK SMALL SQUARE} here", "emoji"),
+    ("Bang \N{DOUBLE EXCLAMATION MARK} here", "emoji"),
+])
+def test_unicode_tricks_do_not_bypass_the_rules(env, text, expect):
+    problems = _problems_for(text, _lead(), {"followers": 3})
+    words = {"claim": "claim", "hidden": "hidden characters", "mixes": "mixes Cyrillic",
+             "pricing": "pricing", "emoji": "emoji"}
+    assert any(words[expect] in x for x in problems), problems
+
+
+def test_stored_text_is_the_normalised_text(env):
+    lead_id = _lead()
+    raw = "The bio\N{NO-BREAK SPACE}link   still\nopens the old page."
+    clean, problems = _validate(_payload(brand_observation=raw), lead_id)
+    assert problems == []
+    assert clean["brand_observation"] == "The bio link still opens the old page."
+
+
 def test_emoji_and_full_service_agency_refused(env):
     lead_id = _lead()
     _, problems = _validate(_payload(brand_observation="Lovely grid \U0001F600"), lead_id)
@@ -228,6 +336,10 @@ def test_observation_over_35_words_refused(env):
     assert _validate(_payload(brand_observation=ok), lead_id)[1] == []
     _, problems = _validate(_payload(brand_observation=ok + " more"), lead_id)
     assert any("35 words" in x for x in problems), problems
+    # whitespace tricks do not change the count
+    glued = "\N{NO-BREAK SPACE}".join(["word"] * 36)
+    _, problems = _validate(_payload(brand_observation=glued), lead_id)
+    assert any("36 words" in x for x in problems), problems
 
 
 def test_more_than_8_findings_refused(env):
@@ -252,8 +364,31 @@ def test_shape_problems_are_listed_not_raised(env):
     # a stat the recorded numbers cannot support, and a last post after the audit day
     _, problems = _validate(_payload(stat_choice="last_post", numbers={"followers": 5}), lead_id)
     assert any("stat_choice" in x for x in problems)
-    _, problems = _validate(_payload(stat_choice="", numbers={"last_post_date": "2026-12-01"}), lead_id)
+    future = (TODAY + timedelta(days=3)).isoformat()
+    _, problems = _validate(_payload(stat_choice="", numbers={"last_post_date": future}), lead_id)
     assert any("last_post_date" in x for x in problems)
+
+
+def test_future_audit_date_huge_numbers_and_misspelled_keys_refused(env):
+    lead_id = _lead()
+    _, problems = _validate(_payload(audited_on=(TODAY + timedelta(days=2)).isoformat()), lead_id)
+    assert any("audited_on" in x and "future" in x for x in problems), problems
+    _, problems = _validate(_payload(numbers={"followers": 10 ** 9 + 1}), lead_id)
+    assert any("followers" in x for x in problems), problems
+    assert _validate(_payload(numbers=dict(_payload()["numbers"], followers=10 ** 9)), lead_id)[1] == []
+    _, problems = _validate(_payload(brand_obsevation="typo"), lead_id)
+    assert any("brand_obsevation" in x for x in problems), problems
+    _, problems = _validate(_payload(numbers={"folowers": 5}), lead_id)
+    assert any("folowers" in x for x in problems), problems
+    _, problems = _validate(_payload(findings=[_finding(sevrity="low")]), lead_id)
+    assert any("sevrity" in x for x in problems), problems
+    _, problems = _validate(_payload(source="auto"), lead_id)
+    assert any("source" in x for x in problems), problems
+
+
+def test_hidden_only_text_is_empty(env):
+    _, problems = _validate(_payload(brand_observation="\N{ZERO WIDTH SPACE}\N{ZERO WIDTH SPACE}"), _lead())
+    assert any("brand_observation: empty" in x for x in problems), problems
 
 
 # ---------------------------------------------------------------- routes
@@ -294,18 +429,78 @@ def test_editing_audit_unqueues_lead(env):
     lead_id = _lead()
     store.update_lead(lead_id, status="queued", subject_1="Glow Co, one thing I noticed", body_1="Hi",
                       variant_1="outreach-d1-india", pdf_path="x.pdf", pdf_sha256="ab" * 32,
-                      queued_at="2026-11-17 10:00:00")
+                      queued_at="2026-11-17 10:00:00", batch_id=7)
     r = _client().put(f"/api/outreach/leads/{lead_id}/audit", json=_payload())
     assert r.status_code == 200 and r.json()["unqueued"] is True
     lead = store.get_lead(lead_id)
     assert lead["status"] == "ready"
     assert lead["subject_1"] is None and lead["body_1"] is None
     assert lead["pdf_path"] is None and lead["pdf_sha256"] is None
+    assert lead["batch_id"] is None and lead["queued_at"] is None
     # a lead already in its sequence is left alone
-    store.update_lead(lead_id, status="sent_1", subject_1="s", body_1="b")
+    store.update_lead(lead_id, status="sent_1", subject_1="s", body_1="b", batch_id=7)
     r = _client().put(f"/api/outreach/leads/{lead_id}/audit", json=_payload())
     assert r.status_code == 200 and r.json()["unqueued"] is False
-    assert store.get_lead(lead_id)["status"] == "sent_1" and store.get_lead(lead_id)["body_1"] == "b"
+    lead = store.get_lead(lead_id)
+    assert lead["status"] == "sent_1" and lead["body_1"] == "b" and lead["batch_id"] == 7
+
+
+def _route(path: str, method: str):
+    for route in app_module.app.routes:
+        if getattr(route, "path", None) == path and method in getattr(route, "methods", set()):
+            return route
+    raise AssertionError(f"no route {method} {path}")
+
+
+def test_audit_routes_are_rate_limited(env, monkeypatch):
+    wiring = {
+        ("PUT", "/api/outreach/leads/{lead_id}/audit"): app_module.OUTREACH_AUDIT_PUT_RATE_LIMIT,
+        ("GET", "/api/outreach/leads/{lead_id}/audit"): app_module.OUTREACH_AUDIT_GET_RATE_LIMIT,
+        ("POST", "/api/outreach/leads/{lead_id}/audit/screenshots"): app_module.OUTREACH_SHOT_POST_RATE_LIMIT,
+        ("GET", "/api/outreach/leads/{lead_id}/audit/screenshots/{name}"): app_module.OUTREACH_SHOT_GET_RATE_LIMIT,
+    }
+    for (method, path), limiter in wiring.items():
+        calls = [d.call for d in _route(path, method).dependant.dependencies]
+        assert limiter in calls and app_module.require_api_key in calls, (method, path)
+    # and it bites: 30 PUTs a minute per key (a fresh key gets a fresh bucket)
+    monkeypatch.setattr(app_module.config, "API_KEY", "rate-limit-test-key")
+    c = TestClient(app_module.app, raise_server_exceptions=False, headers={"X-API-Key": "rate-limit-test-key"})
+    codes = [c.put("/api/outreach/leads/99999/audit", json={}).status_code for _ in range(31)]
+    assert codes[:30] == [404] * 30 and codes[30] == 429
+
+
+def test_request_bodies_over_the_limit_get_413_before_reading(env):
+    c = _client()
+    lead_id = _lead()
+    big = b"x" * (app_module.BODY_LIMIT_DEFAULT + 1)
+    r = c.put(f"/api/outreach/leads/{lead_id}/audit", content=big, headers={"Content-Type": "application/json"})
+    assert r.status_code == 413 and r.json()["detail"]["code"] == "body_too_large"
+    # the screenshot upload may be bigger, up to its own limit
+    assert app_module.body_limit_for(f"/api/outreach/leads/{lead_id}/audit/screenshots") == 8 * 1024 * 1024
+    assert app_module.body_limit_for("/api/import/upload") == 16 * 1024 * 1024
+    r = c.post(f"/api/outreach/leads/{lead_id}/audit/screenshots", content=b"x" * (2 * 1024 * 1024),
+               headers={"Content-Type": "application/json"})
+    assert r.status_code == 422  # through the limit, refused as bad JSON
+    r = c.post(f"/api/outreach/leads/{lead_id}/audit/screenshots", content=b"x" * (8 * 1024 * 1024 + 1),
+               headers={"Content-Type": "application/json"})
+    assert r.status_code == 413
+
+    # no Content-Length (chunked): counted as it streams
+    def chunks(total, size=256 * 1024):
+        sent = 0
+        while sent < total:
+            n = min(size, total - sent)
+            sent += n
+            yield b" " * n
+
+    r = c.put(f"/api/outreach/leads/{lead_id}/audit", content=chunks(app_module.BODY_LIMIT_DEFAULT + 10),
+              headers={"Content-Type": "application/json"})
+    assert r.status_code == 413
+    import json as _json
+    small = _json.dumps(_payload()).encode()
+    r = c.put(f"/api/outreach/leads/{lead_id}/audit", content=iter([small[:50], small[50:]]),
+              headers={"Content-Type": "application/json"})
+    assert r.status_code == 200, r.text
 
 
 # ---------------------------------------------------------------- screenshots
@@ -323,39 +518,48 @@ def test_screenshot_upload_png_and_jpeg_only_and_size_capped(env):
     _save_audit(lead_id)
 
     shot = audits.save_screenshot(lead_id, "../../evil.png", PNG, caption="Bio link", finding=1)
-    folder = os.path.realpath(os.path.join(str(env), "outreach", str(lead_id)))
+    folder = os.path.realpath(os.path.join(str(env), str(lead_id)))
     assert shot["file"].endswith(".png") and len(shot["file"]) == 16 + 4
     path = audits.screenshot_path(lead_id, shot["file"])
     assert os.path.dirname(os.path.realpath(path)) == folder
     assert not os.path.exists(os.path.join(str(env), "evil.png"))
+    # stored outside the public screenshots folder
+    assert os.path.commonpath([os.path.realpath(path), os.path.realpath(app_module.SCREENSHOTS_DIR)]) != \
+        os.path.realpath(app_module.SCREENSHOTS_DIR)
 
     # a .png name with JPEG bytes is stored by its real type
     jpg = audits.save_screenshot(lead_id, "photo.png", JPEG, caption="", finding=None)
     assert jpg["file"].endswith(".jpg")
 
-    for bad in (b"GIF89a" + b"\x00" * 20, b"<svg></svg>", b"", b"\x89PNG"):
+    gif = _image("GIF")
+    for bad in (gif, b"<svg></svg>", b"", b"\x89PNG",
+                b"\x89PNG\r\n\x1a\n" + b"\x00" * 64,           # PNG magic, not an image
+                b"\xff\xd8\xff\xe0" + b"<html>polyglot</html>",  # JPEG magic, not an image
+                PNG[: len(PNG) // 2]):                           # truncated
         with pytest.raises(ValueError):
             audits.save_screenshot(lead_id, "x.png", bad, caption="", finding=None)
     with pytest.raises(ValueError):
         audits.save_screenshot(lead_id, "big.png", PNG + b"\x00" * (5 * 1024 * 1024 + 1 - len(PNG)),
                                caption="", finding=None)
-    ok_big = PNG + b"\x01" * (5 * 1024 * 1024 - len(PNG))
-    assert audits.save_screenshot(lead_id, "max.png", ok_big, caption="", finding=None)["file"]
+    with pytest.raises(ValueError, match="40 megapixels"):
+        audits.save_screenshot(lead_id, "huge.png", _image("PNG", size=(8000, 5001), mode="1"), caption="", finding=None)
+    third = audits.save_screenshot(lead_id, "c.png", _image("PNG", (1, 2, 3)), caption="", finding=None)
     with pytest.raises(ValueError):  # finding 4 does not exist (3 findings)
-        audits.save_screenshot(lead_id, "a.png", PNG + b"\x02", caption="", finding=4)
+        audits.save_screenshot(lead_id, "a.png", _image("PNG", (4, 5, 6)), caption="", finding=4)
 
     files = [s["file"] for s in audits.get_audits(lead_id)["manual"]["screenshots"]]
-    assert files == [shot["file"], jpg["file"], audits.get_audits(lead_id)["manual"]["screenshots"][2]["file"]]
+    assert files == [shot["file"], jpg["file"], third["file"]]
     assert sorted(os.listdir(folder)) == sorted(files)
 
     # the route: base64 JSON, the same rules
     url = f"/api/outreach/leads/{lead_id}/audit/screenshots"
     c = _client()
     r = c.post(url, json={"filename": "a.jpeg", "caption": "Grid", "finding": 2,
-                          "content_base64": "data:image/png;base64," + base64.b64encode(PNG + b"\x03").decode()})
+                          "content_base64": "data:image/png;base64,"
+                          + base64.b64encode(_image("PNG", (7, 8, 9))).decode()})
     assert r.status_code == 200, r.text
     assert r.json()["screenshot"]["file"].endswith(".png")
-    r = c.post(url, json={"filename": "a.gif", "content_base64": base64.b64encode(b"GIF89a....").decode()})
+    r = c.post(url, json={"filename": "a.gif", "content_base64": base64.b64encode(gif).decode()})
     assert r.status_code == 422 and r.json()["detail"]["problems"]
     r = c.post(url, json={"filename": "a.png", "content_base64": "not base64!!"})
     assert r.status_code == 422
@@ -379,26 +583,74 @@ def test_screenshot_get_rejects_unknown_name(env):
     # another lead cannot read this lead's file by name
     other = _lead(instagram_handle="other")
     assert c.get(f"/api/outreach/leads/{other}/audit/screenshots/{shot['file']}").status_code == 404
-    # and the public /screenshots mount never serves outreach audit files,
-    # while the other screenshots in the same folder stay public
+
+
+def test_public_screenshots_mount_never_serves_an_outreach_folder(tmp_path):
     from starlette.applications import Starlette
     from starlette.routing import Mount
-    (env / "public.jpg").write_bytes(JPEG)
-    public = TestClient(Starlette(routes=[
-        Mount("/screenshots", app=app_module._PublicScreenshots(directory=str(env)))]))
-    assert public.get("/screenshots/public.jpg").status_code == 200
-    for path in (f"/screenshots/outreach/{lead_id}/{shot['file']}",
-                 f"/screenshots/outreach/../outreach/{lead_id}/{shot['file']}",
-                 f"/screenshots/OUTREACH/{lead_id}/{shot['file']}",
-                 f"/screenshots/outreach/{lead_id}"):
-        assert public.get(path).status_code == 404, path
-    assert app_module.app.url_path_for("screenshots", path="/x") == "/screenshots/x"
+    public_dir = tmp_path / "screenshots"
+    (public_dir / "outreach" / "1").mkdir(parents=True)
+    (public_dir / "outreach" / "1" / "abc.png").write_bytes(PNG)
+    (public_dir / "public.jpg").write_bytes(JPEG)
+    client = TestClient(Starlette(routes=[
+        Mount("/screenshots", app=app_module._PublicScreenshots(directory=str(public_dir)))]))
+    assert client.get("/screenshots/public.jpg").status_code == 200
+    for path in ("/screenshots/outreach/1/abc.png", "/screenshots/OUTREACH/1/abc.png",
+                 "/screenshots/outreach./1/abc.png", "/screenshots/outreach%20/1/abc.png",
+                 "/screenshots/outreach.../1/abc.png", "/screenshots/Outreach . ./1/abc.png",
+                 "/screenshots/outreach::$INDEX_ALLOCATION/1/abc.png",
+                 "/screenshots/outreach/../outreach/1/abc.png", "/screenshots/./outreach/1/abc.png",
+                 "/screenshots/outreach/1", "/screenshots/outreach"):
+        assert client.get(path).status_code == 404, path
+    for path in ("outreach.", "outreach ", "OUTREACH...", "outreach::$INDEX_ALLOCATION/1/abc.png",
+                 "outreach\\1\\abc.png", "x/../outreach/1/abc.png"):
+        assert app_module._is_outreach_shot_path(str(public_dir), path), path
+    assert not app_module._is_outreach_shot_path(str(public_dir), "public.jpg")
+    assert not app_module._is_outreach_shot_path(str(public_dir), "outreachy.png")
 
 
-def test_audit_routes_are_rate_limited():
-    for dep in (app_module.OUTREACH_AUDIT_PUT_RATE_LIMIT, app_module.OUTREACH_AUDIT_GET_RATE_LIMIT,
-                app_module.OUTREACH_SHOT_POST_RATE_LIMIT, app_module.OUTREACH_SHOT_GET_RATE_LIMIT):
-        assert callable(dep)
+def test_legacy_screenshots_are_moved_out_of_the_public_folder(env):
+    lead_id = _lead()
+    _save_audit(lead_id)
+    shot = audits.save_screenshot(lead_id, "a.png", PNG, caption="", finding=None)
+    # pretend the first version wrote it under screenshots/outreach/<id>/
+    legacy = os.path.join(audits.LEGACY_SHOTS_DIR, str(lead_id))
+    os.makedirs(legacy)
+    src = audits.screenshot_path(lead_id, shot["file"])
+    os.replace(src, os.path.join(legacy, shot["file"]))
+    with open(os.path.join(legacy, "notes.txt"), "w") as fh:
+        fh.write("not a screenshot")
+    assert audits.screenshot_path(lead_id, shot["file"]) is None
+
+    assert audits.migrate_legacy_screenshots() == 1
+    assert audits.screenshot_path(lead_id, shot["file"]) is not None
+    assert not os.path.exists(os.path.join(legacy, shot["file"]))
+    assert os.path.exists(os.path.join(legacy, "notes.txt"))  # unknown files are left alone
+    assert audits.migrate_legacy_screenshots() == 0  # rerun is a no op
+    r = _client().get(f"/api/outreach/leads/{lead_id}/audit/screenshots/{shot['file']}")
+    assert r.status_code == 200 and r.content == PNG
+
+
+def test_backup_copies_outreach_shots_and_skips_folders_in_screenshots(tmp_path):
+    spec = importlib.util.spec_from_file_location("backup_data", os.path.join(ROOT, "scripts", "backup_data.py"))
+    backup = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(backup)
+    shots = tmp_path / "screenshots"
+    (shots / "outreach" / "1").mkdir(parents=True)
+    (shots / "a.jpg").write_bytes(JPEG)
+    mirror = tmp_path / "mirror"
+    assert backup.mirror_screenshots(str(shots), str(mirror)) == 1
+    assert sorted(os.listdir(mirror)) == ["a.jpg"]
+
+    private = tmp_path / "outreach_shots"
+    (private / "7").mkdir(parents=True)
+    (private / "7" / "0123456789abcdef.png").write_bytes(PNG)
+    dest = tmp_path / "backup" / "outreach_shots"
+    assert backup.copy_outreach_shots(str(private), str(dest)) is True
+    assert (dest / "7" / "0123456789abcdef.png").read_bytes() == PNG
+    assert backup.copy_outreach_shots(str(private), str(dest)) is True  # again, over the old copy
+    assert backup.copy_outreach_shots(str(tmp_path / "missing"), str(dest)) is False
+    assert backup.OUTREACH_SHOTS.endswith(os.path.join("data", "outreach_shots"))
 
 
 # ---------------------------------------------------------------- long PDF

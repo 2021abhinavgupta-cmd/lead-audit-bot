@@ -8,19 +8,25 @@ audits each lead by hand in a real browser). validate_manual_audit checks the
 shape (ManualAuditIn) and the copy rules (outreach/rules.py) and returns every
 problem at once; nothing is saved while any problem remains.
 
-Screenshots are stored under SCREENSHOTS_DIR/outreach/<lead id>/ as
-<sha256 prefix>.<png|jpg>, typed by their magic bytes (never by the name the
-client sent), at most 5 MB each. That folder is never served by the public
-/screenshots mount (app.py); only the authenticated route reads it.
+Screenshots are stored under SHOTS_DIR/<lead id>/ (data/outreach_shots, a
+folder no static mount serves) as <sha256 prefix>.<png|jpg>, typed by their
+magic bytes (never by the name the client sent), at most 5 MB and 40
+megapixels each, and only when Pillow can decode them. Only the authenticated
+route reads them. Files written by the first version under
+data/screenshots/outreach/ are moved by migrate_legacy_screenshots (app start).
 """
 import hashlib
 import json
 import os
 import re
 import sqlite3
+import shutil
 import tempfile
+import warnings
 from datetime import date, datetime, timezone
+from io import BytesIO
 from typing import Literal
+from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -28,12 +34,17 @@ from outreach import leads, rules, store
 from storage import db
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SCREENSHOTS_DIR = os.path.join(BASE_DIR, "data", "screenshots")
+SHOTS_DIR = os.path.join(BASE_DIR, "data", "outreach_shots")
+# Where the first version wrote them (inside the public /screenshots folder).
+LEGACY_SHOTS_DIR = os.path.join(BASE_DIR, "data", "screenshots", "outreach")
+IST = ZoneInfo("Asia/Kolkata")
 
 MAX_FINDINGS = 8
 MAX_OBSERVATION_WORDS = 35
 MAX_SCREENSHOT_BYTES = 5 * 1024 * 1024
 MAX_SCREENSHOTS = 20
+MAX_SCREENSHOT_PIXELS = 40_000_000
+MAX_NUMBER = 10 ** 9
 
 # stat_choice -> the recorded numbers that stat sentence needs. Task 6
 # (outreach.copy.stat_options) owns the sentences; this only checks the
@@ -52,7 +63,8 @@ _MAGIC = ((b"\x89PNG\r\n\x1a\n", "png"), (b"\xff\xd8\xff", "jpg"))
 # ---------------------------------------------------------------- input shape
 
 class _Strict(BaseModel):
-    model_config = ConfigDict(str_strip_whitespace=True, extra="ignore")
+    # A misspelled key is a 422, never silently dropped.
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
 
 
 class OtherNumberIn(_Strict):
@@ -61,12 +73,12 @@ class OtherNumberIn(_Strict):
 
 
 class NumbersIn(_Strict):
-    followers: int | None = Field(default=None, ge=0)
-    following: int | None = Field(default=None, ge=0)
-    posts_count: int | None = Field(default=None, ge=0)
-    posts_last_30_days: int | None = Field(default=None, ge=0)
-    median_likes: float | None = Field(default=None, ge=0, allow_inf_nan=False)
-    median_comments: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    followers: int | None = Field(default=None, ge=0, le=MAX_NUMBER)
+    following: int | None = Field(default=None, ge=0, le=MAX_NUMBER)
+    posts_count: int | None = Field(default=None, ge=0, le=MAX_NUMBER)
+    posts_last_30_days: int | None = Field(default=None, ge=0, le=MAX_NUMBER)
+    median_likes: float | None = Field(default=None, ge=0, le=MAX_NUMBER, allow_inf_nan=False)
+    median_comments: float | None = Field(default=None, ge=0, le=MAX_NUMBER, allow_inf_nan=False)
     last_post_date: date | None = None
     other: list[OtherNumberIn] = Field(default_factory=list, max_length=10)
 
@@ -80,6 +92,7 @@ class FindingIn(_Strict):
 
 
 class ManualAuditIn(_Strict):
+    source: Literal["manual"] = "manual"
     auditor: str = Field(min_length=1, max_length=80)
     audited_on: date
     brand_observation: str = Field(min_length=1, max_length=400)
@@ -125,28 +138,39 @@ def validate_manual_audit(payload: dict, *, lead: dict) -> tuple[dict | None, li
         return None, _shape_problems(err)
 
     numbers = model.numbers.model_dump(mode="json")
+    # What is checked is what is stored: hidden characters dropped, NFKC,
+    # whitespace runs as one space (a hidden character is also a problem).
     clean = {
         "source": "manual",
-        "auditor": model.auditor,
+        "auditor": rules.normalise(model.auditor),
         "audited_on": model.audited_on.isoformat(),
-        "brand_observation": model.brand_observation,
+        "brand_observation": rules.normalise(model.brand_observation),
         "stat_choice": model.stat_choice,
         "numbers": numbers,
-        "findings": [f.model_dump() for f in model.findings],
+        "findings": [{k: (rules.normalise(v) if k != "severity" else v) for k, v in f.model_dump().items()}
+                     for f in model.findings],
     }
 
     lead = lead or {}
     allowed = rules.allowed_numbers(numbers, brand=lead.get("company") or "",
                                     handle=lead.get("instagram_handle") or "")
+    allowed |= rules.allowed_numbers({"audited_on": model.audited_on}, brand="", handle="")
     problems: list[str] = []
-    obs = model.brand_observation
+    obs = clean["brand_observation"]
     words = len(obs.split())
     if words > MAX_OBSERVATION_WORDS:
         problems.append(f"brand_observation: {words} words, at most {MAX_OBSERVATION_WORDS} words")
-    problems += rules.text_problems(obs, field="brand_observation", allowed=allowed)
-    for k, f in enumerate(clean["findings"], 1):
+    if not obs:
+        problems.append("brand_observation: empty")
+    problems += rules.text_problems(model.brand_observation, field="brand_observation", allowed=allowed)
+    for k, (raw, f) in enumerate(zip(model.findings, clean["findings"]), 1):
+        for name in ("label", "detail"):
+            if not f[name]:
+                problems.append(f"findings[{k}].{name}: empty")
         for name in ("label", "detail", "why", "fix"):
-            problems += rules.text_problems(f[name], field=f"findings[{k}].{name}", allowed=allowed)
+            problems += rules.text_problems(getattr(raw, name), field=f"findings[{k}].{name}", allowed=allowed)
+    if model.audited_on > datetime.now(IST).date():
+        problems.append("audited_on: in the future")
 
     if model.stat_choice:
         missing = [n for n in STAT_NEEDS[model.stat_choice] if numbers.get(n) is None]
@@ -240,7 +264,7 @@ def save_manual_audit(lead_id: int, clean: dict, *, auditor: str) -> dict:
 
     unqueued = store.update_lead(
         lead_id, only_if_status=("queued",), status="ready", subject_1=None, body_1=None,
-        variant_1=None, pdf_path=None, pdf_sha256=None, queued_at=None)
+        variant_1=None, pdf_path=None, pdf_sha256=None, queued_at=None, batch_id=None)
     try:
         result = leads.score(lead, leads.effective_numbers(lead, saved))
         store.update_lead(lead_id, score=result["score"], score_json=result)
@@ -311,11 +335,48 @@ def effective_audit(lead_id: int) -> dict | None:
 # ---------------------------------------------------------------- screenshots
 
 def _shot_dir(lead_id: int) -> str:
-    root = os.path.realpath(SCREENSHOTS_DIR)
-    folder = os.path.realpath(os.path.join(root, "outreach", str(int(lead_id))))
-    if os.path.commonpath([root, folder]) != root:
-        raise ValueError("screenshot folder outside the screenshots directory")
+    root = os.path.realpath(SHOTS_DIR)
+    folder = os.path.realpath(os.path.join(root, str(int(lead_id))))
+    if os.path.dirname(folder) != root:
+        raise ValueError("screenshot folder outside the outreach screenshots directory")
     return folder
+
+
+def migrate_legacy_screenshots() -> int:
+    """Move screenshots the first version wrote under LEGACY_SHOTS_DIR/<id>/
+    into SHOTS_DIR/<id>/ (the stored list holds bare file names, so nothing in
+    the database changes). Returns how many files moved. Safe to run often."""
+    legacy = os.path.realpath(LEGACY_SHOTS_DIR)
+    if not os.path.isdir(legacy):
+        return 0
+    moved = 0
+    for entry in os.listdir(legacy):
+        src_dir = os.path.join(legacy, entry)
+        if not entry.isdigit() or not os.path.isdir(src_dir):
+            continue
+        dest_dir = _shot_dir(int(entry))
+        os.makedirs(dest_dir, exist_ok=True)
+        for name in os.listdir(src_dir):
+            src = os.path.join(src_dir, name)
+            if not _SHOT_NAME_RE.fullmatch(name) or not os.path.isfile(src):
+                continue
+            dest = os.path.join(dest_dir, name)
+            if os.path.exists(dest):
+                os.remove(src)  # same name = same content (sha256 prefix)
+            else:
+                shutil.move(src, dest)
+                moved += 1
+        try:
+            os.rmdir(src_dir)
+        except OSError:
+            pass  # something else is still in there; leave it
+    try:
+        os.rmdir(legacy)
+    except OSError:
+        pass
+    if moved:
+        print(f"[Outreach] moved {moved} audit screenshots out of the public screenshots folder")
+    return moved
 
 
 def image_type(content: bytes) -> str | None:
@@ -324,6 +385,29 @@ def image_type(content: bytes) -> str | None:
         if content.startswith(magic):
             return kind
     return None
+
+
+def _check_decodes(content: bytes, kind: str) -> None:
+    """Raise ValueError unless Pillow reads the bytes as that image type, at
+    most MAX_SCREENSHOT_PIXELS, and decodes it fully."""
+    from PIL import Image
+    expected = {"png": "PNG", "jpg": "JPEG"}[kind]
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(BytesIO(content)) as im:
+                if im.format != expected:
+                    raise ValueError(f"the file is not a {expected} image")
+                width, height = im.size
+                if width * height > MAX_SCREENSHOT_PIXELS:
+                    raise ValueError(f"the image is {width} x {height} pixels, over 40 megapixels")
+                im.verify()
+            with Image.open(BytesIO(content)) as im:
+                im.load()
+    except ValueError:
+        raise
+    except Exception as e:  # truncated, corrupt, a bomb, or not an image at all
+        raise ValueError(f"the screenshot could not be read as a {expected} image") from e
 
 
 def save_screenshot(lead_id: int, filename: str, content: bytes, *, caption: str,
@@ -339,6 +423,7 @@ def save_screenshot(lead_id: int, filename: str, content: bytes, *, caption: str
     kind = image_type(content)
     if kind is None:
         raise ValueError("only PNG or JPEG screenshots are accepted")
+    _check_decodes(content, kind)
     caption = str(caption or "").strip()[:300]
     original = os.path.basename(str(filename or "").replace("\\", "/"))[:120]
     name = f"{hashlib.sha256(content).hexdigest()[:16]}.{kind}"

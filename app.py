@@ -81,10 +81,92 @@ async def _lifespan(_app: FastAPI):
         await asyncio.to_thread(send_guard.pause_if_not_ready, _sender_address(ses))
     except Exception as e:
         print(f"[SendGuard] Readiness check at startup failed: {e}")
+    # Outreach audit screenshots used to live inside the public /screenshots
+    # folder; move any that are still there to the private folder.
+    try:
+        await asyncio.to_thread(outreach_audits.migrate_legacy_screenshots)
+    except Exception as e:
+        print(f"[Outreach] Could not move legacy audit screenshots: {e}")
     yield
 
 
 app = FastAPI(title="Lead Audit Bot Web App", lifespan=_lifespan)
+
+
+# Request body size limits, checked before the body is read: by Content-Length
+# when it is sent, else by counting the streamed body (buffered up to the
+# limit, then handed to the app). Larger bodies get 413.
+BODY_LIMIT_DEFAULT = 1 * 1024 * 1024
+BODY_LIMITS = (
+    # base64 of a 5 MB screenshot plus the JSON around it
+    (re.compile(r"^/api/outreach/leads/\d+/audit/screenshots/?$"), 8 * 1024 * 1024),
+    # the CSV import sends up to 5.3M characters of CSV text inside JSON
+    (re.compile(r"^/api/import/upload/?$"), 16 * 1024 * 1024),
+)
+
+
+def body_limit_for(path: str) -> int:
+    for pattern, limit in BODY_LIMITS:
+        if pattern.match(path or ""):
+            return limit
+    return BODY_LIMIT_DEFAULT
+
+
+class BodySizeLimitMiddleware:
+    def __init__(self, app):
+        self.app = app
+
+    @staticmethod
+    async def _reject(scope, receive, send, limit: int, status: int = 413):
+        from fastapi.responses import JSONResponse
+        message = ("The request body is too large." if status == 413 else "Bad Content-Length header.")
+        response = JSONResponse(status_code=status, content={"detail": {
+            "message": message, "code": "body_too_large" if status == 413 else "bad_content_length",
+            "limit_bytes": limit}})
+        await response(scope, receive, send)
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            return await self.app(scope, receive, send)
+        limit = body_limit_for(scope.get("path", ""))
+        length = None
+        for name, value in scope.get("headers") or []:
+            if name == b"content-length":
+                length = value
+                break
+        if length is not None:
+            try:
+                declared = int(length)
+            except ValueError:
+                return await self._reject(scope, receive, send, limit, status=400)
+            if declared > limit:
+                return await self._reject(scope, receive, send, limit)
+            return await self.app(scope, receive, send)
+
+        # No Content-Length (chunked): read the body up to the limit first.
+        messages, total = [], 0
+        while True:
+            message = await receive()
+            if message["type"] != "http.request":
+                messages.append(message)
+                break
+            total += len(message.get("body", b""))
+            if total > limit:
+                return await self._reject(scope, receive, send, limit)
+            messages.append(message)
+            if not message.get("more_body", False):
+                break
+
+        async def replay():
+            if messages:
+                return messages.pop(0)
+            return await receive()
+
+        return await self.app(scope, replay, send)
+
+
+# Added before CORS so CORS stays the outer layer and a 413 still carries its headers.
+app.add_middleware(BodySizeLimitMiddleware)
 
 app.add_middleware(
     CORSMiddleware,
@@ -3342,13 +3424,31 @@ async def get_outreach_audit_screenshot(
         "X-Content-Type-Options": "nosniff", "Cache-Control": "private, max-age=300"})
 
 
+def _is_outreach_shot_path(directory: str, path: str) -> bool:
+    """True when `path` (relative to the public screenshots folder) points at
+    or into its outreach/ subfolder, however it is spelled: any case, trailing
+    dots or spaces, an NTFS stream suffix ("outreach::$INDEX_ALLOCATION"), or
+    a route that resolves there."""
+    first = re.split(r"[\\/]+", str(path or "").strip("\\/"))[0]
+    name = first.split(":", 1)[0].rstrip(" .").lower()
+    if name == "outreach":
+        return True
+    try:
+        root = os.path.normcase(os.path.realpath(os.path.join(directory, "outreach")))
+        full = os.path.normcase(os.path.realpath(os.path.join(directory, path)))
+    except (OSError, ValueError):
+        return True  # cannot tell, so do not serve it
+    return full == root or full.startswith(root.rstrip(os.sep) + os.sep)
+
+
 class _PublicScreenshots(StaticFiles):
-    """The public /screenshots mount (email images), minus the outreach audit
-    screenshots: those are only served by the authenticated route above."""
+    """The public /screenshots mount (email images). Outreach audit
+    screenshots live in their own private folder (outreach/audits.SHOTS_DIR);
+    as defence in depth this mount still never serves anything under an
+    outreach/ subfolder."""
 
     async def get_response(self, path, scope):
-        parts = os.path.normpath(path).replace("\\", "/").strip("/").split("/")
-        if parts and parts[0].lower() == "outreach":
+        if _is_outreach_shot_path(str(self.directory), path):
             from starlette.exceptions import HTTPException as StarletteHTTPException
             raise StarletteHTTPException(status_code=404)
         return await super().get_response(path, scope)

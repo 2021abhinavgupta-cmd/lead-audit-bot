@@ -100,7 +100,7 @@ _IG_HOSTS = frozenset({"instagram.com", "www.instagram.com", "m.instagram.com"})
 # Stripped from both ends (same set as frontend/src/fullAudit.js): ASCII
 # whitespace, no break space and the byte order mark. Any other control
 # character anywhere means the input is not a handle.
-_EDGE_SPACE = " \t\r\n\f\v ﻿"
+_EDGE_SPACE = " \t\r\n\f\v\N{NO-BREAK SPACE}\N{ZERO WIDTH NO-BREAK SPACE}"
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 
