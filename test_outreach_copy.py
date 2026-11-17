@@ -428,25 +428,30 @@ def _long(name: str, words: int) -> str:
     return " ".join([name] + ["plain"] * (words - 2) + ["end."])
 
 
-def test_day4_drops_details_from_the_bottom_until_100_words():
+def test_day4_drops_points_first_then_details_from_the_bottom():
     five = [_finding("high", f"Point {c} label", _long(f"Detail{c}", 20)) for c in "abcde"]
     _, body = oc.render_day4(_lead(), _audit(findings=five), "s")
     assert len(body.split()) <= oc.DAY4_MAX_WORDS == 100
     points = [t for _, t in _points(body)]
-    assert len(points) == 5
-    # Points 1 and 2 keep their whole detail; 3 to 5 lost theirs, never cut mid sentence.
-    assert points[0] == "Point a label. " + _long("Detaila", 20)
-    assert points[1] == "Point b label. " + _long("Detailb", 20)
-    assert points[2:] == ["Point c label.", "Point d label.", "Point e label."]
+    # Points 4 and 5 go first; then point 3 loses its detail (never cut mid sentence).
+    assert points == ["Point a label. " + _long("Detaila", 20),
+                      "Point b label. " + _long("Detailb", 20),
+                      "Point c label."]
     assert oc.copy_problems("s", body, allowed=set(), numbered_points=True) == []
 
 
-def test_day4_drops_points_from_the_bottom_when_labels_alone_are_too_long():
+def test_day4_keeps_details_when_dropping_points_is_enough():
     labels = [_long(f"Label{c}", 15) for c in "abcde"]
     five = [_finding("high", label, "Short detail.") for label in labels]
     _, body = oc.render_day4(_lead(), _audit(findings=five), "s")
     assert len(body.split()) <= 100
-    assert [t for _, t in _points(body)] == [label for label in labels[:3]]
+    assert [t for _, t in _points(body)] == [label + " Short detail." for label in labels[:3]]
+
+
+def test_day4_short_findings_keep_all_five_points_with_details():
+    _, body = oc.render_day4(_lead(), _audit(findings=[_finding("high", f"Point {c}", f"Detail {c}.")
+                                                       for c in "abcde"]), "s")
+    assert [t for _, t in _points(body)] == [f"Point {c}. Detail {c}." for c in "abcde"]
 
 
 def test_day4_raises_when_three_labels_are_over_the_limit():

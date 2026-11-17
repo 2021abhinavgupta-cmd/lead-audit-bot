@@ -17,9 +17,9 @@ Day 4 (D2): a reply to the day 1 subject carrying 3 to 5 numbered findings
 from the manual audit (high severity first), so the body stands on its own;
 the line about the attached PDF is there only when the PDF is attached
 (config.OUTREACH_FOLLOWUP_ATTACH_PDF). To stay within DAY4_MAX_WORDS it drops
-whole details (never part of a sentence) from the bottom point up, then whole
-points from the bottom down to 3, and refuses to render if 3 bare labels are
-still too long.
+whole points from the bottom down to 3 (keeping their details), then whole
+details (never part of a sentence) from the bottom point up, and refuses to
+render if 3 bare labels are still too long.
 
 India gets the India revenue tie; UAE and UK/Singapore get the international
 tie with no Indian references; `other` has no approved copy and cannot render.
@@ -338,10 +338,10 @@ def render_day4(lead: dict, audit: dict, original_subject: str, *,
     is attached (attach_pdf, default config.OUTREACH_FOLLOWUP_ATTACH_PDF).
 
     At most DAY4_MAX_WORDS body words (greeting and sign off included,
-    subject excluded): while over, the detail of the lowest point that still
-    has one is dropped ("N. Label."), working up from the last point; then
-    points are dropped from the bottom while more than 3 remain. Nothing is
-    cut mid sentence. Raises ValueError with fewer than 3 findings, no
+    subject excluded): while over, points are dropped from the bottom while
+    more than 3 remain (each kept point keeps its detail); then the detail of
+    the lowest point that still has one is dropped ("N. Label."), working up.
+    Nothing is cut mid sentence. Raises ValueError with fewer than 3 findings, no
     original subject, or when 3 bare labels are still over the limit."""
     original = rules.normalise(str(original_subject or ""))
     if not original:
@@ -371,10 +371,10 @@ def render_day4(lead: dict, audit: dict, original_subject: str, *,
     body = build()
     while _words(body) > DAY4_MAX_WORDS:
         with_detail = [i for i, (_, detail) in enumerate(points) if detail]
-        if with_detail:
-            points[with_detail[-1]][1] = ""
-        elif len(points) > DAY4_MIN_POINTS:
+        if len(points) > DAY4_MIN_POINTS:
             points.pop()
+        elif with_detail:
+            points[with_detail[-1]][1] = ""
         else:
             raise ValueError(f"the day 4 breakdown is {_words(body)} words, at most {DAY4_MAX_WORDS}; "
                              "shorten the finding labels")
