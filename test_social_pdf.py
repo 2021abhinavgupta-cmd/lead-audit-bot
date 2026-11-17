@@ -272,6 +272,10 @@ def test_long_generated_copy_has_no_dashes(seen, monkeypatch):
 
 
 def test_long_next_step_uses_the_sender_from_config(seen, monkeypatch):
+    # The contact shown is the live sender's reply address (the outreach
+    # mailbox once configured; REPLY_TO_EMAIL for the legacy sender).
+    from emailer.base_sender import BaseSender
+    monkeypatch.setattr(app_module, "ses", BaseSender("sender@mmga.example"))
     monkeypatch.setattr(app_module.config, "REPLY_TO_EMAIL", "hello@mmga.example")
     monkeypatch.setenv("YOUR_NAME", "Kshitij Gupta")
     _post(body("long"))
@@ -279,6 +283,7 @@ def test_long_next_step_uses_the_sender_from_config(seen, monkeypatch):
     assert "hello@mmga.example" in text and "Kshitij Gupta" in text
     monkeypatch.setattr(app_module.config, "REPLY_TO_EMAIL", None)
     monkeypatch.setattr(app_module.config, "FROM_EMAIL", None)
+    monkeypatch.setattr(app_module, "ses", BaseSender())
     _post(body("long"))
     text = _visible(seen["html"])
     assert "reply to this email" in text.lower() and "hello@mmga.example" not in text

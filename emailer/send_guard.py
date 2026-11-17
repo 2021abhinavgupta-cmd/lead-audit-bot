@@ -54,43 +54,93 @@ def is_paused() -> bool:
         return True
 
 
+def normalise_domain(domain: str) -> str:
+    """Lower case, no trailing dot, IDNA (punycode) encoded. IDNA's nameprep
+    folds compatibility forms, so a fullwidth spelling of a domain becomes the
+    plain one; a genuinely non ASCII label becomes "xn--..." (see is_idn)."""
+    d = (domain or "").strip().lower().rstrip(".")
+    if not d:
+        return ""
+    try:
+        return d.encode("idna").decode("ascii").lower()
+    except Exception:
+        return d
+
+
+def is_idn(domain: str) -> bool:
+    """True for an internationalised (non ASCII) domain, e.g. a Cyrillic look-alike."""
+    d = normalise_domain(domain)
+    return (not d.isascii()) or any(label.startswith("xn--") for label in d.split("."))
+
+
 def domain_of(email: str) -> str:
-    """Lower case domain of an address (display names allowed); "" if there is none."""
+    """Normalised domain of an address (display names allowed); "" if there is none."""
     address = parseaddr((email or "").strip())[1].strip()
     if "@" not in address:
         return ""
-    return address.rsplit("@", 1)[1].strip().lower().rstrip(".")
+    return normalise_domain(address.rsplit("@", 1)[1])
+
+
+def bare_address(value: str) -> str:
+    """The address part of "Name <addr>" (or of a bare address), stripped."""
+    return parseaddr((value or "").strip())[1].strip()
 
 
 def is_main_domain(domain: str) -> bool:
     """True for a MAIN_SENDING_DOMAINS domain or any subdomain of one."""
-    d = (domain or "").strip().lower().rstrip(".")
+    d = normalise_domain(domain)
     if not d:
         return False
     # Re-normalised on every call, so a list set at runtime (empty, "@x.", " x ")
     # can never turn the check off.
-    main = config.parse_main_sending_domains(config.MAIN_SENDING_DOMAINS)
+    main = [normalise_domain(m) for m in config.parse_main_sending_domains(config.MAIN_SENDING_DOMAINS)]
     return any(d == m or d.endswith("." + m) for m in main)
 
 
-def identity_problems() -> list[str]:
-    """Problems with OUTREACH_FROM_EMAIL itself: missing, invalid, main domain."""
-    problems = []
-    address = (config.OUTREACH_FROM_EMAIL or "").strip()
+_BAD_ADDRESS_CHARS = set(' <>()[],;:"\\')
+
+
+def address_problems(value: str, setting: str, main_domain_reason: str) -> list[str]:
+    """Why `value` cannot be used as the outreach address in `setting`: a line
+    break, a display name or list, not an address, a non ASCII (look-alike)
+    domain, or a main domain. Empty list when it is fine."""
+    raw = (value or "").strip()
+    if "\r" in raw or "\n" in raw:
+        return [f"{setting} contains a line break."]
+    name, address = parseaddr(raw)
+    if "@" not in address:
+        return [f"{setting} ({raw}) is not a valid email address."]
+    if name or address != raw:
+        return [
+            f"{setting} ({raw}) must be a bare address like name@example.com, with no "
+            "display name (the name goes in OUTREACH_FROM_NAME)."
+        ]
+    local, _, domain_part = address.rpartition("@")
+    if not local or not domain_part or "." not in domain_part or _BAD_ADDRESS_CHARS & set(address):
+        return [f"{setting} ({raw}) is not a valid email address."]
     domain = domain_of(address)
+    if is_idn(domain):
+        return [
+            f"{setting} ({raw}) is on an internationalised domain; use a plain ASCII domain "
+            "(look-alike domains are refused)."
+        ]
+    if is_main_domain(domain):
+        return [f"{setting} ({raw}) is on the main domain ({domain}); {main_domain_reason}"]
+    return []
+
+
+def identity_problems() -> list[str]:
+    """Problems with OUTREACH_FROM_EMAIL itself: missing, malformed, a display
+    name, a look-alike or a main domain."""
+    address = (config.OUTREACH_FROM_EMAIL or "").strip()
     if not address:
-        problems.append(
+        return [
             "No outreach sender is configured: set OUTREACH_FROM_EMAIL to a mailbox "
             "on a separate outreach domain."
-        )
-    elif not domain:
-        problems.append(f"OUTREACH_FROM_EMAIL ({address}) is not a valid email address.")
-    elif is_main_domain(domain):
-        problems.append(
-            f"OUTREACH_FROM_EMAIL ({address}) is on the main domain ({domain}); cold "
-            "outreach must come from a separate domain."
-        )
-    return problems
+        ]
+    return address_problems(
+        address, "OUTREACH_FROM_EMAIL", "cold outreach must come from a separate domain."
+    )
 
 
 def _live_sender_problems(live_from: str | None) -> list[str]:
@@ -149,8 +199,10 @@ def set_paused(paused: bool, *, live_from: str | None = None) -> None:
     print("[SendGuard] Sending resumed.")
 
 
-def check(from_email: str, to_email: str, *, kind: str = "first_touch") -> None:
-    """Raise SendRefused unless an email From `from_email` may be sent now."""
+def check(from_email: str, to_email: str, *, kind: str = "first_touch",
+          reply_to: str | None = None) -> None:
+    """Raise SendRefused unless an email From `from_email` (with replies going
+    to `reply_to`, when the caller knows it) may be sent now."""
     if is_paused():
         raise SendRefused("sending_paused", PAUSED_MESSAGE, 423)
     if not config.OUTREACH_REQUIRED:
@@ -163,6 +215,21 @@ def check(from_email: str, to_email: str, *, kind: str = "first_touch") -> None:
             "domain. Cold outreach must come from the separate outreach domain.",
             409,
         )
+    if is_idn(from_domain):
+        raise SendRefused(
+            "outreach_sender_missing",
+            f"Refusing to send from {from_email}: internationalised (non ASCII) sender "
+            "domains are refused, so a look-alike of another domain can never send.",
+            409,
+        )
+    reply_domain = domain_of(reply_to) if reply_to else ""
+    if reply_domain and is_main_domain(reply_domain):
+        raise SendRefused(
+            "main_domain_sender",
+            f"Refusing to send: replies would go to {reply_to}, on the main domain "
+            f"({reply_domain}). Replies to cold outreach must go to the outreach mailbox.",
+            409,
+        )
     outreach_domain = domain_of(config.OUTREACH_FROM_EMAIL)
     if not outreach_domain or from_domain != outreach_domain:
         raise SendRefused(
@@ -173,6 +240,27 @@ def check(from_email: str, to_email: str, *, kind: str = "first_touch") -> None:
             + ").",
             409,
         )
+
+
+def pause_if_not_ready(live_from: str | None = None) -> list[str]:
+    """Run at process start (app lifespan, scheduler start). Readiness is
+    checked when sending is resumed, but env vars can change across a restart:
+    if sending is on and the outreach sender is no longer ready (or this
+    process sends as another address), pause it and log why. Returns the
+    problems that caused a pause, [] otherwise. Never resumes anything."""
+    if is_paused():
+        return []
+    try:
+        problems = unpause_blockers(live_from)
+    except Exception as e:
+        problems = [f"Readiness could not be checked ({e})."]
+    if problems:
+        db.set_setting(_PAUSE_KEY, "1")
+        print(
+            "[SendGuard] Sending was on, but the outreach sender is not ready after this "
+            "start, so sending is now paused: " + " ".join(problems)
+        )
+    return problems
 
 
 def status(live_from: str | None = None) -> dict:

@@ -6,8 +6,12 @@ No network: smtplib / imaplib / boto are replaced with recording fakes.
 Every address here is a placeholder: the "main" domain is configured as
 main-example.com for these tests, standing in for the agency's real domain.
 """
+import ast
 import re
 import smtplib
+import socket
+import ssl
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -52,44 +56,72 @@ def fresh_db(monkeypatch, tmp_path):
 # ---- fakes -------------------------------------------------------------------
 
 class FakeSMTP:
-    instances = []
-    fail_first_send_with = None
+    """Records every call. `script` maps a phase ("starttls", "login",
+    "before_data", "data", "after_data", "quit") to an exception raised there,
+    on the first connection only unless script["always"] is set.
+    send_message goes through self.data(), like smtplib's sendmail does."""
 
-    def __init__(self, host, port, timeout=None):
+    instances = []
+    script = {}
+
+    def __init__(self, host, port, timeout=None, context=None, **kw):
         self.host, self.port, self.timeout = host, port, timeout
+        self.context = context
+        self.tls_context = None
         self.calls = []
         FakeSMTP.instances.append(self)
+
+    def _maybe(self, phase):
+        exc = FakeSMTP.script.get(phase)
+        if exc is not None and (len(FakeSMTP.instances) == 1 or FakeSMTP.script.get("always")):
+            raise exc
 
     def __enter__(self):
         return self
 
     def __exit__(self, *exc):
+        self.quit()
         return False
 
     def ehlo(self, *a):
         self.calls.append("ehlo")
 
-    def starttls(self, *a, **k):
+    def starttls(self, *a, context=None, **k):
         self.calls.append("starttls")
+        self.tls_context = context
+        self._maybe("starttls")
 
     def login(self, user, password):
         self.calls.append(("login", user, password))
+        self._maybe("login")
 
     def send_message(self, msg, from_addr=None, to_addrs=None):
         self.calls.append(("send_message", from_addr, to_addrs))
-        if FakeSMTP.fail_first_send_with is not None and len(FakeSMTP.instances) == 1:
-            raise FakeSMTP.fail_first_send_with
+        self._maybe("before_data")
+        self.data(b"message")
+        self._maybe("after_data")
+        return dict(FakeSMTP.script.get("refused", {}))
+
+    def data(self, payload):
+        self.calls.append("data")
+        self._maybe("data")
+        return (250, b"OK")
 
     def sendmail(self, *a, **k):
         self.calls.append("sendmail")
 
     def quit(self):
         self.calls.append("quit")
+        self._maybe("quit")
+
+    def close(self):
+        self.calls.append("close")
 
 
 class FakeIMAPConn:
     def __init__(self, host, port=993, **kw):
         self.host = host
+        self.kw = kw
         self.calls = []
 
     def login(self, user, password):
@@ -114,8 +146,9 @@ class FakeIMAPConn:
 @pytest.fixture
 def fake_smtp(monkeypatch):
     FakeSMTP.instances = []
-    FakeSMTP.fail_first_send_with = None
+    FakeSMTP.script = {}
     monkeypatch.setattr(smtplib, "SMTP", FakeSMTP)
+    monkeypatch.setattr(smtplib, "SMTP_SSL", FakeSMTP)
     monkeypatch.setattr("emailer.base_sender.db.is_suppressed", lambda email: False)
     monkeypatch.setattr("emailer.base_sender.time.sleep", lambda s: None)
     return FakeSMTP
@@ -181,10 +214,10 @@ def test_identity_never_carries_a_secret(ready):
 def test_smtp_sender_starttls_login_and_retry_on_4xx(ready, fake_smtp, monkeypatch):
     monkeypatch.setattr(config, "OUTREACH_SMTP_HOST", "smtp.example-host.com")
     monkeypatch.setattr(config, "OUTREACH_SMTP_PORT", 2525)
-    fake_smtp.fail_first_send_with = smtplib.SMTPResponseException(421, b"Try again later")
+    fake_smtp.script = {"before_data": smtplib.SMTPResponseException(421, b"Try again later")}
     message_id = get_sender().send_email("lead@shop-example.com", "Subj", "Body")
     assert message_id
-    assert len(fake_smtp.instances) == 2, "a 4xx gets exactly one retry"
+    assert len(fake_smtp.instances) == 2, "a 4xx before DATA gets exactly one retry"
     first = fake_smtp.instances[0]
     assert (first.host, first.port) == ("smtp.example-host.com", 2525)
     assert first.calls.index("starttls") < first.calls.index(("login", OUTREACH, "smtp-secret"))
@@ -193,22 +226,102 @@ def test_smtp_sender_starttls_login_and_retry_on_4xx(ready, fake_smtp, monkeypat
 
 
 def test_smtp_sender_5xx_and_bad_login_are_not_retried(ready, fake_smtp, monkeypatch):
-    fake_smtp.fail_first_send_with = smtplib.SMTPResponseException(550, b"Rejected")
+    fake_smtp.script = {"before_data": smtplib.SMTPResponseException(550, b"Rejected")}
     with pytest.raises(Exception, match="550"):
         get_sender().send_email("lead@shop-example.com", "Subj", "Body")
     assert len(fake_smtp.instances) == 1
 
     fake_smtp.instances.clear()
-    fake_smtp.fail_first_send_with = None
-
-    def bad_login(self, user, password):
-        raise smtplib.SMTPAuthenticationError(535, b"Username and Password not accepted")
-    monkeypatch.setattr(FakeSMTP, "login", bad_login)
+    fake_smtp.script = {"login": smtplib.SMTPAuthenticationError(535, b"Username and Password not accepted")}
     with pytest.raises(Exception) as exc:
         get_sender().send_email("lead@shop-example.com", "Subj", "Body")
     assert "OUTREACH_SMTP_PASSWORD" in str(exc.value)
     assert "smtp-secret" not in str(exc.value)
     assert len(fake_smtp.instances) == 1
+
+
+def _is_verifying(ctx) -> bool:
+    return isinstance(ctx, ssl.SSLContext) and ctx.check_hostname and ctx.verify_mode == ssl.CERT_REQUIRED
+
+
+def test_smtp_sender_verifies_the_server_certificate(ready, fake_smtp):
+    get_sender().send_email("lead@shop-example.com", "Subj", "Body")
+    assert _is_verifying(fake_smtp.instances[0].tls_context)
+
+
+def test_port_465_uses_implicit_tls_with_a_verifying_context(ready, fake_smtp, monkeypatch):
+    ssl_conns = []
+
+    class FakeSSL(FakeSMTP):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            ssl_conns.append(self)
+    monkeypatch.setattr(smtplib, "SMTP_SSL", FakeSSL)
+    monkeypatch.setattr(config, "OUTREACH_SMTP_PORT", 465)
+    assert get_sender().send_email("lead@shop-example.com", "Subj", "Body")
+    assert len(ssl_conns) == 1 and ssl_conns[0].port == 465
+    assert _is_verifying(ssl_conns[0].context)
+    assert "starttls" not in ssl_conns[0].calls
+
+
+def test_legacy_gmail_sender_verifies_the_certificate_too(fake_smtp, monkeypatch):
+    from emailer.gmail_sender import GmailSender
+    monkeypatch.setattr(config, "GMAIL_USER", OUTREACH)
+    monkeypatch.setattr(config, "GMAIL_APP_PASSWORD", "gmail-secret")
+    GmailSender().send_email("lead@shop-example.com", "Subj", "Body")
+    assert _is_verifying(fake_smtp.instances[0].tls_context)
+
+
+def test_a_quit_failure_after_a_successful_send_is_not_retried(ready, fake_smtp):
+    fake_smtp.script = {"quit": smtplib.SMTPResponseException(421, b"closing")}
+    assert get_sender().send_email("lead@shop-example.com", "Subj", "Body")
+    assert len(fake_smtp.instances) == 1, "the message was accepted; a retry would send it twice"
+
+
+@pytest.mark.parametrize("exc", [socket.timeout("timed out"), smtplib.SMTPServerDisconnected("gone"),
+                                 ConnectionResetError("reset")])
+@pytest.mark.parametrize("phase", ["data", "after_data"])
+def test_a_drop_during_or_after_data_is_not_retried(ready, fake_smtp, exc, phase):
+    fake_smtp.script = {phase: exc}
+    with pytest.raises(Exception) as raised:
+        get_sender().send_email("lead@shop-example.com", "Subj", "Body")
+    assert len(fake_smtp.instances) == 1
+    assert "delivery unknown" in str(raised.value).lower()
+    assert "sent folder" in str(raised.value).lower()
+
+
+def test_a_drop_before_data_is_retried(ready, fake_smtp):
+    fake_smtp.script = {"before_data": smtplib.SMTPServerDisconnected("gone")}
+    assert get_sender().send_email("lead@shop-example.com", "Subj", "Body")
+    assert len(fake_smtp.instances) == 2
+
+
+def test_an_explicit_4xx_reply_to_data_is_retried_and_5xx_is_not(ready, fake_smtp):
+    fake_smtp.script = {"data": smtplib.SMTPDataError(451, b"try later")}
+    assert get_sender().send_email("lead@shop-example.com", "Subj", "Body")
+    assert len(fake_smtp.instances) == 2
+
+    fake_smtp.instances.clear()
+    fake_smtp.script = {"data": smtplib.SMTPDataError(554, b"rejected")}
+    with pytest.raises(Exception, match="554"):
+        get_sender().send_email("lead@shop-example.com", "Subj", "Body")
+    assert len(fake_smtp.instances) == 1
+
+
+@pytest.mark.parametrize("exc", [smtplib.SMTPNotSupportedError("STARTTLS extension not supported"),
+                                 ssl.SSLCertVerificationError("certificate verify failed"),
+                                 ssl.SSLError("bad record")])
+def test_tls_failures_are_permanent(ready, fake_smtp, exc):
+    fake_smtp.script = {"starttls": exc}
+    with pytest.raises(Exception):
+        get_sender().send_email("lead@shop-example.com", "Subj", "Body")
+    assert len(fake_smtp.instances) == 1
+
+
+def test_refused_recipients_are_logged(ready, fake_smtp, capsys):
+    fake_smtp.script = {"refused": {"other@shop-example.com": (550, b"no such user")}}
+    assert get_sender().send_email("lead@shop-example.com", "Subj", "Body")
+    assert "other@shop-example.com" in capsys.readouterr().out
 
 
 def test_smtp_sender_without_password_fails_loudly(fake_smtp):
@@ -363,6 +476,9 @@ def test_test_connection_never_sends(ready):
     assert "login" in imap_calls and "select" in imap_calls
     assert ("select", "INBOX", True) in imap_conns[0].calls
     assert "smtp-secret" not in repr(result) and "imap-secret" not in repr(result)
+    assert _is_verifying(smtp_conns[0].tls_context)
+    assert _is_verifying(imap_conns[0].kw.get("ssl_context"))
+    assert imap_conns[0].kw.get("timeout")
 
 
 def test_test_connection_reports_errors_without_secrets(ready):
@@ -412,7 +528,8 @@ def _raw(**headers) -> bytes:
 
 
 class _Mailbox:
-    """A fake IMAP4_SSL connection serving a fixed list of raw header blocks."""
+    """A fake IMAP4_SSL connection serving a fixed list of messages: each is a
+    raw header block, or (header block, body bytes) for the body fetch."""
 
     def __init__(self, messages):
         self.messages = messages
@@ -427,7 +544,11 @@ class _Mailbox:
         return ("OK", [b" ".join(str(i).encode() for i in range(1, len(self.messages) + 1))])
 
     def fetch(self, number, command):
-        return ("OK", [(b"1 (BODY[HEADER]", self.messages[int(number) - 1]), b")"])
+        item = self.messages[int(number) - 1]
+        headers, body = item if isinstance(item, tuple) else (item, b"")
+        if "TEXT" in command:
+            return ("OK", [(b"1 (BODY[TEXT]", body), b")"])
+        return ("OK", [(b"1 (BODY[HEADER]", headers), b")"])
 
     def logout(self):
         pass
@@ -510,16 +631,280 @@ def test_own_outreach_addresses_are_never_replies(two_mailboxes, monkeypatch):
     assert all(not row["replied"] for row in db.get_email_history())
 
 
+def test_smtp_and_imap_logins_are_own_addresses(two_mailboxes, monkeypatch):
+    from emailer import reply_checker
+    from storage import db
+    boxes, _ = two_mailboxes
+    monkeypatch.setattr(config, "OUTREACH_SMTP_USER", "smtp-login@outreach-example.com")
+    monkeypatch.setattr(config, "OUTREACH_IMAP_USER", "imap-login@outreach-example.com")
+    for i, address in enumerate(("smtp-login@outreach-example.com", "imap-login@outreach-example.com")):
+        db.log_email("Self", "outreach-example.com", address, OUTREACH, "S", "B", message_id=f"<own{i}@x>")
+    boxes["imap.outreach-host.com"] = [
+        _raw(**{"Message-ID": "<o1@x>", "From": "smtp-login@outreach-example.com", "Subject": "S"}),
+        _raw(**{"Message-ID": "<o2@x>", "From": "imap-login@outreach-example.com", "Subject": "S"}),
+    ]
+    assert reply_checker.check_replies()["replies"] == 0
+
+
+def test_imap_uses_a_verifying_tls_context_and_a_timeout(fresh_db, ready, monkeypatch):
+    import imaplib
+    from emailer import reply_checker
+    seen = []
+
+    def factory(host, port=993, **kw):
+        seen.append(kw)
+        return _Mailbox([])
+    monkeypatch.setattr(imaplib, "IMAP4_SSL", factory)
+    reply_checker.check_replies()
+    assert seen and _is_verifying(seen[0].get("ssl_context"))
+    assert seen[0].get("timeout") == reply_checker.IMAP_TIMEOUT_SECONDS == 30
+
+
+def test_the_same_reply_in_both_mailboxes_is_recorded_once(two_mailboxes):
+    from emailer import reply_checker
+    from storage import db
+    boxes, _ = two_mailboxes
+    db.log_email("Shop", "shop-example.com", "lead@shop-example.com", OUTREACH, "S", "B",
+                 message_id="<sent@outreach-example.com>")
+    headers = _raw(**{"Message-ID": "<dup@shop-example.com>", "In-Reply-To": "<sent@outreach-example.com>",
+                      "From": "lead@shop-example.com", "Subject": "Re: S"})
+    boxes["imap.outreach-host.com"] = [(headers, b"Yes, this is great, I love it. Let's talk!")]
+    boxes["imap.legacy-host.com"] = [(headers, b"")]
+    summary = reply_checker.check_replies()
+    assert summary["replies"] == 1
+    replies = db.get_replies()
+    assert len(replies) == 1 and replies[0]["sentiment"] == "positive"
+
+
+# ---- follow-ups only after a fresh reply scan --------------------------------------
+
+def test_a_successful_scan_records_its_time_per_mailbox(two_mailboxes):
+    from emailer import reply_checker
+    boxes, _ = two_mailboxes
+    boxes["imap.legacy-host.com"] = None
+    reply_checker.check_replies()
+    assert reply_checker.last_scan_at("outreach") is not None
+    assert reply_checker.last_scan_at("legacy") is None, "a failed mailbox must not look scanned"
+    assert reply_checker.outreach_replies_fresh(max_age_hours=6) is True
+
+
+def test_outreach_replies_are_stale_after_a_failed_or_old_scan(two_mailboxes):
+    from emailer import reply_checker
+    from storage import db
+    boxes, _ = two_mailboxes
+    assert reply_checker.outreach_replies_fresh() is False          # never scanned
+    boxes["imap.outreach-host.com"] = None
+    reply_checker.check_replies()                                    # legacy ok, outreach failed
+    assert reply_checker.outreach_replies_fresh() is False
+    old = (datetime.now(timezone.utc) - timedelta(hours=7)).isoformat()
+    db.set_setting(reply_checker.SCAN_KEY_PREFIX + "outreach", old)
+    assert reply_checker.outreach_replies_fresh(max_age_hours=6) is False
+    assert reply_checker.outreach_replies_fresh(max_age_hours=8) is True
+
+
+def test_replies_count_as_fresh_when_no_outreach_mailbox_is_configured(fresh_db, monkeypatch):
+    from emailer import reply_checker
+    monkeypatch.setattr(config, "OUTREACH_FROM_EMAIL", "")
+    assert reply_checker.outreach_replies_fresh() is True
+
+
+class _Recorder:
+    def __init__(self):
+        self.calls = []
+
+    def __getattr__(self, name):
+        if name.startswith("__"):
+            raise AttributeError(name)
+
+        def record(*a, **k):
+            self.calls.append(name)
+            return []
+        return record
+
+
+def test_run_followups_refuses_without_a_fresh_outreach_scan(fresh_db, monkeypatch, capsys):
+    import asyncio
+    import main as main_module
+    from emailer import reply_checker
+    sheets, ses = _Recorder(), _Recorder()
+    monkeypatch.setattr(main_module, "sheets", sheets)
+    monkeypatch.setattr(main_module, "ses", ses)
+    monkeypatch.setattr(reply_checker, "outreach_replies_fresh", lambda max_age_hours=6: False)
+    asyncio.run(main_module.run_followups())
+    assert sheets.calls == [] and ses.calls == []
+    assert "reply" in capsys.readouterr().out.lower()
+
+    monkeypatch.setattr(reply_checker, "outreach_replies_fresh", lambda max_age_hours=6: True)
+    asyncio.run(main_module.run_followups())
+    assert sheets.calls == ["get_leads_for_followup"]
+
+
+# ---- readiness survives restarts -------------------------------------------------
+
+class _Recording(BaseSender):
+    provider_name = "recording"
+
+    def __init__(self, from_email=OUTREACH, **kw):
+        super().__init__(from_email=from_email, **kw)
+        self.transport_calls = []
+
+    def _transport_send(self, msg, to_email):
+        self.transport_calls.append(to_email)
+
+    def check_quota(self):
+        return {"Max24HourSend": 1, "SentLast24Hours": 0, "Remaining": 1}
+
+
+@pytest.mark.real_send_guard
+def test_guard_refuses_a_main_domain_reply_to(fresh_db, ready, monkeypatch):
+    monkeypatch.setattr("emailer.base_sender.db.is_suppressed", lambda email: False)
+    send_guard.set_paused(False)
+    with pytest.raises(SendRefused) as exc:
+        send_guard.check(OUTREACH, "x@y.com", reply_to=LEGACY_REPLIES)
+    assert exc.value.code == "main_domain_sender"
+    send_guard.check(OUTREACH, "x@y.com", reply_to=OUTREACH)    # passes
+
+    sender = _Recording(reply_to=LEGACY_REPLIES)
+    with pytest.raises(SendRefused):
+        sender.send_email("x@y.com", "S", "B")
+    assert sender.send_followup("x@y.com", "S", "B") is False
+    assert sender.transport_calls == []
+    assert _Recording(reply_to=OUTREACH).send_email("x@y.com", "S", "B")
+
+
+@pytest.mark.real_send_guard
+def test_startup_pauses_sending_when_readiness_fails(fresh_db, ready, monkeypatch, capsys):
+    send_guard.set_paused(False)
+    assert send_guard.pause_if_not_ready(live_from=OUTREACH) == []
+    assert send_guard.is_paused() is False
+
+    monkeypatch.setattr(config, "OUTREACH_IMAP_PASSWORD", "")
+    monkeypatch.setattr(config, "OUTREACH_SMTP_PASSWORD", "")
+    problems = send_guard.pause_if_not_ready(live_from=OUTREACH)
+    assert problems and send_guard.is_paused() is True
+    assert "paused" in capsys.readouterr().out.lower()
+
+
+@pytest.mark.real_send_guard
+def test_startup_pauses_when_the_live_sender_is_wrong(fresh_db, ready):
+    send_guard.set_paused(False)
+    assert send_guard.pause_if_not_ready(live_from=MAIN)
+    assert send_guard.is_paused() is True
+
+
+@pytest.mark.real_send_guard
+def test_startup_leaves_a_paused_app_paused(fresh_db, ready):
+    assert send_guard.pause_if_not_ready(live_from=OUTREACH) == []
+    assert send_guard.is_paused() is True
+
+
+def test_app_startup_runs_the_readiness_check(fresh_db, monkeypatch):
+    from fastapi.testclient import TestClient
+    import app as app_module
+    calls = []
+    monkeypatch.setattr(send_guard, "pause_if_not_ready", lambda live_from=None: calls.append(live_from) or [])
+    with TestClient(app_module.app):
+        pass
+    assert calls == [app_module._sender_address(app_module.ses)]
+
+
+def test_scheduler_start_runs_the_readiness_check(monkeypatch):
+    import inspect
+    import main as main_module
+    import scheduler
+    calls = []
+    monkeypatch.setattr(send_guard, "pause_if_not_ready", lambda live_from=None: calls.append(live_from) or [])
+    scheduler._enforce_send_readiness()
+    assert calls == [getattr(main_module.ses, "from_email", "") or ""]
+    src = inspect.getsource(scheduler.start_scheduler)
+    assert src.index("_enforce_send_readiness()") < src.index("add_job")
+
+
+# ---- header input validation -------------------------------------------------------
+
+@pytest.mark.parametrize("name", ["Alex\r\nBcc: x@evil.com", "Alex <x@evil.com>", "alex@evil.com", "Alex\nSender"])
+def test_readiness_refuses_an_unsafe_display_name(monkeypatch, name):
+    make_outreach_ready(monkeypatch, OUTREACH)
+    monkeypatch.setattr(config, "OUTREACH_FROM_NAME", name)
+    assert any("OUTREACH_FROM_NAME" in p for p in outreach_config.readiness()["problems"])
+    sender = outreach_config.build_sender()
+    header = sender._build_initial_message("lead@shop-example.com", "S", "B", "<m@x>")["From"]
+    assert "\n" not in header and "\r" not in header and "evil" not in header
+
+
+def test_readiness_refuses_a_display_name_style_from_address(monkeypatch):
+    make_outreach_ready(monkeypatch, f"{NAME} <{OUTREACH}>")
+    problems = outreach_config.readiness()["problems"]
+    assert any("bare address" in p for p in problems)
+    assert outreach_config.build_sender().from_email == OUTREACH    # envelope gets the bare address
+
+
+@pytest.mark.parametrize("address", [f"{OUTREACH}\r\nBcc: x@evil.com", "two@a.com, three@b.com", "no-at-sign"])
+def test_readiness_refuses_a_malformed_from_address(monkeypatch, address):
+    make_outreach_ready(monkeypatch, address)
+    assert not outreach_config.readiness()["ready"]
+
+
+def test_a_lookalike_of_the_main_domain_is_rejected(monkeypatch):
+    lookalike = "sender@main-exаmple.com"          # Cyrillic a
+    make_outreach_ready(monkeypatch, lookalike)
+    problems = outreach_config.readiness()["problems"]
+    assert problems and any("ASCII" in p for p in problems)
+
+
+def test_a_fullwidth_spelling_of_the_main_domain_is_the_main_domain():
+    fullwidth = "owner@ｍａｉｎ-example.com"   # fullwidth "main"
+    assert send_guard.domain_of(fullwidth) == MAIN_DOMAIN
+    assert send_guard.is_main_domain(send_guard.domain_of(fullwidth)) is True
+
+
+@pytest.mark.real_send_guard
+def test_guard_refuses_a_lookalike_from(fresh_db, ready):
+    send_guard.set_paused(False)
+    with pytest.raises(SendRefused):
+        send_guard.check("sender@outreach-exаmple.com", "x@y.com")
+
+
+# ---- PDFs and the audit card show the live sender -------------------------------------
+
+def test_reports_use_the_live_senders_reply_address():
+    import app as app_module
+    src = (ROOT / "app.py").read_text(encoding="utf-8")
+    assert "config.REPLY_TO_EMAIL" not in src
+    assert '"sender_email": config.FROM_EMAIL' not in src
+    sender = BaseSender(OUTREACH, reply_to="replies@outreach-example.com")
+    assert app_module._sender_reply_to(sender) == "replies@outreach-example.com"
+
+
 # ---- the real sender address is logged -------------------------------------------
+
+def _log_email_calls(tree):
+    """Every db.log_email(...) call and every asyncio.to_thread(db.log_email, ...)
+    call, as the list of its arguments after the function itself."""
+    def is_log_email(node):
+        return (isinstance(node, ast.Attribute) and node.attr == "log_email"
+                and isinstance(node.value, ast.Name) and node.value.id == "db")
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        if is_log_email(node.func):
+            yield node.args, node.keywords
+        elif node.args and is_log_email(node.args[0]):
+            yield node.args[1:], node.keywords
+
 
 def test_log_email_uses_real_sender_address():
     for rel in ("app.py", "main.py"):
-        src = (ROOT / rel).read_text(encoding="utf-8")
-        calls = [m.start() for m in re.finditer(r"db\.log_email\s*,", src)]
+        tree = ast.parse((ROOT / rel).read_text(encoding="utf-8"))
+        calls = list(_log_email_calls(tree))
         assert calls, rel
-        for at in calls:
-            args = src[at:src.index(")", at)]
-            assert "config.FROM_EMAIL" not in args, f"{rel}: {args}"
+        for args, keywords in calls:
+            assert len(args) >= 4, f"{rel}: {ast.unparse(args[0]) if args else ''}"
+            sender_arg = ast.unparse(args[3])
+            assert "FROM_EMAIL" not in sender_arg, f"{rel}: sender is {sender_arg}"
+            everything = " ".join(ast.unparse(a) for a in args) + " ".join(ast.unparse(k.value) for k in keywords)
+            assert "config.FROM_EMAIL" not in everything, rel
 
 
 def test_banner_has_a_test_connection_button():

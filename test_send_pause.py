@@ -44,6 +44,9 @@ def fresh_db(monkeypatch, tmp_path):
     monkeypatch.setattr(config, "MAIN_SENDING_DOMAINS", ["mmga.agency"], raising=False)
     monkeypatch.setattr(config, "OUTREACH_REQUIRED", True, raising=False)
     monkeypatch.setattr(config, "OUTREACH_FROM_EMAIL", "", raising=False)
+    # The guard also refuses a main-domain Reply-To; the machine's .env may
+    # set one (it defaults to FROM_EMAIL), which these tests are not about.
+    monkeypatch.setattr(config, "REPLY_TO_EMAIL", "", raising=False)
     return tmp_path
 
 

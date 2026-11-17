@@ -137,7 +137,7 @@ class _FakeIMAP:
     # that isn't specifically about sentiment/opt-out content.
     bodies: dict = {}
 
-    def __init__(self, host, port):
+    def __init__(self, host, port, **kw):
         pass
 
     def login(self, user, password):

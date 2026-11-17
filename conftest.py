@@ -19,8 +19,11 @@ def _no_outreach_sender_from_the_real_env(monkeypatch):
     # would try to scan it. Tests that need an outreach sender set it up
     # explicitly (import_test_support.make_outreach_ready).
     for name in ("OUTREACH_FROM_EMAIL", "OUTREACH_REPLY_TO", "OUTREACH_SMTP_USER",
-                 "OUTREACH_SMTP_PASSWORD", "OUTREACH_IMAP_USER", "OUTREACH_IMAP_PASSWORD"):
+                 "OUTREACH_SMTP_PASSWORD", "OUTREACH_IMAP_USER", "OUTREACH_IMAP_PASSWORD",
+                 # no test may hold real AWS credentials (tests that need SES set fakes)
+                 "AWS_ACCESS_KEY", "AWS_SECRET_KEY"):
         monkeypatch.setattr(config, name, "", raising=False)
+    monkeypatch.setattr(config, "OUTREACH_PROVIDER", "smtp", raising=False)
 
 
 @pytest.fixture(autouse=True)
@@ -36,6 +39,9 @@ def _permissive_send_guard(request, monkeypatch):
     monkeypatch.setattr(send_guard, "check", lambda *a, **k: None)
     monkeypatch.setattr(send_guard, "check_legacy_route", lambda *a, **k: None, raising=False)
     monkeypatch.setattr(send_guard, "is_paused", lambda: False)
+    # The startup readiness check would write the pause setting to whatever
+    # database the app points at; guard tests call it for real.
+    monkeypatch.setattr(send_guard, "pause_if_not_ready", lambda *a, **k: [])
 
 
 @pytest.fixture(autouse=True)

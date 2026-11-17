@@ -33,9 +33,10 @@ class FakeIMAP:
     messages: list = []
     instances: list = []
 
-    def __init__(self, host, port):
+    def __init__(self, host, port, **kw):
         self.host = host
         self.port = port
+        self.kw = kw
         self.logged_in_as = None
         self.selected = None
         self.readonly = None

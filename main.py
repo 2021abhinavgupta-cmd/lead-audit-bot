@@ -36,6 +36,8 @@ except Exception as e:
 
 YOUR_NAME = os.getenv("YOUR_NAME", "Kshitij Gupta")
 emails_sent = 0
+# Follow-ups need a successful outreach reply scan at most this old.
+FOLLOWUP_REPLY_SCAN_MAX_AGE_HOURS = 6
 
 # ==============================================================================
 # Core Pipeline
@@ -262,6 +264,17 @@ async def run_followups():
     """Run follow-up drip campaigns."""
     if send_guard.is_paused():
         print("[Batch] Sending is paused; nothing to do.")
+        return
+    # A follow-up to someone who already replied is the worst email this app
+    # can send. Without a recent successful scan of the outreach mailbox we do
+    # not know who replied, so no follow-up goes out at all.
+    from emailer import reply_checker
+    if not reply_checker.outreach_replies_fresh(max_age_hours=FOLLOWUP_REPLY_SCAN_MAX_AGE_HOURS):
+        print(
+            "[Batch] Follow-ups skipped: the outreach mailbox has not been scanned for replies "
+            f"successfully in the last {FOLLOWUP_REPLY_SCAN_MAX_AGE_HOURS} hours. Run a reply check "
+            "(and fix the IMAP settings if it fails), then try again."
+        )
         return
     print("--- Starting Follow-up Batch ---")
 

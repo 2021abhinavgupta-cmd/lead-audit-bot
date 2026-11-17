@@ -834,7 +834,7 @@ class BaseSender:
             Exception: if the transport rejected or failed the send, with the
             server's real error message preserved.
         """
-        send_guard.check(self.from_email, to_email, kind=send_kind)
+        send_guard.check(self.from_email, to_email, kind=send_kind, reply_to=self.reply_to)
         if db.is_suppressed(to_email):
             print(f"Skipping {to_email}: on the unsubscribe/suppression list")
             return False
@@ -872,7 +872,7 @@ class BaseSender:
         """
         for attempt in range(self._RETRIES + 1):
             if attempt:
-                send_guard.check(self.from_email, to_email, kind=send_kind)
+                send_guard.check(self.from_email, to_email, kind=send_kind, reply_to=self.reply_to)
             message_id = make_msgid(domain=self._msgid_domain())
             msg = build(message_id)
             try:
@@ -897,7 +897,7 @@ class BaseSender:
         check, retry and error behavior as send_email; returns the Message-ID,
         or False for a suppressed recipient.
         """
-        send_guard.check(self.from_email, to_email, kind=send_kind)
+        send_guard.check(self.from_email, to_email, kind=send_kind, reply_to=self.reply_to)
         if db.is_suppressed(to_email):
             print(f"Skipping {to_email}: on the unsubscribe/suppression list")
             return False
@@ -910,7 +910,7 @@ class BaseSender:
 
     def _followup_allowed(self, to_email: str) -> bool:
         try:
-            send_guard.check(self.from_email, to_email, kind="followup")
+            send_guard.check(self.from_email, to_email, kind="followup", reply_to=self.reply_to)
             return True
         except send_guard.SendRefused as e:
             print(f"[{self.provider_name}] Follow-up refused ({e.code}): {e.message}")

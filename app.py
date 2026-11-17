@@ -72,6 +72,13 @@ async def _lifespan(_app: FastAPI):
         await asyncio.to_thread(audit_runner.reset_stale_running)
     except Exception as e:
         print(f"[Import] Could not reset stale audit state: {e}")
+    # Env vars can change across a restart: if sending is on but the outreach
+    # sender is no longer ready (or this process sends as another address),
+    # pause it now and log why.
+    try:
+        await asyncio.to_thread(send_guard.pause_if_not_ready, _sender_address(ses))
+    except Exception as e:
+        print(f"[SendGuard] Readiness check at startup failed: {e}")
     yield
 
 
@@ -1210,7 +1217,7 @@ async def _audit_lead_impl(req: AuditRequest, background_tasks: BackgroundTasks)
         result = {
             "email": email,
             "extra_emails": extra_emails,
-            "sender_email": config.FROM_EMAIL,
+            "sender_email": _sender_address(ses),
             "subject": subject,
             "body": body,
             "page_speed_score": web_data.page_speed_score,
@@ -1392,12 +1399,12 @@ def _enforce_presend_gate(to_email: str, subject: str, body: str) -> None:
         })
 
 
-async def _guard_send(from_email: str, to_email: str, kind: str) -> None:
+async def _guard_send(from_email: str, to_email: str, kind: str, reply_to: str | None = None) -> None:
     """The global send guard, first thing in every send route: 423 while
-    sending is paused, 409 for a From the guard will not allow. Runs before
-    any cap check, claim or Sheets read, so a refusal changes nothing."""
+    sending is paused, 409 for a From (or Reply-To) the guard will not allow.
+    Runs before any cap check, claim or Sheets read, so a refusal changes nothing."""
     try:
-        await asyncio.to_thread(send_guard.check, from_email, to_email, kind=kind)
+        await asyncio.to_thread(send_guard.check, from_email, to_email, kind=kind, reply_to=reply_to)
     except send_guard.SendRefused as e:
         raise HTTPException(status_code=e.http_status, detail=e.to_detail())
 
@@ -1405,6 +1412,12 @@ async def _guard_send(from_email: str, to_email: str, kind: str) -> None:
 def _sender_address(sender) -> str:
     """The From a sender will use (tests swap in fakes without one)."""
     return getattr(sender, "from_email", None) or config.FROM_EMAIL or ""
+
+
+def _sender_reply_to(sender) -> str:
+    """Where replies to this sender land: the address shown as the contact on
+    PDFs, cards and designed emails (the outreach mailbox once configured)."""
+    return getattr(sender, "reply_to", None) or _sender_address(sender)
 
 
 async def _prepare_import_send(req: SendRequest) -> tuple[dict, list[tuple[str, bytes]] | None]:
@@ -1447,7 +1460,7 @@ async def send_email(
     try:
         # Global pause / sender identity first: before the cap check and,
         # above all, before an import lead is claimed approved -> sent.
-        await _guard_send(_sender_address(ses), req.email, "first_touch")
+        await _guard_send(_sender_address(ses), req.email, "first_touch", _sender_reply_to(ses))
 
         # Enforce the daily sending cap HERE, because this is the only path
         # emails actually go out on. main.py's batch loop has its own
@@ -1966,7 +1979,7 @@ async def send_followup_route(
     history row itself rather than trusting them from the client — only
     the subject/body a human may have edited come from the request body.
     """
-    await _guard_send(_sender_address(ses), "", "followup")
+    await _guard_send(_sender_address(ses), "", "followup", _sender_reply_to(ses))
 
     sent_today = await asyncio.to_thread(db.count_emails_sent_today)
     if sent_today >= config.DAILY_EMAIL_LIMIT:
@@ -1994,7 +2007,7 @@ async def send_followup_route(
         # send_followup returns False for a guard refusal too (paused between
         # the check above and the send, or during a retry wait). Ask the guard
         # again so that case answers 423/409, not the suppression message.
-        await _guard_send(_sender_address(ses), to_email, "followup")
+        await _guard_send(_sender_address(ses), to_email, "followup", _sender_reply_to(ses))
         raise HTTPException(status_code=400, detail="Send failed — recipient may be on the suppression list, or the transport rejected it. Check server logs.")
 
     await asyncio.to_thread(db.log_cost, "AWS SES", 0.0001, description=f"Follow-up to {to_email}")
@@ -2221,7 +2234,7 @@ async def social_send(
         return {"sent": False, "error": str(e)}
     # The sender's real From, outside the try below, which would turn the
     # refusal into {"sent": false}.
-    await _guard_send(_sender_address(sender), req.target, "social")
+    await _guard_send(_sender_address(sender), req.target, "social", _sender_reply_to(sender))
     _enforce_presend_gate(req.target, req.subject, req.body)
     try:
         message_id = await asyncio.to_thread(
@@ -2593,7 +2606,7 @@ async def import_draft(
     if lead.get("audit_status") == "done":
         call = functools.partial(
             import_drafting.draft_designed, lead, auditor,
-            your_name=your_name, reply_to=config.REPLY_TO_EMAIL,
+            your_name=your_name, reply_to=_sender_reply_to(ses),
         )
     else:
         call = functools.partial(import_drafting.draft_lead, lead, auditor, your_name=your_name)
@@ -2784,7 +2797,7 @@ async def _run_report_job(job_id: str, website: str, company: str) -> None:
         job.update(stage="Writing the PDF", queued=False)
         built = reporting_report.build_report(
             company, website, collected,
-            contact_email=config.REPLY_TO_EMAIL or config.FROM_EMAIL or "",
+            contact_email=_sender_reply_to(ses) or "",
         )
         pdf = await reporting_report.render_pdf(reporting_report.render_html(built))
         os.makedirs(REPORTS_DIR, exist_ok=True)
@@ -3021,7 +3034,7 @@ async def social_pdf(
         page = reporting_social_pdf.build_long_html(
             data,
             sender_name=os.getenv("YOUR_NAME", "Kshitij Gupta"),
-            sender_email=config.REPLY_TO_EMAIL or config.FROM_EMAIL or "",
+            sender_email=_sender_reply_to(ses) or "",
         )
     # the long audit is full bleed pages in the website report's theme
     margin = 14 if req.mode == "small" else reporting_social_pdf.LONG_MARGIN_MM
@@ -3101,7 +3114,7 @@ async def combined_pdf(
     page = reporting_social_pdf.build_long_html(
         data,
         sender_name=os.getenv("YOUR_NAME", "Kshitij Gupta"),
-        sender_email=config.REPLY_TO_EMAIL or config.FROM_EMAIL or "",
+        sender_email=_sender_reply_to(ses) or "",
         start_page=website_pages + 1,
     )
     try:

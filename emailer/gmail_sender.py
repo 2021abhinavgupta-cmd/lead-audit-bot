@@ -28,6 +28,7 @@ Two constraints worth knowing before switching to this:
 
 import smtplib
 import socket
+import ssl
 
 import config
 from storage import db
@@ -70,7 +71,9 @@ class GmailSender(BaseSender):
         # would spend most of its life stale for no measurable gain.
         try:
             with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=SMTP_TIMEOUT_SECONDS) as server:
-                server.starttls()
+                # Verify the certificate and host name before the App Password
+                # crosses the wire.
+                server.starttls(context=ssl.create_default_context())
                 server.login(self.user, self.password)
                 server.send_message(msg, from_addr=self.from_email, to_addrs=self._envelope_recipients(to_email, msg))
 

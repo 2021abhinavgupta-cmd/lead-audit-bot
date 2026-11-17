@@ -111,10 +111,27 @@ async def ingest_leads():
     print("--- Lead Ingestion Complete ---")
 
 
+def _enforce_send_readiness():
+    """
+    The scheduler is its own process with its own sender (main.ses), built
+    from the env vars of THIS start. If sending is on but that sender is not
+    the ready outreach mailbox any more, pause sending (and log why) before
+    any job can run.
+    """
+    import main
+    from emailer import send_guard
+
+    try:
+        send_guard.pause_if_not_ready(live_from=getattr(main.ses, "from_email", "") or "")
+    except Exception as e:
+        print(f"[SendGuard] Readiness check at scheduler start failed: {e}")
+
+
 def start_scheduler():
     """
     Start the blocking APScheduler.
     """
+    _enforce_send_readiness()
     scheduler = BlockingScheduler(timezone="Asia/Kolkata")
     
     # 1) Send emails Mon-Fri at 10:00 AM IST

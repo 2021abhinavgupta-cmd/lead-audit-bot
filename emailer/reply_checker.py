@@ -38,6 +38,7 @@ follow-up sequence can tell "replied, sounds interested" apart from
 import email
 import imaplib
 import re
+import ssl
 from datetime import datetime, timedelta, timezone
 from email.utils import parseaddr
 
@@ -47,6 +48,11 @@ import config
 from storage import db
 
 IMAP_PORT = 993
+# Socket timeout for every IMAP operation: a hung server fails the mailbox
+# (and leaves its last good scan time stale) instead of blocking forever.
+IMAP_TIMEOUT_SECONDS = 30
+# app_settings key prefix for "last successful scan" per mailbox label.
+SCAN_KEY_PREFIX = "reply_scan_ok_at:"
 # Enough to identify and match a reply; deliberately not the body.
 _HEADER_FIELDS = (
     "MESSAGE-ID IN-REPLY-TO REFERENCES FROM SUBJECT DATE "
@@ -399,6 +405,7 @@ def check_replies(lookback_days: int | None = None) -> dict:
         for a in (
             config.FROM_EMAIL, config.REPLY_TO_EMAIL, config.BCC_EMAIL,
             outreach["from_email"], outreach["reply_to"],
+            outreach["smtp_user"], outreach["imap_user"],
             *(box["user"] for box in boxes),
         )
         if a
@@ -408,11 +415,15 @@ def check_replies(lookback_days: int | None = None) -> dict:
     summary = {"scanned": 0, "replies": 0, "auto_replies": 0, "bounces": 0, "unmatched": 0,
                "unsubscribe_requests": 0, "mailboxes": {}}
 
+    # A reply can sit in both mailboxes (a forward, a shared alias). Recording
+    # it twice would overwrite the first scan's sentiment with the second's.
+    seen_ids: set = set()
     errors = []
     for box in boxes:
         try:
-            _scan_mailbox(box, since, sent_by_msgid, sent_by_address, own_addresses, summary)
+            _scan_mailbox(box, since, sent_by_msgid, sent_by_address, own_addresses, summary, seen_ids)
             summary["mailboxes"][box["label"]] = "ok"
+            _record_scan_ok(box["label"])
         except Exception as e:
             text = str(e).replace(box["password"], "***") if box["password"] else str(e)
             print(f"[Replies] The {box['label']} mailbox could not be scanned: {text}")
@@ -431,11 +442,52 @@ def check_replies(lookback_days: int | None = None) -> dict:
     return summary
 
 
+def _record_scan_ok(label: str) -> None:
+    try:
+        db.set_setting(SCAN_KEY_PREFIX + label, datetime.now(timezone.utc).isoformat())
+    except Exception as e:
+        print(f"[Replies] Could not record the {label} scan time: {e}")
+
+
+def last_scan_at(label: str) -> datetime | None:
+    """When the `label` mailbox was last scanned without an error, or None."""
+    try:
+        value = db.get_setting(SCAN_KEY_PREFIX + label)
+        if not value:
+            return None
+        at = datetime.fromisoformat(value)
+        return at if at.tzinfo else at.replace(tzinfo=timezone.utc)
+    except Exception as e:
+        print(f"[Replies] Could not read the {label} scan time: {e}")
+        return None
+
+
+def outreach_replies_fresh(max_age_hours: float = 6) -> bool:
+    """
+    True when follow-ups may rely on the reply data: the outreach mailbox was
+    scanned successfully within `max_age_hours`. A failed scan never counts,
+    so a broken IMAP login stops follow-ups instead of mailing someone whose
+    reply was never read. True when no outreach sender is configured at all
+    (nothing can be sent then anyway; the send guard refuses).
+    """
+    if not (config.OUTREACH_FROM_EMAIL or "").strip():
+        return True
+    at = last_scan_at("outreach")
+    if at is None:
+        return False
+    return datetime.now(timezone.utc) - at <= timedelta(hours=max_age_hours)
+
+
 def _scan_mailbox(box: dict, since: str, sent_by_msgid: dict, sent_by_address: dict,
-                  own_addresses: set, summary: dict) -> None:
+                  own_addresses: set, summary: dict, seen_ids: set | None = None) -> None:
     """Scan one mailbox's INBOX (read only) into `summary`. Raises on a
-    connection, login or search failure; a single bad message is skipped."""
-    connection = imaplib.IMAP4_SSL(box["host"], IMAP_PORT)
+    connection, login or search failure; a single bad message is skipped.
+    TLS is verified and every socket operation times out, so one hung server
+    cannot stall the scan (or the follow-ups waiting on it)."""
+    seen_ids = set() if seen_ids is None else seen_ids
+    connection = imaplib.IMAP4_SSL(
+        box["host"], IMAP_PORT, ssl_context=ssl.create_default_context(), timeout=IMAP_TIMEOUT_SECONDS,
+    )
     try:
         connection.login(box["user"], box["password"])
         connection.select("INBOX", readonly=True)
@@ -448,7 +500,8 @@ def _scan_mailbox(box: dict, since: str, sent_by_msgid: dict, sent_by_address: d
         summary["scanned"] += len(message_numbers)
 
         for number in message_numbers:
-            _handle_message(connection, number, sent_by_msgid, sent_by_address, own_addresses, summary)
+            _handle_message(connection, number, sent_by_msgid, sent_by_address, own_addresses, summary,
+                            seen_ids)
     finally:
         try:
             connection.logout()
@@ -457,9 +510,11 @@ def _scan_mailbox(box: dict, since: str, sent_by_msgid: dict, sent_by_address: d
 
 
 def _handle_message(connection, number, sent_by_msgid: dict, sent_by_address: dict,
-                    own_addresses: set, summary: dict) -> None:
+                    own_addresses: set, summary: dict, seen_ids: set | None = None) -> None:
     """Classify and record one message. A message that cannot be parsed is
-    skipped with a log line rather than aborting the mailbox scan."""
+    skipped with a log line rather than aborting the mailbox scan. A
+    Message-ID already handled in this scan (the same reply in a second
+    mailbox) is skipped."""
     try:
         status, fetched = connection.fetch(number, f"(BODY.PEEK[HEADER.FIELDS ({_HEADER_FIELDS})])")
         if status != "OK" or not fetched or not isinstance(fetched[0], tuple):
@@ -467,6 +522,10 @@ def _handle_message(connection, number, sent_by_msgid: dict, sent_by_address: di
 
         headers = _headers_from_raw(fetched[0][1])
         reply_message_id = (headers.get("message-id") or "").strip()
+        if reply_message_id and seen_ids is not None:
+            if reply_message_id in seen_ids:
+                return
+            seen_ids.add(reply_message_id)
         sender = parseaddr(headers.get("from", ""))[1].lower()
 
         # Our own mail is never a reply. BCC_EMAIL copies of every send
