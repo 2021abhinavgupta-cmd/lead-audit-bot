@@ -413,6 +413,34 @@ def test_an_audit_saved_while_the_pdf_renders_is_not_queued_stale(env, monkeypat
     assert not os.path.isdir(service.PDF_DIR) or not os.listdir(service.PDF_DIR)
 
 
+def test_an_audit_save_racing_the_queue_commit_fails_its_compare_and_set(env, monkeypatch):
+    """The audit is saved after the queue step checked the audit's version but
+    before its lead compare and set (here: while the PDF file is written). The
+    save bumps the lead's updated_at unconditionally, even when rescoring
+    fails, so the stale render is never queued."""
+    lead_id = _queueable(env)
+    real_write = service._write_pdf
+
+    def broken_score(*a, **k):
+        raise RuntimeError("scoring down")
+
+    def save_meanwhile(lid, pdf):
+        lead = store.get_lead(lid)
+        clean, problems = audits.validate_manual_audit(
+            _audit(brand_observation="A different observation about the grid."), lead=lead)
+        assert not problems
+        monkeypatch.setattr(audits.leads, "score", broken_score)
+        before = store.get_lead(lid)["updated_at"]
+        audits.save_manual_audit(lid, clean, auditor="Claude")
+        assert store.get_lead(lid)["updated_at"] != before
+        return real_write(lid, pdf)
+
+    monkeypatch.setattr(service, "_write_pdf", save_meanwhile)
+    r = env.post(f"/api/outreach/leads/{lead_id}/queue")
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "lead_changed"
+    assert store.get_lead(lead_id)["status"] == "ready"
+
+
 def test_patch_on_queued_lead_unqueues_and_removes_rendered_copy(env):
     lead_id = _queueable(env)
     assert env.post(f"/api/outreach/leads/{lead_id}/queue").status_code == 200
@@ -582,6 +610,24 @@ def test_a_lead_from_a_sent_import_lead_is_blocked_as_already_emailed(env):
     _save_audit(env, lead_id)
     assert env.get(f"/api/outreach/leads/{lead_id}").json()["blockers"] == []
     import_store.update_lead(import_id, status="sent")
+    assert "Already emailed" in _blockers(env, lead_id)
+
+
+def test_has_been_emailed_matches_co_recipients_and_exempts_only_named_rows(env):
+    db.log_email("A", "", "lead@x.example", REPLY_TO, "s", "b", extra_emails=["Co.Founder@X.example"])
+    row = _rows("email_history")  # the id of the only row
+    assert db.has_been_emailed("co.founder@x.example")
+    assert db.has_been_emailed(" LEAD@x.example ")
+    assert not db.has_been_emailed("founder@x.example"), "a substring of another address is not a match"
+    # Explicit exemption only: a later touch passes the lead's own day 1 row.
+    assert not db.has_been_emailed("lead@x.example", exclude_history_ids=[row])
+    assert not db.has_been_emailed("co.founder@x.example", exclude_history_ids=[row])
+    assert db.has_been_emailed("lead@x.example", exclude_history_ids=[row + 1])
+
+
+def test_a_co_recipient_of_an_earlier_send_is_blocked_as_already_emailed(env):
+    lead_id = _queueable(env)
+    db.log_email("Other", "", "someone@else.example", REPLY_TO, "s", "b", extra_emails=["founder@glowco.in"])
     assert "Already emailed" in _blockers(env, lead_id)
 
 

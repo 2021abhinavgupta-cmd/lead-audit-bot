@@ -555,21 +555,41 @@ def count_emails_sent_since(utc_iso: str) -> int:
     return row[0] if row else 0
 
 
-def has_been_emailed(email: str) -> bool:
-    """True when email_history holds any send (any variant) to this address,
-    compared lowercased like import_store.load_blockers (and trimmed)."""
+def has_been_emailed(email: str, *, exclude_history_ids=()) -> bool:
+    """True when email_history holds any send (any variant, including a
+    "delivery unknown" one) to this address, as the main recipient or as a
+    co-recipient on the To line (extra_emails, the same message per
+    get_co_recipients). Compared lowercased and trimmed, like
+    import_store.load_blockers.
+
+    exclude_history_ids: rows to ignore, explicitly. A later gate on the same
+    lead (its day 4 touch) passes the lead's own day 1 row here; nothing else
+    should."""
     address = (email or "").strip().lower()
     if not address:
         return False
+    excluded = sorted({int(i) for i in (exclude_history_ids or ()) if i is not None})
+    not_in = f" AND id NOT IN ({', '.join('?' * len(excluded))})" if excluded else ""
     init_db()
     conn = sqlite3.connect(DB_PATH)
     try:
         row = conn.execute(
-            "SELECT 1 FROM email_history WHERE lower(trim(target_email)) = ? LIMIT 1", (address,)
+            f"SELECT 1 FROM email_history WHERE lower(trim(target_email)) = ?{not_in} LIMIT 1",
+            (address, *excluded),
         ).fetchone()
+        if row is not None:
+            return True
+        # instr, not LIKE: an address may hold "_" or "%". Candidates are then
+        # decoded and compared exactly, so a longer address containing this one
+        # is not a match.
+        candidates = conn.execute(
+            f"SELECT extra_emails FROM email_history WHERE extra_emails IS NOT NULL "
+            f"AND instr(lower(extra_emails), ?) > 0{not_in}",
+            (address, *excluded),
+        ).fetchall()
     finally:
         conn.close()
-    return row is not None
+    return any(address in {a.strip().lower() for a in _decode_email_list(raw)} for (raw,) in candidates)
 
 
 def has_genuine_reply_from(email: str) -> bool:

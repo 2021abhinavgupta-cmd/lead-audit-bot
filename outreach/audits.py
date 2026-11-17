@@ -270,6 +270,11 @@ def save_manual_audit(lead_id: int, clean: dict, *, auditor: str) -> dict:
         if shots != row["screenshots"]:
             conn.execute("UPDATE outreach_audits SET screenshots_json = ? WHERE id = ?",
                          (json.dumps(shots), row["id"]))
+        # Bump the lead's version in the same transaction, whatever its status:
+        # a queue commit (service._commit) that read the lead before this save
+        # then fails its updated_at compare and set instead of queueing copy
+        # rendered from the old audit.
+        conn.execute("UPDATE outreach_leads SET updated_at = ? WHERE id = ?", (store.version_stamp(), lead_id))
         conn.commit()
         saved = _row(conn, lead_id, "manual")
     finally:
