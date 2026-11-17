@@ -19,7 +19,7 @@ from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.mime.image import MIMEImage
 from email.mime.application import MIMEApplication
-from email.utils import make_msgid, formatdate, getaddresses
+from email.utils import make_msgid, formatdate, formataddr, getaddresses
 from urllib.parse import quote
 
 import config
@@ -47,15 +47,29 @@ class BaseSender:
     # Human-readable name of the transport, used in log lines.
     provider_name = "base"
 
-    def __init__(self, from_email: str | None = None):
+    def __init__(self, from_email: str | None = None, *, from_name: str = "", reply_to: str = ""):
         self.from_email = from_email or config.FROM_EMAIL
+        # Display name for the From header ("Name <address>"). Collapsed to one
+        # line so an env value can never smuggle a header break in.
+        self.from_name = " ".join((from_name or "").split())
+        # A per-sender Reply-To (the outreach mailbox's own). Wins over the
+        # legacy REPLY_TO_EMAIL, which points at the main domain.
+        self._reply_to_override = (reply_to or "").strip()
+
+    def _from_header(self) -> str:
+        """The From header: "Name <address>" when a display name is set."""
+        name = getattr(self, "from_name", "")
+        if name and self.from_email:
+            return formataddr((name, self.from_email))
+        return self.from_email
 
     @property
     def reply_to(self) -> str | None:
         """
-        Where replies should land. Falls back to the sending address, so an
-        environment that has never heard of REPLY_TO_EMAIL behaves exactly as
-        before.
+        Where replies should land: the sender's own override first (the
+        outreach mailbox sets one), then REPLY_TO_EMAIL, then the sending
+        address, so an environment that has never heard of REPLY_TO_EMAIL
+        behaves exactly as before.
 
         Derived on every read rather than frozen in __init__. As a stored
         attribute it silently desynchronised the moment anything reassigned
@@ -66,7 +80,7 @@ class BaseSender:
         class of deliverability damage this file exists to avoid — and it
         would have been invisible, since nothing compares the two.
         """
-        return config.REPLY_TO_EMAIL or self.from_email
+        return getattr(self, "_reply_to_override", "") or config.REPLY_TO_EMAIL or self.from_email
 
     @staticmethod
     def _envelope_recipients(to_email: str, msg=None) -> list[str]:
@@ -608,7 +622,7 @@ class BaseSender:
         body = self._with_footer(body, to_email)   # the text/plain part carries the footer
         msg = MIMEMultipart("mixed")
         msg["Subject"] = subject
-        msg["From"] = self.from_email
+        msg["From"] = self._from_header()
         # Same reasoning as the unsubscribe mailto: omit the header rather
         # than emit a literal "None" for it.
         if self.reply_to:
@@ -729,7 +743,7 @@ class BaseSender:
 
         msg = MIMEMultipart("mixed")
         msg["Subject"] = subject
-        msg["From"] = self.from_email
+        msg["From"] = self._from_header()
         if self.reply_to:
             msg["Reply-To"] = self.reply_to
         msg["To"] = to_email
@@ -768,7 +782,7 @@ class BaseSender:
 
         msg = MIMEMultipart("alternative")
         msg["Subject"] = subject
-        msg["From"] = self.from_email
+        msg["From"] = self._from_header()
         # Same reasoning as the unsubscribe mailto: omit the header rather
         # than emit a literal "None" for it.
         if self.reply_to:

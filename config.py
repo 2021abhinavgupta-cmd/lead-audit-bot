@@ -164,6 +164,28 @@ OUTREACH_FROM_EMAIL = (os.getenv("OUTREACH_FROM_EMAIL") or "").strip()
 # When on (the default), every send must come From the outreach domain and
 # never from a MAIN_SENDING_DOMAINS address.
 OUTREACH_REQUIRED = os.getenv("OUTREACH_REQUIRED", "true").strip().lower() not in ("false", "0", "no")
+
+# The outreach mailbox itself (emailer/outreach_config.py). Credentials live in
+# env vars only (Railway variables); the UI shows readiness and can test the
+# connection but never stores or returns a secret. The defaults that depend on
+# another value (Reply-To and the SMTP/IMAP logins default to the From address,
+# the IMAP password to the SMTP one, since a Workspace App Password works for
+# both) are applied at call time by outreach_config.identity(), so these hold
+# only what the environment actually set.
+#   OUTREACH_PROVIDER: "smtp" (Google Workspace, Zoho, any SMTP host) or "ses".
+OUTREACH_PROVIDER = (os.getenv("OUTREACH_PROVIDER") or "smtp").strip().lower()
+OUTREACH_FROM_NAME = (os.getenv("OUTREACH_FROM_NAME") or os.getenv("YOUR_NAME") or "Kshitij Gupta").strip()
+OUTREACH_REPLY_TO = (os.getenv("OUTREACH_REPLY_TO") or "").strip()
+OUTREACH_SMTP_HOST = (os.getenv("OUTREACH_SMTP_HOST") or "smtp.gmail.com").strip()
+try:
+    OUTREACH_SMTP_PORT = int(os.getenv("OUTREACH_SMTP_PORT") or "587")
+except ValueError:
+    OUTREACH_SMTP_PORT = 587
+OUTREACH_SMTP_USER = (os.getenv("OUTREACH_SMTP_USER") or "").strip()
+OUTREACH_SMTP_PASSWORD = os.getenv("OUTREACH_SMTP_PASSWORD") or ""
+OUTREACH_IMAP_HOST = (os.getenv("OUTREACH_IMAP_HOST") or "imap.gmail.com").strip()
+OUTREACH_IMAP_USER = (os.getenv("OUTREACH_IMAP_USER") or "").strip()
+OUTREACH_IMAP_PASSWORD = os.getenv("OUTREACH_IMAP_PASSWORD") or ""
 LEAD_SOURCE = os.getenv("LEAD_SOURCE", "maps").lower() # options: maps, ecommerce, startups, b2b, agriculture, agriculture_gov
 
 # Self-consistency: generate the audit copy twice and keep only the claims

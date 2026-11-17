@@ -73,8 +73,8 @@ def is_main_domain(domain: str) -> bool:
     return any(d == m or d.endswith("." + m) for m in main)
 
 
-def unpause_blockers() -> list[str]:
-    """Everything that must be fixed before sending may resume."""
+def identity_problems() -> list[str]:
+    """Problems with OUTREACH_FROM_EMAIL itself: missing, invalid, main domain."""
     problems = []
     address = (config.OUTREACH_FROM_EMAIL or "").strip()
     domain = domain_of(address)
@@ -93,14 +93,51 @@ def unpause_blockers() -> list[str]:
     return problems
 
 
-def set_paused(paused: bool) -> None:
+def _live_sender_problems(live_from: str | None) -> list[str]:
+    """The running sender must already be the outreach mailbox. Env changes
+    need a restart (app.py builds its sender once at import), so a process
+    started before OUTREACH_* was set would still send as the old address."""
+    if live_from is None:
+        return []
+    outreach = parseaddr((config.OUTREACH_FROM_EMAIL or "").strip())[1].strip().lower()
+    if not outreach or not domain_of(outreach):
+        return []   # identity_problems already says what is missing
+    live = parseaddr((live_from or "").strip())[1].strip().lower()
+    if live == outreach:
+        return []
+    return [
+        f"The running app sends as {live or '(no address)'}, not the outreach address "
+        f"{outreach}. Restart the app so it picks up the OUTREACH_* settings."
+    ]
+
+
+def unpause_blockers(live_from: str | None = None) -> list[str]:
+    """Everything that must be fixed before sending may resume: the outreach
+    address, the full outreach mailbox setup (sender credentials and IMAP, see
+    outreach_config.readiness) and, when given, the From of the sender the
+    running process will actually use. Deduplicated, in order."""
+    from emailer import outreach_config   # imported here: it imports this module
+
+    problems = []
+    for problem in (
+        identity_problems()
+        + outreach_config.readiness()["problems"]
+        + _live_sender_problems(live_from)
+    ):
+        if problem not in problems:
+            problems.append(problem)
+    return problems
+
+
+def set_paused(paused: bool, *, live_from: str | None = None) -> None:
     """Pausing always works. Resuming raises SendRefused(outreach_not_ready) while
-    there are unpause blockers, and the setting stays paused."""
+    there are unpause blockers, and the setting stays paused. `live_from` is
+    the From of the sender the caller will send with (app.py passes its own)."""
     if paused:
         db.set_setting(_PAUSE_KEY, "1")
         print("[SendGuard] Sending paused.")
         return
-    problems = unpause_blockers()
+    problems = unpause_blockers(live_from)
     if problems:
         raise SendRefused(
             "outreach_not_ready",
@@ -138,10 +175,10 @@ def check(from_email: str, to_email: str, *, kind: str = "first_touch") -> None:
         )
 
 
-def status() -> dict:
+def status(live_from: str | None = None) -> dict:
     return {
         "paused": is_paused(),
-        "unpause_blockers": unpause_blockers(),
+        "unpause_blockers": unpause_blockers(live_from),
         "outreach": {
             "from_email": config.OUTREACH_FROM_EMAIL or "",
             "domain": domain_of(config.OUTREACH_FROM_EMAIL),

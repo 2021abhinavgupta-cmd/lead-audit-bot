@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback } from 'react';
 import axios from 'axios';
-import { AlertTriangle, Pause, Play, Loader2 } from 'lucide-react';
+import { AlertTriangle, Pause, Play, Loader2, PlugZap } from 'lucide-react';
 
 const API_BASE = '';
 const POLL_MS = 30000;
@@ -19,6 +19,29 @@ export default function SendingBanner() {
   const [status, setStatus] = useState(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [testing, setTesting] = useState(false);
+  const [connection, setConnection] = useState(null);
+
+  // Logs in to the outreach SMTP (or SES) and IMAP mailbox; sends nothing.
+  const testConnection = async () => {
+    setTesting(true);
+    setConnection(null);
+    try {
+      const res = await axios.post(`${API_BASE}/api/sending/test-connection`);
+      setConnection(res.data);
+    } catch (err) {
+      setConnection({ smtp: `error: ${errorText(err)}`, imap: '' });
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  const connectionLine = connection && (
+    <div style={{ marginTop: 6, fontSize: 13 }}>
+      {connection.provider === 'ses' ? 'SES' : 'SMTP'}: {connection.smtp || 'not tested'}
+      {connection.imap ? ` · IMAP: ${connection.imap}` : ''}
+    </div>
+  );
 
   const load = useCallback(async () => {
     try {
@@ -77,9 +100,14 @@ export default function SendingBanner() {
               </ul>
             )}
             {error && <div style={{ marginTop: 6, fontWeight: 600 }}>{error}</div>}
+            {connectionLine}
           </div>
         </div>
-        <div style={{ display: 'flex', gap: 8 }}>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          <BannerButton
+            label="Test connection" icon={PlugZap} busy={testing} onClick={testConnection}
+            disabled={testing || !status?.outreach?.from_email}
+          />
           <BannerButton
             label="Resume sending" icon={Play} busy={busy} onClick={() => setPaused(false)}
             disabled={busy || !status || blockers.length > 0}
@@ -99,8 +127,12 @@ export default function SendingBanner() {
       <span>
         Sending is on, from <strong>{status.outreach?.from_email || 'the configured sender'}</strong>.
         {error && <span style={{ marginLeft: 8, color: '#fecaca' }}>{error}</span>}
+        {connectionLine}
       </span>
-      <BannerButton label="Pause now" icon={Pause} busy={busy} onClick={() => setPaused(true)} disabled={busy} />
+      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+        <BannerButton label="Test connection" icon={PlugZap} busy={testing} onClick={testConnection} disabled={testing} />
+        <BannerButton label="Pause now" icon={Pause} busy={busy} onClick={() => setPaused(true)} disabled={busy} />
+      </div>
     </div>
   );
 }

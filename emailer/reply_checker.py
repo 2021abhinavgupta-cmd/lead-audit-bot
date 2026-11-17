@@ -7,9 +7,11 @@ both accurate and worth something. It can't be faked by an image pre-fetch,
 it can't be missed by someone reading with images off, and it's what actually
 moves sender reputation — an open moves nothing.
 
-Works regardless of which transport sent the mail. Every outgoing message
-sets Reply-To to FROM_EMAIL, so replies land in that one mailbox no matter
-whether SES or Workspace SMTP delivered the original.
+Works regardless of which transport sent the mail. Two mailboxes can be
+scanned (see _mailboxes): the outreach mailbox (OUTREACH_IMAP_*), where
+replies to every send from the outreach sender land, and the legacy IMAP_*
+mailbox, where replies to older main-domain sends still arrive. One failing
+does not stop the other.
 
 Two deliberate limits:
 
@@ -323,22 +325,57 @@ def _handle_reply_unsubscribe(target_email: str) -> None:
         print(f"[Replies] Could not mark {target_email} unsubscribed in the sheet: {e}")
 
 
+def _mailboxes() -> list[dict]:
+    """
+    Every mailbox replies can land in, in scan order: the outreach mailbox
+    (OUTREACH_IMAP_*) first, then the legacy IMAP_* one, where replies to the
+    old main-domain sends still arrive. The legacy one is skipped when it is
+    the same login as the outreach one. Contains passwords: internal only.
+    """
+    from emailer import outreach_config
+
+    boxes = []
+    outreach = outreach_config.imap_settings() if (config.OUTREACH_FROM_EMAIL or "").strip() else None
+    if outreach:
+        boxes.append({"label": "outreach", **outreach})
+    if config.IMAP_HOST and config.IMAP_USER and config.IMAP_PASSWORD:
+        legacy = {"label": "legacy", "host": config.IMAP_HOST, "user": config.IMAP_USER,
+                  "password": config.IMAP_PASSWORD}
+        same = outreach and (
+            outreach["host"].strip().lower() == legacy["host"].strip().lower()
+            and outreach["user"].strip().lower() == legacy["user"].strip().lower()
+        )
+        if not same:
+            boxes.append(legacy)
+    return boxes
+
+
+def mailbox_labels() -> list[str]:
+    """Labels of the configured reply mailboxes ("outreach", "legacy"), no secrets."""
+    try:
+        return [box["label"] for box in _mailboxes()]
+    except Exception as e:
+        print(f"[Replies] Could not read the mailbox settings: {e}")
+        return []
+
+
 def check_replies(lookback_days: int | None = None) -> dict:
     """
-    Scan the reply mailbox and record anything matching a sent email.
+    Scan every reply mailbox (see _mailboxes) and record anything matching a
+    sent email.
 
-    Returns a summary dict; safe to call repeatedly, since replies are stored
+    Returns a summary dict, with `mailboxes: {label: "ok" | "error: ..."}`.
+    One mailbox failing does not stop the others; only when every mailbox
+    failed does this raise. Safe to call repeatedly, since replies are stored
     keyed on their own Message-ID and re-recording one is a no-op.
     """
-    host = config.IMAP_HOST
-    user = config.IMAP_USER
-    password = config.IMAP_PASSWORD
-
-    if not (host and user and password):
+    boxes = _mailboxes()
+    if not boxes:
         raise Exception(
-            "Reply checking is not configured: set IMAP_HOST, IMAP_USER and "
-            "IMAP_PASSWORD (the password must be an App Password, not the "
-            "account password)."
+            "Reply checking is not configured: set the outreach mailbox's "
+            "OUTREACH_IMAP_HOST / OUTREACH_IMAP_USER / OUTREACH_IMAP_PASSWORD, or "
+            "IMAP_HOST, IMAP_USER and IMAP_PASSWORD (the password must be an App "
+            "Password, not the account password)."
         )
 
     days = lookback_days if lookback_days is not None else config.REPLY_LOOKBACK_DAYS
@@ -354,17 +391,53 @@ def check_replies(lookback_days: int | None = None) -> dict:
         if address and address not in sent_by_address:
             sent_by_address[address] = row
 
+    from emailer import outreach_config
+
+    outreach = outreach_config.identity()
     own_addresses = {
-        (a or "").strip().lower()
-        for a in (config.FROM_EMAIL, config.REPLY_TO_EMAIL, config.BCC_EMAIL, user)
+        parseaddr((a or "").strip())[1].strip().lower()
+        for a in (
+            config.FROM_EMAIL, config.REPLY_TO_EMAIL, config.BCC_EMAIL,
+            outreach["from_email"], outreach["reply_to"],
+            *(box["user"] for box in boxes),
+        )
         if a
     }
+    own_addresses.discard("")
 
-    summary = {"scanned": 0, "replies": 0, "auto_replies": 0, "bounces": 0, "unmatched": 0, "unsubscribe_requests": 0}
+    summary = {"scanned": 0, "replies": 0, "auto_replies": 0, "bounces": 0, "unmatched": 0,
+               "unsubscribe_requests": 0, "mailboxes": {}}
 
-    connection = imaplib.IMAP4_SSL(host, IMAP_PORT)
+    errors = []
+    for box in boxes:
+        try:
+            _scan_mailbox(box, since, sent_by_msgid, sent_by_address, own_addresses, summary)
+            summary["mailboxes"][box["label"]] = "ok"
+        except Exception as e:
+            text = str(e).replace(box["password"], "***") if box["password"] else str(e)
+            print(f"[Replies] The {box['label']} mailbox could not be scanned: {text}")
+            summary["mailboxes"][box["label"]] = f"error: {text}"[:300]
+            errors.append(f"{box['label']}: {text}")
+
+    if len(errors) == len(boxes):
+        raise Exception("Reply check failed for every mailbox. " + " | ".join(errors))
+
+    print(
+        f"[Replies] Scanned {summary['scanned']} messages since {since}: "
+        f"{summary['replies']} real replies, {summary['auto_replies']} auto-replies, "
+        f"{summary['bounces']} bounces, {summary['unmatched']} unrelated. "
+        f"Mailboxes: {summary['mailboxes']}"
+    )
+    return summary
+
+
+def _scan_mailbox(box: dict, since: str, sent_by_msgid: dict, sent_by_address: dict,
+                  own_addresses: set, summary: dict) -> None:
+    """Scan one mailbox's INBOX (read only) into `summary`. Raises on a
+    connection, login or search failure; a single bad message is skipped."""
+    connection = imaplib.IMAP4_SSL(box["host"], IMAP_PORT)
     try:
-        connection.login(user, password)
+        connection.login(box["user"], box["password"])
         connection.select("INBOX", readonly=True)
 
         status, data = connection.search(None, f'(SINCE "{since}")')
@@ -372,100 +445,99 @@ def check_replies(lookback_days: int | None = None) -> dict:
             raise Exception(f"IMAP search failed: {status}")
 
         message_numbers = data[0].split()
-        summary["scanned"] = len(message_numbers)
+        summary["scanned"] += len(message_numbers)
 
         for number in message_numbers:
-            try:
-                status, fetched = connection.fetch(number, f"(BODY.PEEK[HEADER.FIELDS ({_HEADER_FIELDS})])")
-                if status != "OK" or not fetched or not isinstance(fetched[0], tuple):
-                    continue
-
-                headers = _headers_from_raw(fetched[0][1])
-                reply_message_id = (headers.get("message-id") or "").strip()
-                sender = parseaddr(headers.get("from", ""))[1].lower()
-
-                # Our own mail is never a reply. BCC_EMAIL copies of every send
-                # land in this mailbox looking like they came from FROM_EMAIL,
-                # and the sender-address fallback below would credit them to
-                # any send that went to one of our own addresses.
-                if sender and sender in own_addresses:
-                    summary["unmatched"] += 1
-                    continue
-
-                bounce = is_bounce(headers)
-                auto = False if bounce else is_auto_reply(headers)
-
-                matched = _match_to_sent_email(headers, sent_by_msgid, sent_by_address)
-                if not matched:
-                    summary["unmatched"] += 1
-                    continue
-
-                sentiment = ""
-                if bounce:
-                    summary["bounces"] += 1
-                elif auto:
-                    summary["auto_replies"] += 1
-                else:
-                    summary["replies"] += 1
-                    body_text = ""
-
-                    # Second, separate fetch — deliberately only reached for
-                    # a confirmed genuine reply, never for bounces/auto-
-                    # replies/unmatched mail. Still BODY.PEEK: read-only,
-                    # nothing marked read. The body is used only to compute
-                    # `sentiment`/an explicit opt-out below and is never
-                    # stored or retained.
-                    try:
-                        body_status, body_fetched = connection.fetch(number, "(BODY.PEEK[TEXT])")
-                        if body_status == "OK" and body_fetched and isinstance(body_fetched[0], tuple):
-                            message = email.message_from_bytes(body_fetched[0][1])
-                            body_text = _plain_text_body(message)
-                            sentiment = classify_sentiment(body_text)
-                    except Exception as e:
-                        print(f"[Replies] Could not read body for sentiment (non-fatal): {e}")
-
-                    target = matched.get("target_email") or sender
-                    if body_text and is_unsubscribe_request(body_text):
-                        # An EXPLICIT stop-contact request, not just a
-                        # decline — this is what actually warrants a
-                        # permanent suppression-list entry (see
-                        # _UNSUBSCRIBE_PHRASES), the same mechanism the
-                        # RFC 8058 one-click /unsubscribe link uses. Replying
-                        # "no thanks" alone does not reach this branch.
-                        summary["unsubscribe_requests"] = summary.get("unsubscribe_requests", 0) + 1
-                        _handle_reply_unsubscribe(target)
-                    else:
-                        # A genuine reply, not a bounce or an auto-responder,
-                        # is a decision — mark it in the Sheet, not just this
-                        # local table, because run_followups() (main.py)
-                        # reads its skip list from the Sheet's own Status
-                        # column and has no visibility into email_replies at
-                        # all. Without this, nothing stopped a follow-up
-                        # going out to someone who already said yes or no.
-                        _mark_replied_in_sheet(target, sentiment=sentiment)
-
-                db.log_reply(
-                    reply_message_id=reply_message_id,
-                    in_reply_to=matched.get("message_id") or "",
-                    from_email=sender,
-                    target_email=matched.get("target_email") or "",
-                    subject=(headers.get("subject") or "")[:300],
-                    is_auto=auto,
-                    is_bounce=bounce,
-                    sentiment=sentiment,
-                )
-            except Exception as e:
-                print(f"[Replies] Skipped a message that could not be parsed: {e}")
-
+            _handle_message(connection, number, sent_by_msgid, sent_by_address, own_addresses, summary)
     finally:
         try:
             connection.logout()
         except Exception:
             pass
 
-    print(
-        f"[Replies] Scanned {summary['scanned']} messages since {since}: "
-        f"{summary['replies']} real replies, {summary['auto_replies']} auto-replies, "
-        f"{summary['bounces']} bounces, {summary['unmatched']} unrelated."
-    )
-    return summary
+
+def _handle_message(connection, number, sent_by_msgid: dict, sent_by_address: dict,
+                    own_addresses: set, summary: dict) -> None:
+    """Classify and record one message. A message that cannot be parsed is
+    skipped with a log line rather than aborting the mailbox scan."""
+    try:
+        status, fetched = connection.fetch(number, f"(BODY.PEEK[HEADER.FIELDS ({_HEADER_FIELDS})])")
+        if status != "OK" or not fetched or not isinstance(fetched[0], tuple):
+            return
+
+        headers = _headers_from_raw(fetched[0][1])
+        reply_message_id = (headers.get("message-id") or "").strip()
+        sender = parseaddr(headers.get("from", ""))[1].lower()
+
+        # Our own mail is never a reply. BCC_EMAIL copies of every send
+        # land in this mailbox looking like they came from FROM_EMAIL,
+        # and the sender-address fallback below would credit them to
+        # any send that went to one of our own addresses.
+        if sender and sender in own_addresses:
+            summary["unmatched"] += 1
+            return
+
+        bounce = is_bounce(headers)
+        auto = False if bounce else is_auto_reply(headers)
+
+        matched = _match_to_sent_email(headers, sent_by_msgid, sent_by_address)
+        if not matched:
+            summary["unmatched"] += 1
+            return
+
+        sentiment = ""
+        if bounce:
+            summary["bounces"] += 1
+        elif auto:
+            summary["auto_replies"] += 1
+        else:
+            summary["replies"] += 1
+            body_text = ""
+
+            # Second, separate fetch — deliberately only reached for
+            # a confirmed genuine reply, never for bounces/auto-
+            # replies/unmatched mail. Still BODY.PEEK: read-only,
+            # nothing marked read. The body is used only to compute
+            # `sentiment`/an explicit opt-out below and is never
+            # stored or retained.
+            try:
+                body_status, body_fetched = connection.fetch(number, "(BODY.PEEK[TEXT])")
+                if body_status == "OK" and body_fetched and isinstance(body_fetched[0], tuple):
+                    message = email.message_from_bytes(body_fetched[0][1])
+                    body_text = _plain_text_body(message)
+                    sentiment = classify_sentiment(body_text)
+            except Exception as e:
+                print(f"[Replies] Could not read body for sentiment (non-fatal): {e}")
+
+            target = matched.get("target_email") or sender
+            if body_text and is_unsubscribe_request(body_text):
+                # An EXPLICIT stop-contact request, not just a
+                # decline — this is what actually warrants a
+                # permanent suppression-list entry (see
+                # _UNSUBSCRIBE_PHRASES), the same mechanism the
+                # RFC 8058 one-click /unsubscribe link uses. Replying
+                # "no thanks" alone does not reach this branch.
+                summary["unsubscribe_requests"] = summary.get("unsubscribe_requests", 0) + 1
+                _handle_reply_unsubscribe(target)
+            else:
+                # A genuine reply, not a bounce or an auto-responder,
+                # is a decision — mark it in the Sheet, not just this
+                # local table, because run_followups() (main.py)
+                # reads its skip list from the Sheet's own Status
+                # column and has no visibility into email_replies at
+                # all. Without this, nothing stopped a follow-up
+                # going out to someone who already said yes or no.
+                _mark_replied_in_sheet(target, sentiment=sentiment)
+
+        db.log_reply(
+            reply_message_id=reply_message_id,
+            in_reply_to=matched.get("message_id") or "",
+            from_email=sender,
+            target_email=matched.get("target_email") or "",
+            subject=(headers.get("subject") or "")[:300],
+            is_auto=auto,
+            is_bounce=bounce,
+            sentiment=sentiment,
+        )
+    except Exception as e:
+        print(f"[Replies] Skipped a message that could not be parsed: {e}")

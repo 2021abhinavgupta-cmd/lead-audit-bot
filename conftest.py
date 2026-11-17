@@ -13,6 +13,17 @@ def _no_bcc_copy_from_the_real_env(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_outreach_sender_from_the_real_env(monkeypatch):
+    # Same reason as BCC_EMAIL: once the laptop's .env configures the outreach
+    # mailbox, get_sender() would return it in every test and reply checking
+    # would try to scan it. Tests that need an outreach sender set it up
+    # explicitly (import_test_support.make_outreach_ready).
+    for name in ("OUTREACH_FROM_EMAIL", "OUTREACH_REPLY_TO", "OUTREACH_SMTP_USER",
+                 "OUTREACH_SMTP_PASSWORD", "OUTREACH_IMAP_USER", "OUTREACH_IMAP_PASSWORD"):
+        monkeypatch.setattr(config, name, "", raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _permissive_send_guard(request, monkeypatch):
     # Sending is paused whenever the app_settings row is missing, which is
     # every test database. Tests that are not about the guard get a no op

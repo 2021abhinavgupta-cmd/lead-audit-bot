@@ -21,6 +21,23 @@ def use_temp_db(monkeypatch, tmp_path):
     db.init_db()
 
 
+def make_outreach_ready(monkeypatch, address: str) -> None:
+    """Configure a complete outreach sender (SMTP + IMAP) on `address`, so
+    outreach_config.readiness() reports ready. Placeholder secrets only."""
+    from emailer import outreach_config  # noqa: F401  (fails loudly if missing)
+    cfg = app_module.config
+    monkeypatch.setattr(cfg, "OUTREACH_FROM_EMAIL", address, raising=False)
+    monkeypatch.setattr(cfg, "OUTREACH_PROVIDER", "smtp", raising=False)
+    monkeypatch.setattr(cfg, "OUTREACH_REPLY_TO", "", raising=False)
+    monkeypatch.setattr(cfg, "OUTREACH_SMTP_HOST", "smtp.example-host.com", raising=False)
+    monkeypatch.setattr(cfg, "OUTREACH_SMTP_PORT", 587, raising=False)
+    monkeypatch.setattr(cfg, "OUTREACH_SMTP_USER", "", raising=False)
+    monkeypatch.setattr(cfg, "OUTREACH_SMTP_PASSWORD", "smtp-secret", raising=False)
+    monkeypatch.setattr(cfg, "OUTREACH_IMAP_HOST", "imap.example-host.com", raising=False)
+    monkeypatch.setattr(cfg, "OUTREACH_IMAP_USER", "", raising=False)
+    monkeypatch.setattr(cfg, "OUTREACH_IMAP_PASSWORD", "imap-secret", raising=False)
+
+
 def client_with_key(monkeypatch):
     """A client whose API key is unique to the test, so rate-limit buckets never collide."""
     key = f"k-{uuid.uuid4().hex}"

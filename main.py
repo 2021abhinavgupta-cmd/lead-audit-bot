@@ -306,7 +306,7 @@ async def run_followups():
             # already has.
             original = await asyncio.to_thread(db.get_email_history_by_message_id, original_message_id)
             await asyncio.to_thread(
-                db.log_email, company, website, email, config.FROM_EMAIL, subject, body,
+                db.log_email, company, website, email, getattr(ses, "from_email", "") or "", subject, body,
                 variant="followup-auto",
                 followup_of=(original.get("id") if original else None),
                 sector=(original.get("sector") or "") if original else "",

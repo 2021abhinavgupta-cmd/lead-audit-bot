@@ -15,7 +15,7 @@ from scrapers.indiamart_dork import IndiaMartDorkScraper
 from scrapers.krishi_maharashtra import KrishiMaharashtraScraper
 from storage.sheets import SheetsStorage
 from warmup_send import run_warmup
-from emailer.reply_checker import check_replies
+from emailer.reply_checker import check_replies, mailbox_labels
 import config
 
 
@@ -132,7 +132,9 @@ def start_scheduler():
     # yes or no. Gated on IMAP actually being configured so this doesn't
     # fire (and log a failure every single day) on a deployment that never
     # set it up — matches the WARMUP_ENABLED gating pattern just below.
-    if config.IMAP_HOST and config.IMAP_USER and config.IMAP_PASSWORD:
+    # Either the outreach mailbox (OUTREACH_IMAP_*) or the legacy IMAP_* one.
+    legacy_imap = config.IMAP_HOST and config.IMAP_USER and config.IMAP_PASSWORD
+    if legacy_imap or "outreach" in mailbox_labels():
         scheduler.add_job(
             _safe_check_replies,
             CronTrigger(day_of_week="mon-fri", hour=8, minute=55),
@@ -140,7 +142,7 @@ def start_scheduler():
         )
         print("Reply checking enabled: daily at 08:55 IST, before follow-ups.")
     else:
-        print("Reply checking NOT configured (IMAP_HOST/IMAP_USER/IMAP_PASSWORD) — "
+        print("Reply checking NOT configured (OUTREACH_IMAP_* or IMAP_HOST/IMAP_USER/IMAP_PASSWORD) — "
               "follow-ups cannot detect replies automatically until this is set.")
 
     # 2) Send follow-ups Mon-Fri at 9:00 AM IST

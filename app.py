@@ -1683,7 +1683,7 @@ async def send_email(
                     else import_send_policy.IMPORT_VARIANT
                 )
             await asyncio.to_thread(
-                db.log_email, log_company, log_website, send_to, config.FROM_EMAIL,
+                db.log_email, log_company, log_website, send_to, _sender_address(ses),
                 send_subject, send_body, message_id=message_id,   # IMPORT
                 variant=variant_sent,
                 sector=(draft.get("sector") or "") if draft else "",
@@ -1866,6 +1866,13 @@ def _ses_delivery_stats() -> dict | None:
     return value
 
 
+def _reply_mailbox_labels() -> list[str]:
+    """Which reply mailboxes are configured (outreach and/or legacy)."""
+    from emailer.reply_checker import mailbox_labels
+
+    return mailbox_labels()
+
+
 @app.get("/api/history")
 async def get_history(_auth: None = Depends(require_api_key), _rl: None = Depends(rate_limit(120, 60))):
     try:
@@ -1877,7 +1884,7 @@ async def get_history(_auth: None = Depends(require_api_key), _rl: None = Depend
         return {
             "history": history,
             "tracking_enabled": bool(config.EMAIL_OPEN_TRACKING and config.APP_BASE_URL),
-            "reply_checking_enabled": bool(config.IMAP_HOST and config.IMAP_USER and config.IMAP_PASSWORD),
+            "reply_checking_enabled": bool(_reply_mailbox_labels()),
             # Reply rate per copy variant — the point of recording `variant`
             # at send time. Rows below the minimum-sends bar carry
             # enough_data: false and must not be read as a result yet.
@@ -2001,7 +2008,7 @@ async def send_followup_route(
     # category for filtering/counting purposes.
     await asyncio.to_thread(
         db.log_email, original.get("company", ""), original.get("website", ""),
-        to_email, config.FROM_EMAIL, req.subject, req.body,
+        to_email, _sender_address(ses), req.subject, req.body,
         variant="followup-ai", followup_of=req.history_id,
         sector=original.get("sector") or "", niche=original.get("niche") or "",
     )
@@ -2018,7 +2025,7 @@ async def sending_status(
     _rl: None = Depends(rate_limit(120, 60)),
 ):
     """Global sending pause state, what blocks resuming, and the outreach From."""
-    return await asyncio.to_thread(send_guard.status)
+    return await asyncio.to_thread(send_guard.status, _sender_address(ses))
 
 
 @app.post("/api/sending/pause")
@@ -2028,12 +2035,26 @@ async def sending_pause(
     _rl: None = Depends(rate_limit(10, 60)),
 ):
     """Pause (always allowed) or resume (409 outreach_not_ready with the
-    problems while the outreach sender is not set up). Returns the new status."""
+    problems while the outreach sender is not set up, or while this process
+    still sends as another address and needs a restart). Returns the new status."""
+    live_from = _sender_address(ses)
     try:
-        await asyncio.to_thread(send_guard.set_paused, req.paused)
+        await asyncio.to_thread(send_guard.set_paused, req.paused, live_from=live_from)
     except send_guard.SendRefused as e:
         raise HTTPException(status_code=409, detail=e.to_detail())
-    return await asyncio.to_thread(send_guard.status)
+    return await asyncio.to_thread(send_guard.status, live_from)
+
+
+@app.post("/api/sending/test-connection")
+async def sending_test_connection(
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(rate_limit(5, 60)),
+):
+    """Log in to the outreach SMTP (or check SES) and IMAP mailbox. Sends
+    nothing. Returns {"smtp": "ok" | "error: ...", "imap": ...}; never a secret."""
+    from emailer import outreach_config
+
+    return await asyncio.to_thread(outreach_config.test_connection)
 
 
 @app.get("/api/sent-websites")

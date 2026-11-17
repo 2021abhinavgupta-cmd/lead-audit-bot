@@ -16,7 +16,7 @@ from emailer import send_guard
 from emailer.base_sender import BaseSender
 from emailer.send_guard import SendRefused
 from storage import db
-from import_test_support import client_with_key, seed_lead, use_temp_db
+from import_test_support import client_with_key, make_outreach_ready, seed_lead, use_temp_db
 
 pytestmark = pytest.mark.real_send_guard
 
@@ -125,7 +125,7 @@ def test_unpause_refused_for_main_domain_outreach_address(fresh_db, monkeypatch)
 
 
 def test_unpause_allowed_with_a_separate_outreach_address(fresh_db, monkeypatch):
-    monkeypatch.setattr(config, "OUTREACH_FROM_EMAIL", "k@outreach-example.com")
+    make_outreach_ready(monkeypatch, "k@outreach-example.com")
     assert send_guard.unpause_blockers() == []
     send_guard.set_paused(False)
     assert send_guard.is_paused() is False
@@ -135,7 +135,7 @@ def test_pause_always_allowed(fresh_db, monkeypatch):
     send_guard.set_paused(True)
     assert db.get_setting("sending_paused") == "1"
     assert send_guard.is_paused() is True
-    monkeypatch.setattr(config, "OUTREACH_FROM_EMAIL", "k@outreach-example.com")
+    make_outreach_ready(monkeypatch, "k@outreach-example.com")
     send_guard.set_paused(False)
     send_guard.set_paused(True)
     assert send_guard.is_paused() is True
@@ -206,7 +206,7 @@ class _FlakySender(_RecordingSender):
 
 @pytest.fixture
 def unpaused_ready(fresh_db, monkeypatch):
-    monkeypatch.setattr(config, "OUTREACH_FROM_EMAIL", "k@outreach-example.com")
+    make_outreach_ready(monkeypatch, "k@outreach-example.com")
     send_guard.set_paused(False)
 
 
@@ -372,7 +372,7 @@ def test_pause_route_unpause_409_with_problems(routes):
 
 def test_pause_route_unpauses_when_ready(routes, monkeypatch):
     client, _ = routes
-    monkeypatch.setattr(config, "OUTREACH_FROM_EMAIL", "k@outreach-example.com")
+    make_outreach_ready(monkeypatch, "k@outreach-example.com")
     r = client.post("/api/sending/pause", json={"paused": False})
     assert r.status_code == 200, r.text
     assert r.json()["paused"] is False
@@ -406,7 +406,7 @@ def test_a_refusal_after_the_claim_puts_the_import_lead_back(routes, monkeypatch
 
 def test_social_route_guards_the_senders_real_from(routes, monkeypatch):
     client, _ = routes
-    monkeypatch.setattr(config, "OUTREACH_FROM_EMAIL", "k@outreach-example.com")
+    make_outreach_ready(monkeypatch, "k@outreach-example.com")
     monkeypatch.setattr(config, "FROM_EMAIL", "k@outreach-example.com")
     send_guard.set_paused(False)
     main_domain_sender = _RecordingSender(from_email="k@mmga.agency")
