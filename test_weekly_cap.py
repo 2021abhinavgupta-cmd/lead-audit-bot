@@ -301,6 +301,88 @@ def test_scheduler_followups_skip_cold_recipients(ready, monkeypatch):
     assert sender.transport_calls == ["warm@shop.com"]
 
 
+class _FakeSheets:
+    def __init__(self, leads):
+        self.leads = leads
+        self.status = {}
+        self.message_ids = {}
+
+    def get_approved_leads(self):
+        return list(self.leads)
+
+    def update_status(self, row, status):
+        self.status[row] = status
+
+    def set_message_id(self, row, message_id):
+        self.message_ids[row] = message_id
+
+
+def _run_send_approved(monkeypatch, leads, sender):
+    import asyncio
+    import send_approved
+
+    sheets = _FakeSheets(leads)
+    monkeypatch.setattr(send_approved, "get_sender", lambda: sender)
+    monkeypatch.setattr(send_approved, "SheetsStorage", lambda: sheets)
+
+    async def _no_shots(website, company):
+        return None, "", {}
+    monkeypatch.setattr(send_approved, "generate_audit_screenshot", _no_shots)
+    asyncio.run(send_approved.send_approved_emails())
+    return sheets
+
+
+def _sheet_lead(email, row, company="Co"):
+    return {"Company": company, "Email": email, "Email Subject": "Hello", "Email Body": "Body text",
+            "Website": "", "row_number": row}
+
+
+def test_send_approved_skips_cold_recipients_and_logs_sends(ready, monkeypatch, capsys):
+    _insert_reply("warm@shop.com")
+    sender = _RecordingSender()
+    sheets = _run_send_approved(monkeypatch, [
+        _sheet_lead("cold@shop.com", 2, "Cold"), _sheet_lead("warm@shop.com", 3, "Warm"),
+    ], sender)
+    assert sender.transport_calls == ["warm@shop.com"]
+    assert 2 not in sheets.status            # skipped, row left as it was
+    assert sheets.status[3] == "emailed"
+    assert "cold@shop.com" in capsys.readouterr().out   # the skip is printed
+    rows = db.get_email_history()
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["target_email"] == "warm@shop.com" and row["variant"] == "sheets-approved"
+    assert row["sender_email"] == OUTREACH and row["message_id"] == sheets.message_ids[3]
+    assert send_guard.weekly_usage()["sent"] == 1
+
+
+def test_send_approved_stops_at_the_weekly_cap(ready, monkeypatch):
+    monkeypatch.setattr(config, "LEGACY_COLD_SENDS", True)
+    _insert_rows(29, _utc_now())
+    sender = _RecordingSender()
+    sheets = _run_send_approved(monkeypatch, [
+        _sheet_lead("a@shop.com", 2), _sheet_lead("b@shop.com", 3), _sheet_lead("c@shop.com", 4),
+    ], sender)
+    # the 30th send goes out and is logged, so the next one is refused and the run stops
+    assert sender.transport_calls == ["a@shop.com"]
+    assert sheets.status == {2: "emailed"}
+    assert send_guard.weekly_usage()["sent"] == 30
+
+
+def test_api_send_log_failure_after_a_real_send_still_reports_sent(routes, monkeypatch):
+    client, sender = routes
+    _insert_reply("owner@shop.com")
+
+    def boom(*a, **k):
+        raise RuntimeError("disk full")
+    monkeypatch.setattr(app_module.db, "log_email", boom)
+    r = client.post("/api/send", json={
+        "email": "owner@shop.com", "subject": "Your site", "body": "Hello there",
+        "company": "Shop", "website": "shop.com",
+    })
+    assert r.status_code == 200, r.text
+    assert sender.transport_calls == ["owner@shop.com"]
+
+
 # ---- routes ----------------------------------------------------------------------
 
 @pytest.fixture
@@ -461,7 +543,7 @@ def test_weekly_cap_route_sets_the_cap(routes):
     assert db.get_setting("weekly_send_cap") == "60"
 
 
-@pytest.mark.parametrize("bad", [0, 501, -5])
+@pytest.mark.parametrize("bad", [0, 501, -5, True, False, "45", 45.0, 45.5, None])
 def test_weekly_cap_route_422_out_of_range(routes, bad):
     client, _ = routes
     r = client.post("/api/sending/weekly-cap", json={"cap": bad})
@@ -494,9 +576,42 @@ def test_banner_shows_weekly_counter_and_amber_at_warn():
             "30 to 50 a day per mailbox. Going much higher from one mailbox sends more mail to spam.") in src
 
 
-def test_send_loops_stop_on_the_cap_codes():
-    app_src = (ROOT / "frontend" / "src" / "App.jsx").read_text(encoding="utf-8")
-    import_src = (ROOT / "frontend" / "src" / "ImportView.jsx").read_text(encoding="utf-8")
+def _src(name):
+    return (ROOT / "frontend" / "src" / name).read_text(encoding="utf-8")
+
+
+def test_send_loops_stop_on_the_cap_and_refusal_codes():
+    helper = _src("apiErrors.js")
+    for code in ("'weekly_cap'", "'daily_cap'", "'sending_paused'", "'legacy_cold_disabled'",
+                 "'main_domain_sender'", "'outreach_sender_missing'"):
+        assert code in helper, code
+    assert "status === 423" in helper
+    app_src, import_src = _src("App.jsx"), _src("ImportView.jsx")
     for src in (app_src, import_src):
-        assert "'weekly_cap'" in src and "'daily_cap'" in src
+        assert "from './apiErrors'" in src
+        assert "stopsTheRun(err)" in src
+    assert "'weekly_cap'" in app_src    # its own "resets Monday" stop note
     assert "send_remaining" in import_src
+    # ImportView reuses the shared helper instead of its own copy
+    assert "const errText" not in import_src
+
+
+def test_only_the_review_warning_409_offers_send_anyway():
+    helper = _src("apiErrors.js")
+    body = helper[helper.index("export function isReviewWarning"):]
+    body = body[:body.index("\n}\n")]
+    assert "!d.code" in body and "Array.isArray(d.warnings)" in body
+    app_src = _src("App.jsx")
+    fn = app_src[app_src.index("const sendWithAcknowledgement"):]
+    fn = fn[:fn.index("\n  };\n")]
+    assert "if (!isReviewWarning(err)) throw err;" in fn
+    assert "status !== 409" not in fn
+
+
+def test_send_error_alerts_render_object_details():
+    app_src = _src("App.jsx")
+    for prefix in ("Failed to send email: ", "Failed to send draft email: ", "Send failed: ",
+                   "Could not send the follow-up: "):
+        assert f"alert(`{prefix}${{errText(err)}}`)" in app_src, prefix
+    helper = _src("apiErrors.js")
+    assert "d.message" in helper and "Array.isArray(d)" in helper

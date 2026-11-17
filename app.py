@@ -15,7 +15,7 @@ from fastapi import FastAPI, HTTPException, BackgroundTasks, Header, Depends, Re
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictInt
 
 import config
 from scrapers.google_maps import GoogleMapsScraper
@@ -1730,24 +1730,33 @@ async def send_email(
                     import_send_policy.IMPORT_DESIGNED_VARIANT if designed
                     else import_send_policy.IMPORT_VARIANT
                 )
-            await asyncio.to_thread(
-                db.log_email, log_company, log_website, send_to, _sender_address(ses),
-                send_subject, send_body, message_id=message_id,   # IMPORT
-                variant=variant_sent,
-                sector=(draft.get("sector") or "") if draft else "",
-                niche=(draft.get("niche") or "") if draft else "",
-                extra_emails=extra_to,
-            )
-
-            if import_lead is not None:   # IMPORT: link the history row (status was set to sent before sending)
-                history_row = await asyncio.to_thread(db.get_email_history_by_message_id, message_id)
+            # The email has gone out. From here on a bookkeeping error is
+            # printed, never turned into a failure: the caller must not be
+            # told "not sent" (and retry) for an email that was delivered.
+            try:
                 await asyncio.to_thread(
-                    import_store.update_lead, import_lead["id"],
-                    history_id=history_row["id"] if history_row else None,
+                    db.log_email, log_company, log_website, send_to, _sender_address(ses),
+                    send_subject, send_body, message_id=message_id,   # IMPORT
+                    variant=variant_sent,
+                    sector=(draft.get("sector") or "") if draft else "",
+                    niche=(draft.get("niche") or "") if draft else "",
+                    extra_emails=extra_to,
                 )
-            else:
-                # Remove from drafts since it's sent
-                await asyncio.to_thread(db.delete_draft_by_website, req.website)
+            except Exception as log_error:
+                print(f"[Send] Sent to {send_to} ({message_id}) but could not log the send: {log_error}")
+
+            try:
+                if import_lead is not None:   # IMPORT: link the history row (status was set to sent before sending)
+                    history_row = await asyncio.to_thread(db.get_email_history_by_message_id, message_id)
+                    await asyncio.to_thread(
+                        import_store.update_lead, import_lead["id"],
+                        history_id=history_row["id"] if history_row else None,
+                    )
+                else:
+                    # Remove from drafts since it's sent
+                    await asyncio.to_thread(db.delete_draft_by_website, req.website)
+            except Exception as bookkeeping_error:
+                print(f"[Send] Sent to {send_to} but the after-send update failed: {bookkeeping_error}")
 
             return {"status": "success"}
         else:
@@ -2098,7 +2107,8 @@ async def sending_pause(
 
 
 class WeeklyCapIn(BaseModel):
-    cap: int = Field(ge=1, le=500)
+    # StrictInt: true/false, "45" and 45.0 are 422, not silently coerced.
+    cap: StrictInt = Field(ge=1, le=500)
 
 
 @app.post("/api/sending/weekly-cap")

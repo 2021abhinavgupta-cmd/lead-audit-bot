@@ -4,8 +4,12 @@ import sys
 
 from emailer import get_sender
 from emailer import send_guard
+from storage import db
 from storage.sheets import SheetsStorage
 from analyzer.visuals import generate_audit_screenshot
+
+# email_history variant for sends from this script (counted by the caps).
+SHEETS_APPROVED_VARIANT = "sheets-approved"
 
 async def send_approved_emails():
     """
@@ -38,6 +42,15 @@ async def send_approved_emails():
             print(f"  Skipping {company} - missing email, subject, or body.")
             continue
 
+        # A legacy route: it may only email someone who replied (unless
+        # LEGACY_COLD_SENDS is on; never agriculture or textile). Checked
+        # before the screenshots, so a refused lead costs nothing.
+        try:
+            send_guard.check_legacy_route(email)
+        except send_guard.SendRefused as e:
+            print(f"  Skipping {company} ({email}): {e.message}")
+            continue
+
         print(f"  Sending email to {email} ({company})...")
 
         # Generate fresh screenshots for the email. All three captures are
@@ -55,11 +68,17 @@ async def send_approved_emails():
             mobile_image_path = (extra_audit_data or {}).get("mobile_image_path")
             closeup_image_path = (extra_audit_data or {}).get("closeup_image_path")
 
-        message_id = ses.send_email(
-            email, subject, body,
-            image_path=image_path, mobile_image_path=mobile_image_path,
-            closeup_image_path=closeup_image_path,
-        )
+        refused = None
+        try:
+            message_id = ses.send_email(
+                email, subject, body,
+                image_path=image_path, mobile_image_path=mobile_image_path,
+                closeup_image_path=closeup_image_path,
+            )
+        except send_guard.SendRefused as e:
+            # Paused, wrong From, or the weekly/daily cap: nothing was sent and
+            # every later lead would be refused the same way, so stop here.
+            refused, message_id = e, None
         success = bool(message_id)
 
         for path in (image_path, mobile_image_path, closeup_image_path):
@@ -69,7 +88,20 @@ async def send_approved_emails():
                 except OSError:
                     pass
 
+        if refused is not None:
+            print(f"  [STOPPED] Not sent to {company}: send refused ({refused.code}): {refused.message}")
+            break
+
         if success:
+            # The history row is what the weekly and daily caps count. A
+            # logging error must not hide that the email went out.
+            try:
+                db.log_email(
+                    company, website, email, getattr(ses, "from_email", "") or "",
+                    subject, body, message_id=message_id, variant=SHEETS_APPROVED_VARIANT,
+                )
+            except Exception as e:
+                print(f"  [WARN] Sent to {company} but could not log the send: {e}")
             sheets.update_status(row_number, "emailed")
             sheets.set_message_id(row_number, message_id)
             print(f"  [SUCCESS] Emailed {company}")

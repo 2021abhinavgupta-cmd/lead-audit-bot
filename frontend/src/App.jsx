@@ -4,6 +4,7 @@ import { createPdfReport, downloadReportPdf, reportErrorMessage, blobErrorMessag
 import { parseInstagramUsername, normaliseWebsite, defaultCompany } from './fullAudit';
 import ImportView from './ImportView.jsx';
 import SendingBanner from './SendingBanner.jsx';
+import { errText, errCode, isReviewWarning, stopsTheRun } from './apiErrors';
 import { Search, Zap, Send, Loader2, X, Check, Activity, BarChart, FileText, Home, Clock, DollarSign, LayoutDashboard, Calendar, FileEdit, MapPin, Eye, EyeOff, MessageSquare, MessageCircle, AlertTriangle, RefreshCw, Sprout, Shirt, HelpCircle, Bot, FileSpreadsheet, Layers } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { NICHES, CITIES } from './searchOptions';
@@ -1467,16 +1468,19 @@ function App() {
   // /api/send returns 409 when the draft carries unacknowledged review
   // warnings or is old enough that its audit data may be stale. That's a
   // deliberate stop, not an error: show the human exactly what was flagged
-  // and only retry if they explicitly choose to send anyway.
+  // and only retry if they explicitly choose to send anyway. Every other 409
+  // (legacy_cold_disabled, main_domain_sender, outreach_*, presend_gate,
+  // missing_variables...) cannot be acknowledged away: the caller shows its
+  // message and nothing is resent.
   const sendWithAcknowledgement = async (payload) => {
     try {
       const res = await axios.post(`${API_BASE}/api/send`, payload);
       fetchSentWebsites(); // refresh the "Already sent" badge for this website right away
       return res;
     } catch (err) {
-      if (err.response?.status !== 409) throw err;
+      if (!isReviewWarning(err)) throw err;
 
-      const detail = err.response.data?.detail || {};
+      const detail = err.response.data.detail;
       const warnings = detail.warnings || [];
       const proceed = window.confirm(
         `${detail.message || 'This draft was flagged during review.'}\n\n` +
@@ -1522,7 +1526,7 @@ function App() {
       setLeads(finalLeads);
     } catch (err) {
       console.error('Send failed:', err);
-      alert(`Failed to send email: ${err.response?.data?.detail || err.message}`);
+      alert(`Failed to send email: ${errText(err)}`);
       const finalLeads = [...leads];
       finalLeads[index].auditState = 'done';
       setLeads(finalLeads);
@@ -1570,7 +1574,7 @@ function App() {
       fetchDraftedWebsites();
     } catch (err) {
       console.error('Draft send failed:', err);
-      alert(`Failed to send draft email: ${err.response?.data?.detail || err.message}`);
+      alert(`Failed to send draft email: ${errText(err)}`);
       setDrafts(originalDrafts);
     }
   };
@@ -1607,6 +1611,7 @@ function App() {
     let failed = 0;
     let stoppedAtDailyCap = false;
     let stoppedAtWeeklyCap = false;
+    let stoppedReason = '';
     let rateLimitWaits = 0;
 
     for (let idx = 0; idx < sendable.length; idx++) {
@@ -1628,10 +1633,16 @@ function App() {
         setDrafts(prev => prev.filter(d => d.id !== draft.id));
       } catch (err) {
         const detail = typeof err.response?.data?.detail === 'string' ? err.response.data.detail : '';
-        const capCode = err.response?.data?.detail?.code;
-        if (err.response?.status === 429 && capCode === 'weekly_cap') {
+        const capCode = errCode(err);
+        if (capCode === 'weekly_cap') {
           // The weekly cap (resets Monday 00:00 IST). Retrying cannot help.
           stoppedAtWeeklyCap = true;
+          break;
+        }
+        if (capCode !== 'daily_cap' && stopsTheRun(err)) {
+          // Paused, a cold recipient on a legacy route, or a sender problem:
+          // every remaining draft would be refused the same way.
+          stoppedReason = errText(err);
           break;
         }
         if (err.response?.status === 429 && (capCode === 'daily_cap' || /daily sending limit/i.test(detail))) {
@@ -1676,6 +1687,7 @@ function App() {
       (failed ? `\nFailed: ${failed}` : '') +
       (stoppedAtDailyCap ? `\nStopped: hit the daily sending cap (SES warm-up limit) — run again tomorrow for the rest.` : '') +
       (stoppedAtWeeklyCap ? `\nStopped: hit the weekly sending cap. It resets on Monday at 00:00 India time.` : '') +
+      (stoppedReason ? `\nStopped: ${stoppedReason}` : '') +
       (rateLimitWaits > 6 ? `\nStopped: the send endpoint kept rate-limiting — wait a few minutes and run again for the rest.` : '') +
       (sendAllStopRef.current ? `\nStopped early by you.` : '')
     );
@@ -2819,7 +2831,7 @@ function App() {
         alert(`Send failed: ${res.data.error || 'unknown'}`);
       }
     } catch (err) {
-      alert(`Send failed: ${err.response?.data?.detail || err.message}`);
+      alert(`Send failed: ${errText(err)}`);
     }
   };
 
@@ -3754,7 +3766,7 @@ function App() {
       setHistoryLogs(res.data.history);
     } catch (err) {
       console.error('Send follow-up failed:', err);
-      alert(`Could not send the follow-up: ${err.response?.data?.detail || err.message}`);
+      alert(`Could not send the follow-up: ${errText(err)}`);
       setFollowupDrafts(prev => ({ ...prev, [logId]: { ...prev[logId], sending: false } }));
     }
   };

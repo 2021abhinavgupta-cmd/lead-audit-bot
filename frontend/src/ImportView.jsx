@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback, useRef } from 'react';
 import axios from 'axios';
 import { Upload, Loader2, Check, X, AlertTriangle, Send, RotateCcw, Ban, Sparkles, FileText } from 'lucide-react';
 import { createPdfReport, reportErrorMessage } from './pdfReport';
+import { errText, stopsTheRun } from './apiErrors';
 
 const API_BASE = '';
 const PAGE = 50;
@@ -28,12 +29,6 @@ const FAILED_NOTE = 'Check History before retrying: a timeout can mean the email
 const AUDITABLE = ['ready', 'drafted'];
 const RE_AUDITABLE_AUDITS = ['failed', 'no_flaws', 'text_only', 'done'];
 
-const errText = (err) => {
-  const d = err?.response?.data?.detail;
-  if (!d) return err?.message || 'Request failed';
-  if (typeof d === 'string') return d;
-  return d.message || JSON.stringify(d);
-};
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const card = { padding: 16, background: 'rgba(255,255,255,0.04)', border: '1px solid rgba(255,255,255,0.1)', borderRadius: 12 };
@@ -331,8 +326,9 @@ export default function ImportView() {
           } catch (err) {
             const detail = errText(err);
             if (err.response?.status === 429 && /Daily sending limit/i.test(detail)) { note = detail; stopRef.current = true; break; }
-            const capCode = err.response?.data?.detail?.code;
-            if (err.response?.status === 429 && (capCode === 'weekly_cap' || capCode === 'daily_cap')) { note = detail; stopRef.current = true; break; }
+            // Caps, paused, a cold recipient, a sender problem: every remaining
+            // lead would be refused the same way, so stop now (no retry, no pause).
+            if (stopsTheRun(err)) { note = detail; stopRef.current = true; break; }
             if (err.response?.status === 429 && attempt === 0) { attempt += 1; await sleep(20000); continue; }
             if (err.response?.data?.detail?.code === 'import_paused') { note = detail; stopRef.current = true; break; }
             failed += 1; note = detail; break;
