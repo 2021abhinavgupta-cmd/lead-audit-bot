@@ -6,14 +6,23 @@
 // dotted host followed by "/") must be on instagram.com, www. or m.; /_u/<name>
 // is allowed and non profile paths are refused. A bare dotted token such as
 // "glow.co" or "brand.in" is a username. No leading or trailing ".", no "..".
+// A bare token with a further path segment ("foo/bar") is ambiguous and gives
+// null. Only ASCII whitespace, U+00A0 and U+FEFF are trimmed from the ends; any
+// other control character anywhere gives null.
 const IG_NOT_PROFILES = new Set([
   'p', 'reel', 'reels', 'tv', 'explore', 'stories', 'accounts', 'direct',
-  'about', 'developer', 'legal',
+  'about', 'developer', 'legal', 'share', 's', 'login', 'web', 'challenge',
+  'emails', 'oauth', 'nametag', 'directory', 'privacy', 'press', 'download',
+  'topics', 'popular', 'locations', 'tags', 'invites', '_u',
 ]);
+const IG_EDGE_SPACE = /^[ \t\r\n\f\v\u00a0\ufeff]+|[ \t\r\n\f\v\u00a0\ufeff]+$/g;
+// eslint-disable-next-line no-control-regex
+const IG_CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
 const IG_HOSTS = new Set(['instagram.com', 'www.instagram.com', 'm.instagram.com']);
 
 export function parseInstagramUsername(text) {
-  let raw = String(text || '').trim();
+  let raw = String(text || '').replace(IG_EDGE_SPACE, '');
+  if (IG_CONTROL.test(raw)) return null;
   const hadScheme = /^https?:\/\//i.test(raw);
   raw = raw.replace(/^https?:\/\//i, '').split(/[?#]/)[0];
   const parts = raw.split('/');
@@ -28,6 +37,7 @@ export function parseInstagramUsername(text) {
     if (!segments.length) return null;
     name = segments[0];
   } else {
+    if (parts.slice(1).some(Boolean)) return null;
     name = parts[0].replace(/^@/, '');
   }
   if (!/^[A-Za-z0-9._]{1,30}$/.test(name) || name.startsWith('.') || name.endsWith('.')

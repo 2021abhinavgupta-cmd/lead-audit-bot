@@ -92,9 +92,16 @@ _HANDLE_RE = re.compile(r"[A-Za-z0-9._]{1,30}")
 # instagram.com paths whose first segment is not a profile.
 _NOT_PROFILES = frozenset({
     "p", "reel", "reels", "tv", "explore", "stories", "accounts", "direct",
-    "about", "developer", "legal",
+    "about", "developer", "legal", "share", "s", "login", "web", "challenge",
+    "emails", "oauth", "nametag", "directory", "privacy", "press", "download",
+    "topics", "popular", "locations", "tags", "invites", "_u",
 })
 _IG_HOSTS = frozenset({"instagram.com", "www.instagram.com", "m.instagram.com"})
+# Stripped from both ends (same set as frontend/src/fullAudit.js): ASCII
+# whitespace, no break space and the byte order mark. Any other control
+# character anywhere means the input is not a handle.
+_EDGE_SPACE = " \t\r\n\f\v ﻿"
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 
 def _is_web_address(parts: list[str], had_scheme: bool) -> bool:
@@ -116,8 +123,12 @@ def normalise_handle(raw: str) -> str:
       other host, a bare instagram.com and a non profile path (/p/, /reel/,
       /about, ...) give ""; instagram.com/_u/<name> gives <name>;
     - a username is 1 to 30 of [A-Za-z0-9._], with no leading or trailing "."
-      and no ".."; a bare "glow.co" or "brand.in" is accepted as a username."""
-    text = str(raw or "").strip()
+      and no ".."; a bare "glow.co" or "brand.in" is accepted as a username;
+    - a bare token with a further path segment ("foo/bar") is ambiguous: "";
+    - only _EDGE_SPACE is trimmed; any other control character gives ""."""
+    text = str(raw or "").strip(_EDGE_SPACE)
+    if _CONTROL_RE.search(text):
+        return ""
     had_scheme = bool(re.match(r"https?://", text, re.IGNORECASE))
     text = re.sub(r"^https?://", "", text, flags=re.IGNORECASE)
     text = re.split(r"[?#]", text)[0]
@@ -132,6 +143,8 @@ def normalise_handle(raw: str) -> str:
             return ""
         name = segments[0]
     else:
+        if any(parts[1:]):  # "foo/bar": not a link and not a plain username
+            return ""
         name = parts[0].removeprefix("@")
     if (not _HANDLE_RE.fullmatch(name) or name.startswith(".") or name.endswith(".")
             or ".." in name or name.lower() in _NOT_PROFILES):

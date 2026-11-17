@@ -168,6 +168,38 @@ HANDLE_CASES = [
     ("foo\n/bar", ""),
     ("foo bar", ""),
     ("", ""),
+    # Task 4 re-review: more non profile paths, ambiguous slash tokens, whitespace.
+    ("instagram.com/share/reel/abc", ""),
+    ("https://www.instagram.com/s/abc", ""),
+    ("instagram.com/login", ""),
+    ("instagram.com/web/x", ""),
+    ("instagram.com/challenge", ""),
+    ("instagram.com/emails/settings", ""),
+    ("instagram.com/oauth/authorize", ""),
+    ("instagram.com/nametag", ""),
+    ("instagram.com/directory/profiles", ""),
+    ("instagram.com/privacy", ""),
+    ("instagram.com/press", ""),
+    ("instagram.com/download", ""),
+    ("instagram.com/topics/x", ""),
+    ("instagram.com/popular/x", ""),
+    ("instagram.com/locations/123", ""),
+    ("instagram.com/tags/x", ""),
+    ("instagram.com/invites/contact", ""),
+    ("instagram.com/explore", ""),
+    ("instagram.com/_u/_u/foo", ""),
+    ("foo/bar", ""),
+    ("mybrand/p/xyz", ""),
+    ("@mybrand/reels", ""),
+    (" glowco﻿", "glowco"),
+    ("﻿ @glowco \t", "glowco"),
+    (" \x0b\x0cglowco\r\n", "glowco"),
+    ("glowco\x00", ""),
+    ("\x1fglowco", ""),
+    ("glowco\x85", ""),
+    ("glow\u0007co", ""),
+    (" glowco", ""),
+    ("glowco ", ""),
 ]
 
 
@@ -427,6 +459,28 @@ def test_archive_hides_from_default_list_and_keeps_data(monkeypatch, tmp_path):
     conn = sqlite3.connect(db.DB_PATH)
     assert conn.execute("SELECT COUNT(*) FROM outreach_leads").fetchone()[0] == 2
     conn.close()
+
+
+@pytest.mark.parametrize("value,expected", [
+    ("false", False), ("no", False), ("0", False), ("", False), (2, False), ("maybe", False),
+    (None, False), (False, False), (True, True), (1, True), ("true", True), ("yes", True), ("1", True),
+])
+def test_store_reads_operator_checkboxes_strictly(monkeypatch, tmp_path, value, expected):
+    use_temp_db(monkeypatch, tmp_path)
+    lead_id = store.create_lead(_full_lead(sells_d2c=value, brand_visible=value))
+    lead = store.get_lead(lead_id)
+    assert lead["sells_d2c"] is expected and lead["brand_visible"] is expected
+    store.update_lead(lead_id, sells_d2c=True, brand_visible=True)
+    store.update_lead(lead_id, sells_d2c=value, brand_visible=value)
+    lead = store.get_lead(lead_id)
+    assert lead["sells_d2c"] is expected and lead["brand_visible"] is expected
+
+
+def test_string_false_checkboxes_do_not_inflate_the_score(monkeypatch, tmp_path):
+    use_temp_db(monkeypatch, tmp_path)
+    lead = store.get_lead(store.create_lead(_full_lead(sells_d2c="false", brand_visible="no")))
+    assert lead["sells_d2c"] is False and lead["brand_visible"] is False
+    assert leads.score(lead, _numbers())["score"] == 3
 
 
 def test_list_leads_filters_by_status_and_geography(monkeypatch, tmp_path):

@@ -80,7 +80,8 @@ def _prepare(fields: dict) -> dict:
         raise ValueError(f"Unknown source: {fields['source']!r}")
     for name in _BOOL_FIELDS:
         if name in fields:
-            fields[name] = 1 if fields[name] else 0
+            # Strict, like the score: "false", "no" or 2 are not a ticked box.
+            fields[name] = 1 if leads._checked(fields[name]) else 0
     for name, kind in _JSON_FIELDS.items():
         if name in fields and not isinstance(fields[name], str):
             fields[name] = json.dumps(fields[name] or kind())
