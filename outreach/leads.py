@@ -94,18 +94,17 @@ _NOT_PROFILES = frozenset({
     "p", "reel", "reels", "tv", "explore", "stories", "accounts", "direct",
     "about", "developer", "legal",
 })
-# Last labels that make "word.xx" a web address rather than a username
-# (an Instagram handle like "glow.co" is lost too; it then needs research,
-# which is the safe side).
-_TLDS = frozenset({
-    "com", "net", "org", "in", "io", "co", "ae", "uk", "sg", "am", "me", "app", "shop",
-    "store", "online", "site", "biz", "info", "xyz", "us", "au", "ca", "de", "fr", "gg", "ly",
-})
+_IG_HOSTS = frozenset({"instagram.com", "www.instagram.com", "m.instagram.com"})
 
 
-def _looks_like_host(text: str) -> bool:
-    labels = text.lower().split(".")
-    return len(labels) >= 2 and all(labels) and labels[-1] in _TLDS
+def _is_web_address(parts: list[str], had_scheme: bool) -> bool:
+    """True when the input is a link rather than a typed username: it had a
+    scheme, starts with "www.", is a bare Instagram host, or is a dotted host
+    followed by "/". A bare dotted token ("glow.co", "brand.in") is a username:
+    Indian brands often use handles shaped like a domain."""
+    first = parts[0].lower()
+    return (had_scheme or first.startswith("www.") or first in _IG_HOSTS
+            or (len(parts) > 1 and "." in first))
 
 
 def normalise_handle(raw: str) -> str:
@@ -113,19 +112,18 @@ def normalise_handle(raw: str) -> str:
     bare username, lowercased (usernames are case insensitive); "" when it is
     not one. Same rules as frontend/src/fullAudit.js:parseInstagramUsername
     (test_outreach_leads.py runs both on the same cases):
-    - a link must be on instagram.com (www. or m.); any other host, a bare
-      instagram.com and a non profile path (/p/, /reel/, /about, ...) give "";
-      instagram.com/_u/<name> gives <name>;
-    - a username is 1 to 30 of [A-Za-z0-9._], not ending in "." and without
-      ".."; anything that looks like a web address (glowco.com) is refused."""
+    - a link (see _is_web_address) must be on instagram.com, www. or m.; any
+      other host, a bare instagram.com and a non profile path (/p/, /reel/,
+      /about, ...) give ""; instagram.com/_u/<name> gives <name>;
+    - a username is 1 to 30 of [A-Za-z0-9._], with no leading or trailing "."
+      and no ".."; a bare "glow.co" or "brand.in" is accepted as a username."""
     text = str(raw or "").strip()
     had_scheme = bool(re.match(r"https?://", text, re.IGNORECASE))
     text = re.sub(r"^https?://", "", text, flags=re.IGNORECASE)
     text = re.split(r"[?#]", text)[0]
     parts = text.split("/")
-    if _looks_like_host(parts[0]):
-        host = re.sub(r"^(www\.|m\.)", "", parts[0].lower())
-        if host != "instagram.com":
+    if _is_web_address(parts, had_scheme):
+        if parts[0].lower() not in _IG_HOSTS:
             return ""
         segments = [p for p in parts[1:] if p]
         if segments and segments[0].lower() == "_u":
@@ -133,12 +131,10 @@ def normalise_handle(raw: str) -> str:
         if not segments:
             return ""
         name = segments[0]
-    elif had_scheme:
-        return ""
     else:
         name = parts[0].removeprefix("@")
-    if (not _HANDLE_RE.fullmatch(name) or name.endswith(".") or ".." in name
-            or _looks_like_host(name) or name.lower() in _NOT_PROFILES):
+    if (not _HANDLE_RE.fullmatch(name) or name.startswith(".") or name.endswith(".")
+            or ".." in name or name.lower() in _NOT_PROFILES):
         return ""
     return name.lower()
 

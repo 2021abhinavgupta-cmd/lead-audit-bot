@@ -135,7 +135,18 @@ HANDLE_CASES = [
     ("instagram.com/glowco/", "glowco"),
     ("instagram.com/_u/foo", "foo"),
     ("https://instagram.com/_u/foo/", "foo"),
-    ("glowco.com", ""),
+    # Round 2: a bare dotted token is a username (Indian brands use these).
+    ("glowco.com", "glowco.com"),
+    ("glow.co", "glow.co"),
+    ("brand.in", "brand.in"),
+    ("@Shop.Com.Au", "shop.com.au"),
+    ("instagram.com/glowco.com", "glowco.com"),
+    ("https://glowco.com", ""),
+    ("glowco.com/about", ""),
+    ("glowco.com/", ""),
+    (".glowco", ""),
+    ("www.instagram.com", ""),
+    ("www.instagram.com/glowco", "glowco"),
     ("www.glowco.in", ""),
     ("facebook.com/glowco", ""),
     ("https://facebook.com/glowco", ""),
@@ -150,7 +161,6 @@ HANDLE_CASES = [
     ("instagram.com/accounts/login", ""),
     ("instagram.com/explore/tags/x", ""),
     ("instagram.com/reel/abc", ""),
-    ("instagram.com/glowco.com", ""),
     ("https://glowco", ""),
     ("foo.", ""),
     ("@foo.", ""),
@@ -493,7 +503,7 @@ def test_ready_or_queued_needs_a_handle(monkeypatch, tmp_path):
         with pytest.raises(ValueError):
             store.create_lead(_full_lead(instagram_handle="", status=status))
         with pytest.raises(ValueError):
-            store.create_lead(_full_lead(instagram_handle="glowco.com", status=status))
+            store.create_lead(_full_lead(instagram_handle="https://glowco.com", status=status))
 
     no_handle = store.create_lead(_full_lead(email="n@x.in", instagram_handle=""))
     with pytest.raises(ValueError):
