@@ -99,12 +99,16 @@ _MONTH_NAMES = ("January", "February", "March", "April", "May", "June", "July", 
 _SEVERITY_RANK = {"high": 0, "medium": 1, "low": 2}
 _HONORIFICS = {"dr", "mr", "mrs", "ms", "prof"}
 # A role mailbox name is not a person: greet "there".
-_NOT_A_NAME = {"info", "team", "marketing", "admin", "hello", "sales", "support", "contact", "office"}
-_LEGAL_SUFFIX_RE = re.compile(
-    r"[\s,]+(?:pvt\.?\s*ltd\.?|private\s+limited|pvt\.?|ltd\.?|limited|llp|llc|l\.l\.c\.?|inc\.?"
-    r"|fz[\s\-]?llc|fz[\s\-]?co|fzc|fze|plc)$",
-    re.I,
-)
+_NOT_A_NAME = {
+    "info", "team", "marketing", "admin", "hello", "sales", "support", "contact", "office",
+    "customer", "care", "reception", "enquiries", "enquiry", "accounts", "bookings", "booking", "hr",
+    "careers", "billing", "orders", "help", "desk", "frontdesk",
+}
+_LEGAL_SUFFIX = (r"(?:pvt\.?\s*ltd\.?|private\s+limited|ltd\.?\s*co\.?|pvt\.?|ltd\.?|limited|llp"
+                 r"|l\.l\.c\.?|llc\.?|inc\.?|fz[\s\-]?llc\.?|fz[\s\-]?co|fzc|fze|dmcc|plc)")
+_LEGAL_SUFFIX_RE = re.compile(rf"[\s,]+{_LEGAL_SUFFIX}$", re.I)
+# A company written as nothing but legal words ("Pvt Ltd") is kept as written.
+_ONLY_LEGAL_RE = re.compile(rf"(?:(?:{_LEGAL_SUFFIX}|private)[\s,]*)+", re.I)
 _TRAILING_CO_RE = re.compile(r"[\s,&]+co\.?$", re.I)
 _BRAND_STOPWORDS = {"the", "a", "an", "and", "of", "&"}
 # The day 4 list markers ("1. " to "5. " at a line start).
@@ -127,7 +131,7 @@ def brand_name(lead: dict) -> str:
         name = stripped
     if name != original:
         name = _TRAILING_CO_RE.sub("", name).strip(" ,&")
-    if not name or name.lower() in _BRAND_STOPWORDS:
+    if not name or name.lower() in _BRAND_STOPWORDS or _ONLY_LEGAL_RE.fullmatch(name):
         return original
     return name
 
@@ -330,6 +334,12 @@ def render_day1(lead: dict, audit: dict, today: date) -> tuple[str, str, str]:
     return f"{brand_name(lead)}, {SUBJECT_TAIL}", body, variant
 
 
+def _label_sentence(label: str) -> str:
+    """A day 4 label as a sentence: a full stop added unless it already ends
+    in sentence punctuation ("Where do people buy?" never becomes "?.")."""
+    return label if label[-1:] in ".?!" else label + "."
+
+
 def render_day4(lead: dict, audit: dict, original_subject: str, *,
                 attach_pdf: bool | None = None) -> tuple[str, str]:
     """(subject, body) of the day 4 follow-up: "Re: <day 1 subject>" and 3 to
@@ -360,7 +370,7 @@ def render_day4(lead: dict, audit: dict, original_subject: str, *,
     greeting = f"Hi {first_name(lead)},"
 
     def build() -> str:
-        lines = [f"{n}. {label}. {detail}" if detail else f"{n}. {label}."
+        lines = [f"{n}. {_label_sentence(label)} {detail}" if detail else f"{n}. {_label_sentence(label)}"
                  for n, (label, detail) in enumerate(points, 1)]
         paragraphs = [greeting, DAY4_OPENING, "\n".join(lines)]
         if attach_pdf:

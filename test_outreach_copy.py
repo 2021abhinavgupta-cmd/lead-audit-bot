@@ -121,6 +121,15 @@ def test_subject_is_brand_comma_one_thing_i_noticed():
     ("Limited", "Limited"),
     ("Bloom & Co", "Bloom & Co"),
     ("Taco Ltd", "Taco"),
+    ("Bloom LLC.", "Bloom"),
+    ("Bloom L.L.C.", "Bloom"),
+    ("Bloom DMCC", "Bloom"),
+    ("Bloom Trading DMCC", "Bloom Trading"),
+    ("Bloom Ltd Co", "Bloom"),
+    ("Bloom Ltd. Co.", "Bloom"),
+    ("Pvt Ltd", "Pvt Ltd"),
+    ("Pvt. Ltd.", "Pvt. Ltd."),
+    ("Private Limited", "Private Limited"),
 ])
 def test_brand_drops_a_legal_suffix(company, brand):
     assert oc.brand_name(_lead(company=company)) == brand
@@ -147,7 +156,10 @@ def test_day1_body_shape():
 
 def test_greeting_falls_back_to_there():
     for name in ("", None, "   ", "J3nny", "Jean\N{HYPHEN}Luc", "Info", "info team", "Team Bloom",
-                 "Marketing", "ADMIN", "hello", "Sales Desk", "Support", "Contact", "Office Manager"):
+                 "Marketing", "ADMIN", "hello", "Sales Desk", "Support", "Contact", "Office Manager",
+                 "Customer Care", "Care Team", "Reception", "Enquiries", "Enquiry Desk", "Accounts",
+                 "Bookings", "Booking Team", "HR", "Careers", "Billing", "Orders", "Help Desk", "Desk",
+                 "Frontdesk"):
         _, body, _ = oc.render_day1(_lead(contact_name=name), _audit(), TODAY)
         assert body.startswith("Hi there,\n\n"), name
     _, body, _ = oc.render_day1(_lead(contact_name="dr. anil mehta"), _audit(), TODAY)
@@ -398,6 +410,29 @@ def test_day4_subject_is_re_original_and_body_has_3_to_5_numbered_points():
     ]
     # Already a reply subject: not doubled.
     assert oc.render_day4(_lead(), _audit(), "Re: " + original)[0] == "Re: " + original
+
+
+def test_day4_label_ending_in_a_question_or_exclamation_mark_gets_no_extra_full_stop():
+    findings = [_finding("high", "Where do people buy?", "The bio has no shop link."),
+                _finding("medium", "No reels this month!", "Only photos went up."),
+                _finding("low", "Highlights are out of date...", "The covers show last season.")]
+    _, body = oc.render_day4(_lead(), _audit(findings=findings), "s")
+    assert [t for _, t in _points(body)] == [
+        "Where do people buy? The bio has no shop link.",
+        "No reels this month! Only photos went up.",
+        "Highlights are out of date. The covers show last season.",
+    ]
+    assert "?." not in body and "!." not in body
+
+
+def test_day4_bare_label_with_a_question_mark_keeps_it(monkeypatch):
+    findings = [_finding("high", "Where do people buy?", _long("a", 60)),
+                _finding("medium", "Why so quiet!", _long("b", 60)),
+                _finding("low", "Old highlights", _long("c", 60))]
+    _, body = oc.render_day4(_lead(), _audit(findings=findings), "s")
+    lines = [t for _, t in _points(body)]
+    assert "?." not in body and "!." not in body
+    assert lines[-1] == "Old highlights."
 
 
 def test_day4_needs_three_findings():
