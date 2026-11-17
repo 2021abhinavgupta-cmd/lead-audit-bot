@@ -19,6 +19,37 @@ OBSERVATION_35 = ("Your bio link goes to the homepage instead of the serum peopl
                   "buyers are left waiting there.")
 INDIAN_WORDS = ("india", "indian", "whatsapp", "crore", "lakh", "\N{INDIAN RUPEE SIGN}")
 
+TIES = {
+    "d2c_ecommerce": {
+        "india": "For an Indian brand that sells online, a gap like this can mean orders that would start in "
+                 "your DMs or on WhatsApp never happen.",
+        "intl": "For a brand that sells on Instagram, a gap like this can mean orders that would start in your "
+                "DMs never happen.",
+    },
+    "healthcare_aesthetics": {
+        "india": "For a clinic in India, a gap like this can mean patients who might have messaged to book "
+                 "never get in touch.",
+        "intl": "For a clinic, a gap like this can mean patients who might have messaged to book never get in "
+                "touch.",
+    },
+    "real_estate": {
+        "india": "For a property business in India, a gap like this can mean enquiries that never turn into "
+                 "site visits.",
+        "intl": "For a property business, a gap like this can mean enquiries that never turn into viewings.",
+    },
+    "restaurants_fnb": {
+        "india": "For a restaurant in India, a gap like this can mean orders and table bookings that never come "
+                 "your way.",
+        "intl": "For a restaurant, a gap like this can mean orders and table bookings that never come your way.",
+    },
+    "edtech_coaching": {
+        "india": "For an institute or coach in India, a gap like this can mean admission enquiries that never "
+                 "come in.",
+        "intl": "For a course or coaching business, a gap like this can mean student enquiries that never "
+                "come in.",
+    },
+}
+
 
 def _lead(**over) -> dict:
     lead = {"company": "Bloom Botanics", "contact_name": "Priya Sharma",
@@ -77,19 +108,31 @@ def test_subject_is_brand_comma_one_thing_i_noticed():
     assert not rules.has_dash(subject)
 
 
-def test_subject_drops_a_legal_suffix_from_the_brand():
-    subject, _, _ = oc.render_day1(_lead(company="Bloom Botanics Pvt. Ltd."), _audit(), TODAY)
-    assert subject == "Bloom Botanics, one thing I noticed"
+@pytest.mark.parametrize("company,brand", [
+    ("Bloom Botanics Pvt. Ltd.", "Bloom Botanics"),
+    ("Bloom Botanics Private Limited", "Bloom Botanics"),
+    ("Bloom FZ-LLC", "Bloom"),
+    ("Bloom FZ LLC", "Bloom"),
+    ("Bloom FZCO", "Bloom"),
+    ("Bloom FZ-CO", "Bloom"),
+    ("Bloom Co. Ltd", "Bloom"),
+    ("Bloom LLP", "Bloom"),
+    ("The Limited", "The Limited"),
+    ("Limited", "Limited"),
+    ("Bloom & Co", "Bloom & Co"),
+    ("Taco Ltd", "Taco"),
+])
+def test_brand_drops_a_legal_suffix(company, brand):
+    assert oc.brand_name(_lead(company=company)) == brand
 
 
 def test_day1_body_shape():
-    _, body, variant = oc.render_day1(_lead(), _audit(), TODAY)
+    subject, body, variant = oc.render_day1(_lead(), _audit(), TODAY)
     assert variant == "outreach-d1-india"
-    assert body.startswith("Hi Priya,\n\n")
-    assert "@bloombotanics" in body
+    assert body.startswith("Hi Priya,\n\nI had a proper look at @bloombotanics recently. ")
     assert OBSERVATION in body
-    assert "Your last post went up 28 days ago." in body
-    assert oc.REVENUE_TIES["d2c_ecommerce"]["india"] in body
+    assert "Your last post went up on 20 October." in body
+    assert TIES["d2c_ecommerce"]["india"] in body
     assert oc.DAY1_ASK in body
     assert oc.DAY1_ASK == "Happy to send a quick breakdown of what I found, want it?"
     assert body.rstrip().endswith("\n\nKshitij")
@@ -98,16 +141,19 @@ def test_day1_body_shape():
     assert not re.search(r"\bcall\b", low)
     assert "calendly" not in low
     assert "proof" not in low
-    assert oc.copy_problems(*oc.render_day1(_lead(), _audit(), TODAY)[:2],
-                            allowed=_allowed(), max_words=oc.DAY1_MAX_WORDS) == []
+    assert "days ago" not in low
+    assert oc.copy_problems(subject, body, allowed=_allowed()) == []
 
 
 def test_greeting_falls_back_to_there():
-    for name in ("", None, "   ", "J3nny", "Jean\N{HYPHEN}Luc"):
+    for name in ("", None, "   ", "J3nny", "Jean\N{HYPHEN}Luc", "Info", "info team", "Team Bloom",
+                 "Marketing", "ADMIN", "hello", "Sales Desk", "Support", "Contact", "Office Manager"):
         _, body, _ = oc.render_day1(_lead(contact_name=name), _audit(), TODAY)
         assert body.startswith("Hi there,\n\n"), name
     _, body, _ = oc.render_day1(_lead(contact_name="dr. anil mehta"), _audit(), TODAY)
     assert body.startswith("Hi Dr. Mehta,\n\n")
+    _, body, _ = oc.render_day1(_lead(contact_name="PRIYA"), _audit(), TODAY)
+    assert body.startswith("Hi Priya,\n\n")
 
 
 def test_day1_at_most_100_words_for_every_industry_and_geography():
@@ -121,8 +167,13 @@ def test_day1_at_most_100_words_for_every_industry_and_geography():
             lead = _lead(industry=industry, geography=geography, contact_name="Priyamvada Sharma")
             subject, body, _ = oc.render_day1(lead, audit, TODAY)
             assert len(body.split()) <= 100, (industry, geography, len(body.split()))
-            assert oc.copy_problems(subject, body, allowed=_allowed(lead, audit),
-                                    max_words=oc.DAY1_MAX_WORDS) == [], (industry, geography)
+            assert oc.copy_problems(subject, body, allowed=_allowed(lead, audit)) == [], (industry, geography)
+
+
+def test_day1_over_100_words_cannot_render(monkeypatch):
+    monkeypatch.setattr(config, "OUTREACH_PROOF_LINE", " ".join(["Plain"] * 30) + ".")
+    with pytest.raises(ValueError, match="at most 100"):
+        oc.render_day1(_lead(), _audit(), TODAY)
 
 
 def _every_rendered():
@@ -141,7 +192,7 @@ def test_no_dash_anywhere_in_any_rendered_variant():
         assert not rules.has_dash(subject), (lead, kind)
         assert not rules.has_dash(body), (lead, kind)
         assert oc.copy_problems(subject, body, allowed=_allowed(lead),
-                                max_words=oc.DAY1_MAX_WORDS if kind == "day1" else None) == [], (lead, kind)
+                                numbered_points=(kind == "day4")) == [], (lead, kind)
 
 
 def test_uae_and_uk_sg_variants_have_no_indian_references():
@@ -160,7 +211,7 @@ def test_intl_variant_for_uae_and_uk_sg():
     for geography in ("uae", "uk_sg"):
         _, body, variant = oc.render_day1(_lead(geography=geography), _audit(), TODAY)
         assert variant == "outreach-d1-intl"
-        assert oc.REVENUE_TIES["d2c_ecommerce"]["intl"] in body
+        assert TIES["d2c_ecommerce"]["intl"] in body
 
 
 def test_india_variant_mentions_india():
@@ -170,13 +221,13 @@ def test_india_variant_mentions_india():
         assert re.search(r"\bindian?\b", body.lower()), industry
 
 
-def test_revenue_ties_cover_every_industry_exactly():
-    assert set(oc.REVENUE_TIES) == set(leads.INDUSTRIES)
-    assert oc.REVENUE_TIES["healthcare_aesthetics"]["intl"] == (
-        "Most new patients message a clinic before they book, so a gap like this usually shows up as "
-        "appointments that never get booked.")
-    for ties in oc.REVENUE_TIES.values():
-        assert set(ties) == {"india", "intl"}
+def test_revenue_ties_are_the_approved_claim_free_lines():
+    assert oc.REVENUE_TIES == TIES
+    for ties in TIES.values():
+        for tie in ties.values():
+            # no digits at all, so no number exemption is needed
+            assert not re.search(r"\d", tie)
+            assert rules.text_problems(tie, field="tie", allowed=set()) == []
 
 
 def test_other_geography_cannot_render():
@@ -216,18 +267,22 @@ def test_missing_vars_empty_when_complete():
 def test_stat_uses_only_recorded_numbers():
     options = dict(oc.stat_options(_audit(), TODAY))
     assert list(options) == ["last_post", "posts_30d", "typical_likes", "followers"]
-    assert options["last_post"] == "Your last post went up 28 days ago"
-    assert options["posts_30d"] == "Only 2 posts went up in the past month"
+    assert options["last_post"] == "Your last post went up on 20 October"
+    assert options["posts_30d"] == "Only 2 posts went up in the month before I looked"
     assert options["typical_likes"] == "A typical post gets about 212 likes from 18,400 followers"
     assert options["followers"] == "Your page has 18,400 followers"
-    allowed = _allowed()
-    for sentence in options.values():
-        assert rules.number_problems(sentence, allowed) == [], sentence
-    # Only the recorded numbers (and the days derived from the recorded date).
-    assert rules.numbers_in(" ".join(options.values())) == {"28", "2", "212", "18400"}
-    # Without the derived day count the last post sentence would not pass.
+    # Every number in every stat is a recorded one: no derived count is needed.
     plain = rules.allowed_numbers(_audit()["numbers"], brand="Bloom Botanics", handle="bloombotanics")
-    assert rules.number_problems(options["last_post"], plain)
+    for sentence in options.values():
+        assert rules.number_problems(sentence, plain) == [], sentence
+    assert not any("days" in s for s in options.values())
+
+
+def test_last_post_in_an_earlier_year_names_the_year():
+    audit = _audit(numbers=_numbers(last_post_date="2025-12-20"))
+    stat = dict(oc.stat_options(audit, date(2026, 1, 20)))["last_post"]
+    assert stat == "Your last post went up on 20 December 2025"
+    assert rules.number_problems(stat, oc.allowed_numbers_for(_lead(), audit, date(2026, 1, 20))) == []
 
 
 def test_stat_rules_thresholds():
@@ -238,14 +293,14 @@ def test_stat_rules_thresholds():
     assert [k for k, _ in oc.stat_options(audit, TODAY)] == ["last_post", "posts_30d", "typical_likes",
                                                               "followers"]
     one = dict(oc.stat_options(_audit(numbers=_numbers(posts_last_30_days=1)), TODAY))
-    assert one["posts_30d"] == "Only 1 post went up in the past month"
+    assert one["posts_30d"] == "Only 1 post went up in the month before I looked"
     none = dict(oc.stat_options(_audit(numbers=_numbers(posts_last_30_days=0)), TODAY))
-    assert none["posts_30d"] == "Nothing new went up in the past month"
+    assert none["posts_30d"] == "Nothing new went up in the month before I looked"
     # Likes rounded half up, like rules.allowed_numbers does.
-    half = dict(oc.stat_options(_audit(numbers=_numbers(median_likes=12.5)), TODAY))
+    half_audit = _audit(numbers=_numbers(median_likes=12.5))
+    half = dict(oc.stat_options(half_audit, TODAY))
     assert half["typical_likes"] == "A typical post gets about 13 likes from 18,400 followers"
-    assert rules.number_problems(half["typical_likes"], _allowed(audit=_audit(
-        numbers=_numbers(median_likes=12.5)))) == []
+    assert rules.number_problems(half["typical_likes"], _allowed(audit=half_audit)) == []
     # No numbers, no stats.
     assert oc.stat_options(_audit(numbers={}), TODAY) == []
     assert oc.stat_options(None, TODAY) == []
@@ -253,13 +308,19 @@ def test_stat_rules_thresholds():
 
 def test_stat_choice_respected_and_falls_back_to_first_available():
     assert oc.instagram_stat(_audit(stat_choice="followers"), TODAY) == "Your page has 18,400 followers"
-    assert oc.instagram_stat(_audit(stat_choice=""), TODAY) == "Your last post went up 28 days ago"
+    assert oc.instagram_stat(_audit(stat_choice=""), TODAY) == "Your last post went up on 20 October"
     # last_post chosen but the page posted recently: falls back to the first available.
     audit = _audit(stat_choice="last_post", numbers=_numbers(last_post_date="2026-11-10"))
-    assert oc.instagram_stat(audit, TODAY) == "Only 2 posts went up in the past month"
+    assert oc.instagram_stat(audit, TODAY) == "Only 2 posts went up in the month before I looked"
     assert oc.instagram_stat(_audit(numbers={}), TODAY) == ""
     _, body, _ = oc.render_day1(_lead(), _audit(stat_choice="typical_likes"), TODAY)
     assert "A typical post gets about 212 likes from 18,400 followers." in body
+
+
+def test_allowed_numbers_include_the_audit_date():
+    allowed = _allowed()
+    assert "date:2026-11-16" in allowed
+    assert rules.number_problems("As of 16 November the bio is unchanged.", allowed) == []
 
 
 def test_proof_line_only_when_configured_and_word_for_word(monkeypatch):
@@ -267,25 +328,30 @@ def test_proof_line_only_when_configured_and_word_for_word(monkeypatch):
     line = "I helped a Pune skincare label answer DMs within the hour."
     assert line not in body
     monkeypatch.setattr(config, "OUTREACH_PROOF_LINE", line)
-    _, body, _ = oc.render_day1(_lead(), _audit(), TODAY)
+    subject, body, _ = oc.render_day1(_lead(), _audit(), TODAY)
     assert f"{line}\n\n{oc.DAY1_ASK}" in body
-    assert oc.copy_problems("Bloom Botanics, one thing I noticed", body, allowed=_allowed(),
-                            max_words=oc.DAY1_MAX_WORDS) == []
-    # The 100 word limit still applies with the proof line in.
-    monkeypatch.setattr(config, "OUTREACH_PROOF_LINE",
-                        "Last month I helped a skincare label in Pune get its DM enquiries answered within "
-                        "the hour.")
-    _, body, _ = oc.render_day1(_lead(), _audit(), TODAY)
-    assert any("at most 100 words" in p for p in oc.copy_problems(
-        "s", body, allowed=_allowed(), max_words=oc.DAY1_MAX_WORDS))
-    # A number in the proof line is the owner's own, allowed; a claim is not.
-    monkeypatch.setattr(config, "OUTREACH_PROOF_LINE", "I helped 2 clinics in Pune reply to every DM.")
-    _, body, _ = oc.render_day1(_lead(), _audit(numbers=_numbers(posts_last_30_days=None)), TODAY)
-    assert oc.copy_problems("s", body, allowed=_allowed(audit=_audit(numbers=_numbers(posts_last_30_days=None))),
-                            max_words=None) == []
-    monkeypatch.setattr(config, "OUTREACH_PROOF_LINE", "Clients see 3x more DMs.")
-    _, body, _ = oc.render_day1(_lead(), _audit(), TODAY)
-    assert any("claim" in p for p in oc.copy_problems("s", body, allowed=_allowed(), max_words=None))
+    assert oc.copy_problems(subject, body, allowed=_allowed()) == []
+
+
+def test_proof_line_is_exempt_from_the_claim_check_and_its_numbers_stay_inside_it(monkeypatch):
+    audit = _audit(numbers=_numbers(posts_last_30_days=None), stat_choice="followers")
+    allowed = _allowed(audit=audit)
+    assert "2" not in allowed and "3" not in allowed
+    monkeypatch.setattr(config, "OUTREACH_PROOF_LINE", "Clients I worked with saw 3x more DMs in 2 weeks.")
+    subject, body, _ = oc.render_day1(_lead(), audit, TODAY)
+    assert "saw 3x more DMs in 2 weeks." in body
+    assert oc.copy_problems(subject, body, allowed=allowed) == []
+    # The proof line's numbers do not unlock the same numbers elsewhere...
+    bad = oc.render_day1(_lead(), dict(audit, brand_observation="You posted 2 reels."), TODAY)[1]
+    assert any("number 2 " in p for p in oc.copy_problems(subject, bad, allowed=allowed))
+    # ...and a claim outside the proof line is still caught.
+    bad = oc.render_day1(_lead(), dict(audit, brand_observation="Reels get 3x reach."), TODAY)[1]
+    assert any("claim" in p for p in oc.copy_problems(subject, bad, allowed=allowed))
+    # The other rules still apply inside the proof line.
+    monkeypatch.setattr(config, "OUTREACH_PROOF_LINE", "Our pricing is fair \N{EN DASH} ask anyone.")
+    subject, body, _ = oc.render_day1(_lead(), audit, TODAY)
+    problems = oc.copy_problems(subject, body, allowed=allowed)
+    assert any("pricing" in p for p in problems) and any("dash" in p for p in problems), problems
 
 
 def test_social_proof_line_never_used(monkeypatch):
@@ -307,7 +373,7 @@ def test_rendered_values_are_plain_text_and_one_line():
 
 # ---------------------------------------------------------------- day 4
 
-def _points(body: str) -> list[str]:
+def _points(body: str) -> list[tuple[str, str]]:
     return re.findall(r"(?m)^(\d)\. (.*)$", body)
 
 
@@ -346,7 +412,7 @@ def test_day4_body_text():
     assert "The full audit is attached as a PDF." in body
     assert "If you want to talk about fixing any of this, happy to connect." in body
     assert body.rstrip().endswith("\n\nKshitij")
-    assert oc.copy_problems("Re: x", body, allowed=_allowed(), max_words=None) == []
+    assert oc.copy_problems("Re: x", body, allowed=_allowed(), numbered_points=True) == []
 
 
 def test_day4_without_pdf_stands_on_its_own(monkeypatch):
@@ -358,54 +424,84 @@ def test_day4_without_pdf_stands_on_its_own(monkeypatch):
     assert "The full audit is attached as a PDF." in body
 
 
-def test_day4_list_markers_are_not_unrecorded_numbers():
+def _long(name: str, words: int) -> str:
+    return " ".join([name] + ["plain"] * (words - 2) + ["end."])
+
+
+def test_day4_drops_details_from_the_bottom_until_100_words():
+    five = [_finding("high", f"Point {c} label", _long(f"Detail{c}", 20)) for c in "abcde"]
+    _, body = oc.render_day4(_lead(), _audit(findings=five), "s")
+    assert len(body.split()) <= oc.DAY4_MAX_WORDS == 100
+    points = [t for _, t in _points(body)]
+    assert len(points) == 5
+    # Points 1 and 2 keep their whole detail; 3 to 5 lost theirs, never cut mid sentence.
+    assert points[0] == "Point a label. " + _long("Detaila", 20)
+    assert points[1] == "Point b label. " + _long("Detailb", 20)
+    assert points[2:] == ["Point c label.", "Point d label.", "Point e label."]
+    assert oc.copy_problems("s", body, allowed=set(), numbered_points=True) == []
+
+
+def test_day4_drops_points_from_the_bottom_when_labels_alone_are_too_long():
+    labels = [_long(f"Label{c}", 15) for c in "abcde"]
+    five = [_finding("high", label, "Short detail.") for label in labels]
+    _, body = oc.render_day4(_lead(), _audit(findings=five), "s")
+    assert len(body.split()) <= 100
+    assert [t for _, t in _points(body)] == [label for label in labels[:3]]
+
+
+def test_day4_raises_when_three_labels_are_over_the_limit():
+    three = [_finding("high", _long(f"Label{c}", 25), "Short detail.") for c in "abc"]
+    with pytest.raises(ValueError, match=r"the day 4 breakdown is \d+ words, at most 100; shorten the finding "
+                                         r"labels"):
+        oc.render_day4(_lead(), _audit(findings=three), "s")
+
+
+def test_day4_list_markers_are_exempt_only_when_flagged():
     five = [_finding("high", f"Point {c}", f"Detail {c}.") for c in "abcde"]
     _, body = oc.render_day4(_lead(), _audit(findings=five, numbers={}), "s")
-    assert oc.copy_problems("s", body, allowed=set(), max_words=None) == []
-    # ...but a 5 inside the text still is.
-    assert oc.copy_problems("s", body + "\nWe saw 5 issues.", allowed=set(), max_words=None)
+    assert oc.copy_problems("s", body, allowed=set(), numbered_points=True) == []
+    assert any("number 5 " in p for p in oc.copy_problems("s", body, allowed=set()))
+    # A 5 inside the text is still checked with the flag on.
+    assert oc.copy_problems("s", body + "\nWe saw 5 issues.", allowed=set(), numbered_points=True)
 
 
 # ---------------------------------------------------------------- copy_problems
+
+def test_copy_problems_default_word_limit_is_100():
+    assert oc.copy_problems("s", " ".join(["word"] * 100), allowed=set()) == []
+    assert any("101 words" in p for p in oc.copy_problems("s", " ".join(["word"] * 101), allowed=set()))
+    assert oc.copy_problems("s", " ".join(["word"] * 101), allowed=set(), max_words=None) == []
+
 
 def test_copy_problems_catches_pricing_caps_subject_emoji_and_banned_phrases():
     allowed = _allowed()
     ok_subject = "Bloom Botanics, one thing I noticed"
     _, ok_body, _ = oc.render_day1(_lead(), _audit(), TODAY)
-    assert oc.copy_problems(ok_subject, ok_body, allowed=allowed, max_words=100) == []
+    assert oc.copy_problems(ok_subject, ok_body, allowed=allowed) == []
 
     def has(problems, word):
         return any(word in p.lower() for p in problems), problems
 
-    found, p = has(oc.copy_problems(ok_subject, ok_body + "\nOur pricing is fair.", allowed=allowed,
-                                    max_words=None), "pricing")
+    found, p = has(oc.copy_problems(ok_subject, ok_body + "\nOur pricing is fair.", allowed=allowed), "pricing")
     assert found, p
-    found, p = has(oc.copy_problems("BLOOM BOTANICS, ONE THING I NOTICED", ok_body, allowed=allowed,
-                                    max_words=None), "all caps")
+    found, p = has(oc.copy_problems("BLOOM BOTANICS, ONE THING I NOTICED", ok_body, allowed=allowed),
+                   "all caps")
     assert found, p
-    found, p = has(oc.copy_problems(ok_subject, ok_body + " \N{SPARKLES}", allowed=allowed, max_words=None),
-                   "emoji")
+    found, p = has(oc.copy_problems(ok_subject, ok_body + " \N{SPARKLES}", allowed=allowed), "emoji")
     assert found, p
-    found, p = has(oc.copy_problems(ok_subject, "Act now, click here.", allowed=allowed, max_words=None),
+    found, p = has(oc.copy_problems(ok_subject, "Act now, click here.", allowed=allowed), "banned phrase")
+    assert found, p
+    found, p = has(oc.copy_problems(ok_subject, "We are a full service agency.", allowed=allowed),
                    "banned phrase")
     assert found, p
-    found, p = has(oc.copy_problems(ok_subject, "We are a full service agency.", allowed=allowed,
-                                    max_words=None), "banned phrase")
+    found, p = has(oc.copy_problems(ok_subject, "Brands like yours see 3x more orders.", allowed=allowed),
+                   "claim")
     assert found, p
-    found, p = has(oc.copy_problems(ok_subject, "Brands like yours see 3x more orders.", allowed=allowed,
-                                    max_words=None), "claim")
+    found, p = has(oc.copy_problems(ok_subject + " \N{EN DASH} hi", ok_body, allowed=allowed), "dash")
     assert found, p
-    found, p = has(oc.copy_problems(ok_subject + " \N{EN DASH} hi", ok_body, allowed=allowed, max_words=None),
-                   "dash")
+    found, p = has(oc.copy_problems(ok_subject, ok_body + " You have 99 posts.", allowed=allowed), "99")
     assert found, p
-    found, p = has(oc.copy_problems(ok_subject, ok_body + " You have 99 posts.", allowed=allowed,
-                                    max_words=None), "99")
+    found, p = has(oc.copy_problems(ok_subject, "Hi {{first_name}},", allowed=allowed), "placeholder")
     assert found, p
-    found, p = has(oc.copy_problems(ok_subject, " ".join(["word"] * 101), allowed=allowed, max_words=100),
-                   "101 words")
-    assert found, p
-    found, p = has(oc.copy_problems(ok_subject, "Hi {{first_name}},", allowed=allowed, max_words=None),
-                   "placeholder")
-    assert found, p
-    found, p = has(oc.copy_problems("", "", allowed=allowed, max_words=None), "empty")
+    found, p = has(oc.copy_problems("", "", allowed=allowed), "empty")
     assert found, p

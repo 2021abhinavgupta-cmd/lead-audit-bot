@@ -2,17 +2,24 @@
 Outreach copy: the day 1 and day 4 emails, rendered from the lead and its
 hand made audit. Pure and deterministic: no AI call, no database, no network.
 
+Word counting (both emails): len(body.split()) on the rendered body,
+greeting and sign off included, subject excluded. Owner brief section 04:
+at most 100 words per email.
+
 Day 1 (owner brief section 04, decisions D1 and D2): one observation, one
-fact from the recorded numbers, one revenue tie for the lead's industry and
-geography, a yes/no micro ask, signed with a first name only. No agency
-introduction, no call or Calendly ask, no pricing, no proof line unless
-config.OUTREACH_PROOF_LINE is set (then word for word, before the ask). At
-most DAY1_MAX_WORDS words (len(body.split())).
+fact from the recorded numbers, one claim free revenue tie for the lead's
+industry and geography, a yes/no micro ask, signed with a first name only. No
+agency introduction, no call or Calendly ask, no pricing, no proof line
+unless config.OUTREACH_PROOF_LINE is set (then word for word, before the ask).
+render_day1 refuses to render more than DAY1_MAX_WORDS words.
 
 Day 4 (D2): a reply to the day 1 subject carrying 3 to 5 numbered findings
 from the manual audit (high severity first), so the body stands on its own;
 the line about the attached PDF is there only when the PDF is attached
-(config.OUTREACH_FOLLOWUP_ATTACH_PDF).
+(config.OUTREACH_FOLLOWUP_ATTACH_PDF). To stay within DAY4_MAX_WORDS it drops
+whole details (never part of a sentence) from the bottom point up, then whole
+points from the bottom down to 3, and refuses to render if 3 bare labels are
+still too long.
 
 India gets the India revenue tie; UAE and UK/Singapore get the international
 tie with no Indian references; `other` has no approved copy and cannot render.
@@ -33,7 +40,9 @@ from outreach import leads, rules
 
 REQUIRED_VARS = ("brand_name", "instagram_handle", "brand_observation", "instagram_stat")
 
-DAY1_MAX_WORDS = 100
+MAX_WORDS = 100
+DAY1_MAX_WORDS = MAX_WORDS
+DAY4_MAX_WORDS = MAX_WORDS
 DAY4_MIN_POINTS = 3
 DAY4_MAX_POINTS = 5
 DAY4_VARIANT = "outreach-d4"
@@ -41,43 +50,43 @@ DAY4_VARIANT = "outreach-d4"
 VARIANTS = {"india": "outreach-d1-india", "uae": "outreach-d1-intl", "uk_sg": "outreach-d1-intl"}
 
 SUBJECT_TAIL = "one thing I noticed"
+DAY1_OPENING = "I had a proper look at @{handle} recently."
 # The brief's "2-minute" wording has a dash, so the dash free version.
 DAY1_ASK = "Happy to send a quick breakdown of what I found, want it?"
 DAY4_OPENING = "Just following up on this, sending over the breakdown regardless so it's useful either way."
 DAY4_PDF_LINE = "The full audit is attached as a PDF."
 DAY4_CLOSE = "If you want to talk about fixing any of this, happy to connect."
 
-# Revenue ties, India / international (spec section 7). No invented numbers.
+# Revenue ties, India / international. Claim free: no "most", no numbers,
+# only what a gap like this can mean.
 REVENUE_TIES: dict[str, dict[str, str]] = {
     "d2c_ecommerce": {
-        "india": "For Indian D2C brands most orders start in the DMs and on WhatsApp, so a gap like this "
-                 "usually shows up as sales that never begin.",
-        "intl": "For brands that sell on Instagram most orders start in the DMs, so a gap like this usually "
-                "shows up as sales that never begin.",
+        "india": "For an Indian brand that sells online, a gap like this can mean orders that would start in "
+                 "your DMs or on WhatsApp never happen.",
+        "intl": "For a brand that sells on Instagram, a gap like this can mean orders that would start in your "
+                "DMs never happen.",
     },
     "healthcare_aesthetics": {
-        "india": "For clinics in India most new patients message before they book, so a gap like this "
-                 "usually shows up as appointments that never get booked.",
-        "intl": "Most new patients message a clinic before they book, so a gap like this usually shows up "
-                "as appointments that never get booked.",
+        "india": "For a clinic in India, a gap like this can mean patients who might have messaged to book "
+                 "never get in touch.",
+        "intl": "For a clinic, a gap like this can mean patients who might have messaged to book never get in "
+                "touch.",
     },
     "real_estate": {
-        "india": "Most property enquiries in India now start with a DM, so a gap like this usually shows up "
-                 "as site visits that never get booked.",
-        "intl": "Most property enquiries now start with a DM, so a gap like this usually shows up as "
-                "viewings that never get booked.",
+        "india": "For a property business in India, a gap like this can mean enquiries that never turn into "
+                 "site visits.",
+        "intl": "For a property business, a gap like this can mean enquiries that never turn into viewings.",
     },
     "restaurants_fnb": {
-        "india": "For restaurants in India a lot of orders and table bookings start on Instagram, so a gap "
-                 "like this usually shows up as covers you never see.",
-        "intl": "A lot of orders and table bookings start on Instagram, so a gap like this usually shows up "
-                "as covers you never see.",
+        "india": "For a restaurant in India, a gap like this can mean orders and table bookings that never come "
+                 "your way.",
+        "intl": "For a restaurant, a gap like this can mean orders and table bookings that never come your way.",
     },
     "edtech_coaching": {
-        "india": "Most admissions enquiries in India now start with a DM, so a gap like this usually shows "
-                 "up as students who never enquire.",
-        "intl": "Most course enquiries now start with a DM, so a gap like this usually shows up as students "
-                "who never enquire.",
+        "india": "For an institute or coach in India, a gap like this can mean admission enquiries that never "
+                 "come in.",
+        "intl": "For a course or coaching business, a gap like this can mean student enquiries that never "
+                "come in.",
     },
 }
 
@@ -85,15 +94,20 @@ REVENUE_TIES: dict[str, dict[str, str]] = {
 LAST_POST_MIN_DAYS = 21
 FEW_POSTS_MAX = 3
 
+_MONTH_NAMES = ("January", "February", "March", "April", "May", "June", "July", "August", "September",
+                "October", "November", "December")
 _SEVERITY_RANK = {"high": 0, "medium": 1, "low": 2}
 _HONORIFICS = {"dr", "mr", "mrs", "ms", "prof"}
+# A role mailbox name is not a person: greet "there".
+_NOT_A_NAME = {"info", "team", "marketing", "admin", "hello", "sales", "support", "contact", "office"}
 _LEGAL_SUFFIX_RE = re.compile(
     r"[\s,]+(?:pvt\.?\s*ltd\.?|private\s+limited|pvt\.?|ltd\.?|limited|llp|llc|l\.l\.c\.?|inc\.?"
-    r"|fz\s*llc|fzco|fzc|fze|plc)$",
+    r"|fz[\s\-]?llc|fz[\s\-]?co|fzc|fze|plc)$",
     re.I,
 )
-# The day 4 list markers ("1. " to "5. " at a line start) are not numbers the
-# auditor wrote, so the number check skips them.
+_TRAILING_CO_RE = re.compile(r"[\s,&]+co\.?$", re.I)
+_BRAND_STOPWORDS = {"the", "a", "an", "and", "of", "&"}
+# The day 4 list markers ("1. " to "5. " at a line start).
 _LIST_MARKER_RE = re.compile(r"(?m)^[1-5]\. ")
 
 
@@ -101,13 +115,21 @@ _LIST_MARKER_RE = re.compile(r"(?m)^[1-5]\. ")
 
 def brand_name(lead: dict) -> str:
     """The company as one line, without a trailing legal suffix
-    ("Bloom Botanics Pvt. Ltd." -> "Bloom Botanics")."""
-    name = rules.normalise(str((lead or {}).get("company") or ""))
+    ("Bloom Botanics Pvt. Ltd." -> "Bloom Botanics", "Bloom FZ-LLC" ->
+    "Bloom", "Bloom Co. Ltd" -> "Bloom"). The company is kept as written when
+    stripping would leave nothing or a lone stopword ("The Limited")."""
+    original = rules.normalise(str((lead or {}).get("company") or ""))
+    name = original
     while True:
         stripped = _LEGAL_SUFFIX_RE.sub("", name).strip(" ,")
-        if not stripped or stripped == name:
-            return name
+        if stripped == name:
+            break
         name = stripped
+    if name != original:
+        name = _TRAILING_CO_RE.sub("", name).strip(" ,&")
+    if not name or name.lower() in _BRAND_STOPWORDS:
+        return original
+    return name
 
 
 def _name_word(word: str) -> str | None:
@@ -122,9 +144,9 @@ def _name_word(word: str) -> str | None:
 
 def first_name(lead: dict) -> str:
     """The greeting name: the contact's first name, "Dr. Mehta" for an
-    honorific, else "there"."""
+    honorific, else "there" (no name, an odd one, or a role like "Info")."""
     tokens = rules.normalise(str((lead or {}).get("contact_name") or "")).split()
-    if not tokens:
+    if not tokens or tokens[0].lower().strip(".,") in _NOT_A_NAME:
         return "there"
     head = tokens[0].rstrip(".")
     if head.lower() in _HONORIFICS:
@@ -177,37 +199,35 @@ def _recorded_date(value) -> date | None:
         return None
 
 
-def _days_since_last_post(audit: dict | None, today: date) -> int | None:
-    last = _recorded_date(_numbers(audit).get("last_post_date"))
-    if last is None or not isinstance(today, date):
-        return None
-    days = (today - last).days
-    return days if days >= 0 else None
-
-
 def _plural(n: int, word: str) -> str:
     return f"{n:,} {word}" if n == 1 else f"{n:,} {word}s"
+
+
+def _written_date(when: date, today: date) -> str:
+    """"5 September", with the year when it is not today's year."""
+    text = f"{when.day} {_MONTH_NAMES[when.month - 1]}"
+    return text if when.year == today.year else f"{text} {when.year}"
 
 
 # ---------------------------------------------------------------- stats
 
 def stat_options(audit: dict | None, today: date) -> list[tuple[str, str]]:
     """(key, sentence without the final full stop) for every stat the recorded
-    numbers support, in order: last post 21+ days ago, 3 or fewer posts in the
-    last 30 days, typical likes from the followers, the follower count. Only
-    recorded numbers are used, plus the day count computed from the recorded
-    last post date (never typed by anyone)."""
+    numbers support, in order: the last post date when it is 21+ days before
+    today (written as the recorded date, never as a count of days), 3 or fewer
+    posts in the 30 days before the audit, typical likes from the followers,
+    the follower count. Only recorded numbers and the recorded date appear."""
     numbers = _numbers(audit)
     out: list[tuple[str, str]] = []
-    days = _days_since_last_post(audit, today)
-    if days is not None and days >= LAST_POST_MIN_DAYS:
-        out.append(("last_post", f"Your last post went up {days} days ago"))
+    last = _recorded_date(numbers.get("last_post_date"))
+    if last is not None and isinstance(today, date) and (today - last).days >= LAST_POST_MIN_DAYS:
+        out.append(("last_post", f"Your last post went up on {_written_date(last, today)}"))
     posts = _rounded(numbers.get("posts_last_30_days"))
     if posts is not None and 0 <= posts <= FEW_POSTS_MAX:
         if posts == 0:
-            out.append(("posts_30d", "Nothing new went up in the past month"))
+            out.append(("posts_30d", "Nothing new went up in the month before I looked"))
         else:
-            out.append(("posts_30d", f"Only {_plural(posts, 'post')} went up in the past month"))
+            out.append(("posts_30d", f"Only {_plural(posts, 'post')} went up in the month before I looked"))
     likes = _rounded(numbers.get("median_likes"))
     followers = _rounded(numbers.get("followers"))
     if likes is not None and likes >= 1 and followers is not None and followers >= 1:
@@ -249,24 +269,24 @@ def _sign_off() -> str:
 
 def allowed_numbers_for(lead: dict, audit: dict | None, today: date) -> set[str]:
     """The numbers the rendered copy may contain: the audit's recorded numbers
-    and anything in the brand name or handle (rules.allowed_numbers), the day
-    count derived from the recorded last post date, and the numbers in the
-    owner's configured proof line (the owner's own words, D1)."""
+    and dates (including the audit date) and anything in the brand name or
+    handle (rules.allowed_numbers). The proof line's numbers are not here:
+    copy_problems leaves the proof line out of the number check instead, so
+    they are allowed only inside it. `today` is unused (kept for the callers)."""
     lead = lead or {}
     allowed = rules.allowed_numbers(_numbers(audit), brand=str(lead.get("company") or ""),
                                     handle=str(lead.get("instagram_handle") or ""))
-    days = _days_since_last_post(audit, today)
-    if days is not None:
-        allowed.add(str(days))
-    proof = _proof_line()
-    if proof:
-        allowed |= rules.numbers_in(proof)
-        allowed |= {str(v) for w, v in rules.NUMBER_WORDS.items()
-                    if re.search(rf"(?<![A-Za-z]){w}(?![A-Za-z])", proof, re.I)}
+    audited_on = _recorded_date((audit or {}).get("audited_on") if isinstance(audit, dict) else None)
+    if audited_on is not None:
+        allowed |= rules.allowed_numbers({"audited_on": audited_on}, brand="", handle="")
     return allowed
 
 
 # ---------------------------------------------------------------- rendering
+
+def _words(text: str) -> int:
+    return len(text.split())
+
 
 def variant_for(geography: str) -> str:
     """outreach-d1-india for India, outreach-d1-intl for UAE and UK/Singapore.
@@ -279,8 +299,10 @@ def variant_for(geography: str) -> str:
 
 def render_day1(lead: dict, audit: dict, today: date) -> tuple[str, str, str]:
     """(subject, body, variant) of the day 1 email. Raises ValueError when a
-    required variable is empty, the geography has no copy or the industry is
-    not on the approved list."""
+    required variable is empty, the geography has no copy, the industry is
+    not on the approved list, or the body is over DAY1_MAX_WORDS words
+    (body words including greeting and sign off, subject excluded; a long
+    proof line or observation can do this)."""
     lead = lead or {}
     variant = variant_for(lead.get("geography"))
     missing = missing_vars(lead, audit, today)
@@ -291,32 +313,36 @@ def render_day1(lead: dict, audit: dict, today: date) -> tuple[str, str, str]:
         raise ValueError(f"no revenue tie for industry '{lead.get('industry')}'")
     tie = ties["india" if variant == VARIANTS["india"] else "intl"]
 
-    brand = brand_name(lead)
     paragraphs = [
         f"Hi {first_name(lead)},",
-        f"I spent some time on @{_handle(lead)} this week. {_sentence(_observation(audit))}",
+        f"{DAY1_OPENING.format(handle=_handle(lead))} {_sentence(_observation(audit))}",
         f"{_sentence(instagram_stat(audit, today))} {tie}",
     ]
     proof = _proof_line()
     if proof:
         paragraphs.append(proof)
     paragraphs += [DAY1_ASK, _sign_off()]
-    return f"{brand}, {SUBJECT_TAIL}", "\n\n".join(paragraphs), variant
-
-
-def _point(finding: dict) -> str:
-    label = rules.normalise(str(finding.get("label") or "")).rstrip(" .:;,")
-    detail = _sentence(rules.normalise(str(finding.get("detail") or "")))
-    return f"{label}. {detail}" if detail else f"{label}."
+    body = "\n\n".join(paragraphs)
+    words = _words(body)
+    if words > DAY1_MAX_WORDS:
+        raise ValueError(f"the day 1 email is {words} words, at most {DAY1_MAX_WORDS}; "
+                         "shorten the observation or the proof line")
+    return f"{brand_name(lead)}, {SUBJECT_TAIL}", body, variant
 
 
 def render_day4(lead: dict, audit: dict, original_subject: str, *,
                 attach_pdf: bool | None = None) -> tuple[str, str]:
     """(subject, body) of the day 4 follow-up: "Re: <day 1 subject>" and 3 to
-    5 numbered findings, high severity first (the audit's order within a
-    severity). The PDF line is there only when the PDF is attached
-    (attach_pdf, default config.OUTREACH_FOLLOWUP_ATTACH_PDF). Raises
-    ValueError with fewer than 3 findings or no original subject."""
+    5 numbered findings ("N. Label. Detail."), high severity first (the
+    audit's order within a severity). The PDF line is there only when the PDF
+    is attached (attach_pdf, default config.OUTREACH_FOLLOWUP_ATTACH_PDF).
+
+    At most DAY4_MAX_WORDS body words (greeting and sign off included,
+    subject excluded): while over, the detail of the lowest point that still
+    has one is dropped ("N. Label."), working up from the last point; then
+    points are dropped from the bottom while more than 3 remain. Nothing is
+    cut mid sentence. Raises ValueError with fewer than 3 findings, no
+    original subject, or when 3 bare labels are still over the limit."""
     original = rules.normalise(str(original_subject or ""))
     if not original:
         raise ValueError("the day 4 follow-up needs the day 1 subject")
@@ -325,41 +351,56 @@ def render_day4(lead: dict, audit: dict, original_subject: str, *,
     if len(findings) < DAY4_MIN_POINTS:
         raise ValueError(f"the day 4 breakdown needs at least {DAY4_MIN_POINTS} findings")
     ordered = sorted(findings, key=lambda f: _SEVERITY_RANK.get(f.get("severity"), len(_SEVERITY_RANK)))
-    points = [f"{n}. {_point(f)}" for n, f in enumerate(ordered[:DAY4_MAX_POINTS], 1)]
+    points = [[rules.normalise(str(f.get("label") or "")).rstrip(" .:;,"),
+               _sentence(rules.normalise(str(f.get("detail") or "")))]
+              for f in ordered[:DAY4_MAX_POINTS]]
 
     if attach_pdf is None:
         attach_pdf = bool(getattr(config, "OUTREACH_FOLLOWUP_ATTACH_PDF", True))
-    paragraphs = [f"Hi {first_name(lead)},", DAY4_OPENING, "\n".join(points)]
-    if attach_pdf:
-        paragraphs.append(DAY4_PDF_LINE)
-    paragraphs += [DAY4_CLOSE, _sign_off()]
+    greeting = f"Hi {first_name(lead)},"
+
+    def build() -> str:
+        lines = [f"{n}. {label}. {detail}" if detail else f"{n}. {label}."
+                 for n, (label, detail) in enumerate(points, 1)]
+        paragraphs = [greeting, DAY4_OPENING, "\n".join(lines)]
+        if attach_pdf:
+            paragraphs.append(DAY4_PDF_LINE)
+        paragraphs += [DAY4_CLOSE, _sign_off()]
+        return "\n\n".join(paragraphs)
+
+    body = build()
+    while _words(body) > DAY4_MAX_WORDS:
+        with_detail = [i for i, (_, detail) in enumerate(points) if detail]
+        if with_detail:
+            points[with_detail[-1]][1] = ""
+        elif len(points) > DAY4_MIN_POINTS:
+            points.pop()
+        else:
+            raise ValueError(f"the day 4 breakdown is {_words(body)} words, at most {DAY4_MAX_WORDS}; "
+                             "shorten the finding labels")
+        body = build()
     subject = original if original.lower().startswith("re:") else f"Re: {original}"
-    return subject, "\n\n".join(paragraphs)
+    return subject, body
 
 
 # ---------------------------------------------------------------- checks
 
-# The engine's own fixed sentences: their only digit is the "2" in "D2C",
-# which is a word, not a number anyone recorded. Every other rule still runs
-# on them.
-_FIXED_TEXTS = tuple(sorted({t for ties in REVENUE_TIES.values() for t in ties.values()}
-                            | {DAY1_ASK, DAY4_OPENING, DAY4_PDF_LINE, DAY4_CLOSE}, key=len, reverse=True))
-
-
-def _without_fixed_text(body: str) -> str:
-    """The body with the engine's fixed sentences and the day 4 list markers
-    blanked, for the number check only."""
-    for text in _FIXED_TEXTS:
-        body = body.replace(text, " ")
-    return _LIST_MARKER_RE.sub("", body)
-
-
-def copy_problems(subject: str, body: str, *, allowed: set[str], max_words: int | None) -> list[str]:
+def copy_problems(subject: str, body: str, *, allowed: set[str], max_words: int | None = MAX_WORDS,
+                  numbered_points: bool = False) -> list[str]:
     """Every copy rule the rendered email breaks (empty list = it may go):
     the shared rules (dashes, hidden characters, banned phrases, result or
     benchmark claims, pricing words, emoji, numbers not in `allowed`) on the
     subject and body, an ALL CAPS or multi line subject, an unfilled
-    placeholder, and more than `max_words` words in the body (None: no limit)."""
+    placeholder, and more than `max_words` body words (len(body.split()),
+    greeting and sign off included, subject excluded; default 100 for both
+    emails, None for no limit).
+
+    The configured proof line (config.OUTREACH_PROOF_LINE, owner supplied, D1)
+    is exempt from the claim check and its numbers are allowed only inside
+    it: it is blanked out of the body before the claim and number checks of
+    the rest, and checked on its own for everything else.
+    numbered_points=True (day 4 only) skips the "1. " to "5. " list markers
+    in the number check."""
     subject = subject or ""
     body = body or ""
     allowed = set(allowed or ())
@@ -374,12 +415,21 @@ def copy_problems(subject: str, body: str, *, allowed: set[str], max_words: int 
     if len(letters) >= 2 and all(c.isupper() for c in letters):
         problems.append("subject: written in all caps")
     problems += rules.text_problems(subject, field="subject", allowed=allowed)
-    problems += rules.text_problems(body, field="body", allowed=allowed, check_numbers=False)
-    problems += [f"body: {p}" for p in rules.number_problems(_without_fixed_text(body), allowed)]
+
+    proof = _proof_line()
+    rest = body
+    if proof and proof in body:
+        rest = body.replace(proof, " ")
+        problems += rules.text_problems(proof, field="proof line", allowed=set(), check_numbers=False,
+                                        check_claims=False)
+    problems += rules.text_problems(rest, field="body", allowed=allowed, check_numbers=False)
+    number_text = _LIST_MARKER_RE.sub("", rest) if numbered_points else rest
+    problems += [f"body: {p}" for p in rules.number_problems(number_text, allowed)]
+
     for tag in sorted(set(MERGE_TAG_RE.findall(f"{subject}\n{body}"))):
         problems.append(f"unfilled placeholder '{tag}'")
     if max_words is not None:
-        words = len(body.split())
+        words = _words(body)
         if words > max_words:
             problems.append(f"body: {words} words, at most {max_words} words")
     return problems

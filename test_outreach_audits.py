@@ -351,6 +351,22 @@ def test_more_than_8_findings_refused(env):
     assert any("1 to 8 findings" in x for x in problems), problems
 
 
+def test_finding_label_over_10_words_refused(env):
+    lead_id = _lead()
+    ten = " ".join(["Bio"] * 10)
+    assert _validate(_payload(findings=[_finding(label=ten)]), lead_id)[1] == []
+    clean, problems = _validate(_payload(findings=[_finding(label=ten + " link")]), lead_id)
+    assert clean is None
+    assert any("findings[1].label" in x and "10 words" in x for x in problems), problems
+    # glued with a no break space still counts as separate words
+    glued = "\N{NO-BREAK SPACE}".join(["Bio"] * 11)
+    _, problems = _validate(_payload(findings=[_finding(label=glued)]), lead_id)
+    assert any("10 words" in x for x in problems), problems
+    r = _client().put(f"/api/outreach/leads/{lead_id}/audit", json=_payload(
+        findings=[_finding(label=ten + " link")]))
+    assert r.status_code == 422, r.text
+
+
 def test_shape_problems_are_listed_not_raised(env):
     lead_id = _lead()
     bad = _payload(audited_on="yesterday", findings=[_finding(severity="urgent", label="x" * 121)],

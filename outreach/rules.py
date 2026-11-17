@@ -360,8 +360,11 @@ def number_problems(text: str, allowed: set[str]) -> list[str]:
 
 # ---------------------------------------------------------------- all rules
 
-def text_problems(text: str, *, field: str, allowed: set[str], check_numbers: bool = True) -> list[str]:
-    """Every copy rule this text breaks, each message naming the field."""
+def text_problems(text: str, *, field: str, allowed: set[str], check_numbers: bool = True,
+                  check_claims: bool = True) -> list[str]:
+    """Every copy rule this text breaks, each message naming the field.
+    check_claims=False is only for the owner's configured proof line (D1:
+    a real result supplied by the owner, used word for word)."""
     text = text or ""
     problems: list[str] = []
     hidden = hidden_chars(text)
@@ -380,7 +383,7 @@ def text_problems(text: str, *, field: str, allowed: set[str], check_numbers: bo
                         "or digits")
     for hit in banned_hits(text):
         problems.append(f"{field}: banned phrase '{hit}'")
-    for hit in claim_hits(text):
+    for hit in (claim_hits(text) if check_claims else []):
         problems.append(f"{field}: result or benchmark claim '{hit}' (not allowed, owner rule D1)")
     for hit in pricing_hits(text):
         problems.append(f"{field}: pricing word '{hit}'")

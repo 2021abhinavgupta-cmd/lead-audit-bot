@@ -28,7 +28,7 @@ from io import BytesIO
 from typing import Literal
 from zoneinfo import ZoneInfo
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from outreach import leads, rules, store
 from storage import db
@@ -41,6 +41,7 @@ IST = ZoneInfo("Asia/Kolkata")
 
 MAX_FINDINGS = 8
 MAX_OBSERVATION_WORDS = 35
+MAX_LABEL_WORDS = 10
 MAX_SCREENSHOT_BYTES = 5 * 1024 * 1024
 MAX_SCREENSHOTS = 20
 MAX_SCREENSHOT_PIXELS = 40_000_000
@@ -89,6 +90,16 @@ class FindingIn(_Strict):
     detail: str = Field(min_length=1, max_length=600)
     why: str = Field(default="", max_length=600)
     fix: str = Field(default="", max_length=600)
+
+    @field_validator("label")
+    @classmethod
+    def _label_words(cls, value: str) -> str:
+        # The day 4 email (outreach/copy.py) keeps a label whole when it has
+        # to drop details to stay under 100 words, so labels stay short.
+        words = len(rules.normalise(value).split())
+        if words > MAX_LABEL_WORDS:
+            raise ValueError(f"{words} words, at most {MAX_LABEL_WORDS} words")
+        return value
 
 
 class ManualAuditIn(_Strict):
