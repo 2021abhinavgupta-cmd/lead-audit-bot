@@ -420,6 +420,31 @@ def init_db():
                 cursor.execute(f"ALTER TABLE import_leads ADD COLUMN {name} {kind}")
         cursor.execute("PRAGMA user_version = 19")
 
+    # Schema v20 (2026-11-17): outreach audits (outreach/audits.py). One row per
+    # lead per source: `manual` is the hand made audit (D5) that the day 1 email
+    # and the client PDF are built from; `auto` is the automatic first filter.
+    # An edit overwrites the manual row. JSON columns hold the findings, the
+    # numbers the auditor recorded and the stored screenshot list.
+    if schema_version < 20:
+        cursor.execute("""
+        CREATE TABLE IF NOT EXISTS outreach_audits (
+            id                INTEGER PRIMARY KEY AUTOINCREMENT,
+            lead_id           INTEGER NOT NULL,
+            source            TEXT NOT NULL,
+            auditor           TEXT,
+            audited_on        TEXT,
+            brand_observation TEXT,
+            findings_json     TEXT NOT NULL DEFAULT '[]',
+            numbers_json      TEXT NOT NULL DEFAULT '{}',
+            screenshots_json  TEXT NOT NULL DEFAULT '[]',
+            stat_choice       TEXT NOT NULL DEFAULT '',
+            created_at        DATETIME DEFAULT CURRENT_TIMESTAMP,
+            updated_at        DATETIME DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(lead_id, source)
+        )
+        """)
+        cursor.execute("PRAGMA user_version = 20")
+
     conn.commit()
     conn.close()
 

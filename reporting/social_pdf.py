@@ -14,6 +14,8 @@ The two Social tab PDFs, as self-contained HTML for reporting.report.render_pdf.
     website part's page count in the combined PDF). It NEVER carries the lead
     score, the audience quality, the reader's notes or the outreach email.
 
+An issue may carry its own "why" and "fix" text (a hand made outreach audit,
+owner decision D5); the long PDF uses it in place of WHY_TEXT / FIX_TEXT.
 Every value from the request is html escaped. The copy owned here (FIX_TEXT,
 WHY_TEXT and the fixed sentences) follows the project's copy rules: plain
 words, no dashes of any kind, no numbers, no comparison with other accounts,
@@ -175,6 +177,17 @@ def fix_for(label: str) -> str:
 
 def why_for(label: str) -> str:
     return WHY_TEXT.get(_key(label), GENERIC_WHY)
+
+
+def why_text(issue: dict) -> str:
+    """The issue's own "why it matters" text (a hand made audit, D5) when it has
+    one, else the fixed copy for its label."""
+    return str(issue.get("why") or "").strip() or why_for(issue.get("label"))
+
+
+def fix_text(issue: dict) -> str:
+    """The issue's own "what we would do" text when it has one, else the fixed copy."""
+    return str(issue.get("fix") or "").strip() or fix_for(issue.get("label"))
 
 
 def _e(v) -> str:
@@ -385,8 +398,8 @@ def _finding_mm(issue: dict) -> float:
     def lines(text: str, per_line: int = 44) -> int:
         return max(1, -(-len(text or "") // per_line))
     label = issue.get("label") or ""
-    left = (lines(issue.get("detail")) + lines(why_for(label))) * 5.8 + 18
-    right = lines(fix_for(label)) * 5.8 + 6
+    left = (lines(issue.get("detail")) + lines(why_text(issue))) * 5.8 + 18
+    right = lines(fix_text(issue)) * 5.8 + 6
     head = max(13, 6 + lines(label, 30) * 7.3) + 4
     return head + max(left, right) + 9
 
@@ -411,7 +424,7 @@ def build_long_html(data: dict, *, sender_name: str = "", sender_email: str = ""
         footer_right=f"{len(issues)} finding{'s' if len(issues) != 1 else ''}"))
     n += 1
 
-    fixes = [(i.get("label") or "", fix_for(i.get("label"))) for i in issues]
+    fixes = [(i.get("label") or "", fix_text(i)) for i in issues]
     top = fixes[:3]
     firsts = theme.first_list(top or [("Nothing urgent", "We found nothing that clearly needs fixing on this profile.")])
     stats = _stats(_snapshot_rows(profile, internal=False))
@@ -429,8 +442,8 @@ def build_long_html(data: dict, *, sender_name: str = "", sender_email: str = ""
     blocks = [theme.finding_block(
         number=k, impact=_IMPACT.get(i.get("severity"), "minor"),
         tag=_TAG.get(i.get("severity"), "Worth doing"), title=i.get("label") or "",
-        columns=[[("What we found", i.get("detail") or ""), ("Why it matters", why_for(i.get("label")))],
-                 [("What we would do", fix_for(i.get("label")))]])
+        columns=[[("What we found", i.get("detail") or ""), ("Why it matters", why_text(i))],
+                 [("What we would do", fix_text(i))]])
         for k, i in enumerate(issues, 1)]
     # Two findings a page, like the website report, unless together they would
     # run past the footer (pages are fixed A4 with overflow hidden).

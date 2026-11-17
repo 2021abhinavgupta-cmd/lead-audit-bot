@@ -1,0 +1,400 @@
+"""
+Outreach audits (schema v20, owner decision D5): the hand made audit that the
+day 1 email and the client PDF are built from, plus the automatic snapshot as
+a first filter. One row per lead per source; an edit overwrites the manual row.
+
+A manual audit arrives as JSON through the authenticated API (the controller
+audits each lead by hand in a real browser). validate_manual_audit checks the
+shape (ManualAuditIn) and the copy rules (outreach/rules.py) and returns every
+problem at once; nothing is saved while any problem remains.
+
+Screenshots are stored under SCREENSHOTS_DIR/outreach/<lead id>/ as
+<sha256 prefix>.<png|jpg>, typed by their magic bytes (never by the name the
+client sent), at most 5 MB each. That folder is never served by the public
+/screenshots mount (app.py); only the authenticated route reads it.
+"""
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import tempfile
+from datetime import date, datetime, timezone
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from outreach import leads, rules, store
+from storage import db
+
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SCREENSHOTS_DIR = os.path.join(BASE_DIR, "data", "screenshots")
+
+MAX_FINDINGS = 8
+MAX_OBSERVATION_WORDS = 35
+MAX_SCREENSHOT_BYTES = 5 * 1024 * 1024
+MAX_SCREENSHOTS = 20
+
+# stat_choice -> the recorded numbers that stat sentence needs. Task 6
+# (outreach.copy.stat_options) owns the sentences; this only checks the
+# auditor picked one the numbers can support.
+STAT_NEEDS = {
+    "last_post": ("last_post_date",),
+    "posts_30d": ("posts_last_30_days",),
+    "typical_likes": ("median_likes", "followers"),
+    "followers": ("followers",),
+}
+
+_SHOT_NAME_RE = re.compile(r"^[0-9a-f]{16}\.(?:png|jpg)$")
+_MAGIC = ((b"\x89PNG\r\n\x1a\n", "png"), (b"\xff\xd8\xff", "jpg"))
+
+
+# ---------------------------------------------------------------- input shape
+
+class _Strict(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="ignore")
+
+
+class OtherNumberIn(_Strict):
+    label: str = Field(min_length=1, max_length=80)
+    value: str = Field(min_length=1, max_length=40)
+
+
+class NumbersIn(_Strict):
+    followers: int | None = Field(default=None, ge=0)
+    following: int | None = Field(default=None, ge=0)
+    posts_count: int | None = Field(default=None, ge=0)
+    posts_last_30_days: int | None = Field(default=None, ge=0)
+    median_likes: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    median_comments: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    last_post_date: date | None = None
+    other: list[OtherNumberIn] = Field(default_factory=list, max_length=10)
+
+
+class FindingIn(_Strict):
+    severity: Literal["high", "medium", "low"]
+    label: str = Field(min_length=1, max_length=120)
+    detail: str = Field(min_length=1, max_length=600)
+    why: str = Field(default="", max_length=600)
+    fix: str = Field(default="", max_length=600)
+
+
+class ManualAuditIn(_Strict):
+    auditor: str = Field(min_length=1, max_length=80)
+    audited_on: date
+    brand_observation: str = Field(min_length=1, max_length=400)
+    stat_choice: Literal["", "last_post", "posts_30d", "typical_likes", "followers"] = ""
+    numbers: NumbersIn = Field(default_factory=NumbersIn)
+    findings: list[FindingIn] = Field(min_length=1, max_length=MAX_FINDINGS)
+
+
+def _loc(loc: tuple) -> str:
+    """("findings", 0, "label") -> "findings[1].label" (findings count from 1)."""
+    out = ""
+    for part in loc:
+        if isinstance(part, int):
+            out += f"[{part + 1}]"
+        else:
+            out += ("." if out else "") + str(part)
+    return out or "audit"
+
+
+def _shape_problems(err: ValidationError) -> list[str]:
+    problems = []
+    for e in err.errors():
+        loc = tuple(e.get("loc") or ())
+        if loc == ("findings",) and e.get("type") in ("too_long", "too_short"):
+            got = (e.get("ctx") or {}).get("actual_length")
+            problems.append(f"findings: an audit needs 1 to {MAX_FINDINGS} findings"
+                            + (f" (got {got})" if got is not None else ""))
+            continue
+        problems.append(f"{_loc(loc)}: {e.get('msg')}")
+    return problems
+
+
+# ---------------------------------------------------------------- validation
+
+def validate_manual_audit(payload: dict, *, lead: dict) -> tuple[dict | None, list[str]]:
+    """(clean audit, []) when the payload is a valid manual audit for this
+    lead, else (None, every problem found). Nothing here writes."""
+    if not isinstance(payload, dict):
+        return None, ["audit: expected a JSON object"]
+    try:
+        model = ManualAuditIn.model_validate(payload)
+    except ValidationError as err:
+        return None, _shape_problems(err)
+
+    numbers = model.numbers.model_dump(mode="json")
+    clean = {
+        "source": "manual",
+        "auditor": model.auditor,
+        "audited_on": model.audited_on.isoformat(),
+        "brand_observation": model.brand_observation,
+        "stat_choice": model.stat_choice,
+        "numbers": numbers,
+        "findings": [f.model_dump() for f in model.findings],
+    }
+
+    lead = lead or {}
+    allowed = rules.allowed_numbers(numbers, brand=lead.get("company") or "",
+                                    handle=lead.get("instagram_handle") or "")
+    problems: list[str] = []
+    obs = model.brand_observation
+    words = len(obs.split())
+    if words > MAX_OBSERVATION_WORDS:
+        problems.append(f"brand_observation: {words} words, at most {MAX_OBSERVATION_WORDS} words")
+    problems += rules.text_problems(obs, field="brand_observation", allowed=allowed)
+    for k, f in enumerate(clean["findings"], 1):
+        for name in ("label", "detail", "why", "fix"):
+            problems += rules.text_problems(f[name], field=f"findings[{k}].{name}", allowed=allowed)
+
+    if model.stat_choice:
+        missing = [n for n in STAT_NEEDS[model.stat_choice] if numbers.get(n) is None]
+        if missing:
+            problems.append(f"stat_choice: '{model.stat_choice}' needs the recorded "
+                            f"{' and '.join(missing)}")
+    if model.numbers.last_post_date and model.numbers.last_post_date > model.audited_on:
+        problems.append("numbers.last_post_date: after the audit date")
+    return (clean if not problems else None), problems
+
+
+# ---------------------------------------------------------------- storage
+
+def _now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _connect() -> sqlite3.Connection:
+    db.init_db()
+    conn = sqlite3.connect(db.DB_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _load(text, kind):
+    try:
+        value = json.loads(text) if text else kind()
+    except (TypeError, ValueError):
+        value = kind()
+    return value if isinstance(value, kind) else kind()
+
+
+def _decode(row: sqlite3.Row | None) -> dict | None:
+    if row is None:
+        return None
+    a = dict(row)
+    a["findings"] = _load(a.pop("findings_json", None), list)
+    a["numbers"] = _load(a.pop("numbers_json", None), dict)
+    a["screenshots"] = _load(a.pop("screenshots_json", None), list)
+    return a
+
+
+def _row(conn, lead_id: int, source: str) -> dict | None:
+    return _decode(conn.execute(
+        "SELECT * FROM outreach_audits WHERE lead_id = ? AND source = ?", (lead_id, source)).fetchone())
+
+
+def _upsert(conn, lead_id: int, source: str, audit: dict, *, auditor: str) -> None:
+    """Insert or overwrite the (lead, source) row. Screenshots are kept: they
+    are added one by one through save_screenshot."""
+    now = _now()
+    conn.execute(
+        """INSERT INTO outreach_audits (lead_id, source, auditor, audited_on, brand_observation,
+               findings_json, numbers_json, stat_choice, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(lead_id, source) DO UPDATE SET
+               auditor = excluded.auditor, audited_on = excluded.audited_on,
+               brand_observation = excluded.brand_observation, findings_json = excluded.findings_json,
+               numbers_json = excluded.numbers_json, stat_choice = excluded.stat_choice,
+               updated_at = excluded.updated_at""",
+        (lead_id, source, auditor, audit.get("audited_on"), audit.get("brand_observation") or "",
+         json.dumps(audit.get("findings") or []), json.dumps(audit.get("numbers") or {}),
+         audit.get("stat_choice") or "", now, now),
+    )
+
+
+def save_manual_audit(lead_id: int, clean: dict, *, auditor: str) -> dict:
+    """Store a validated manual audit (overwriting the previous one), rescore
+    the lead from the recorded numbers, and put a queued lead back to ready
+    with its rendered copy and PDF cleared (compare and set: a lead already
+    sending or sent is left alone). Returns the stored audit with "unqueued"."""
+    lead = store.get_lead(lead_id)
+    if lead is None:
+        raise LookupError(f"No outreach lead {lead_id}")
+    conn = _connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        _upsert(conn, lead_id, "manual", clean, auditor=(auditor or clean.get("auditor") or "")[:80])
+        # screenshots pointing at a finding that no longer exists lose the link
+        row = _row(conn, lead_id, "manual")
+        count = len(clean.get("findings") or [])
+        shots = [dict(s, finding=s.get("finding") if isinstance(s.get("finding"), int)
+                      and 1 <= s["finding"] <= count else None) for s in row["screenshots"]]
+        if shots != row["screenshots"]:
+            conn.execute("UPDATE outreach_audits SET screenshots_json = ? WHERE id = ?",
+                         (json.dumps(shots), row["id"]))
+        conn.commit()
+        saved = _row(conn, lead_id, "manual")
+    finally:
+        conn.close()
+
+    unqueued = store.update_lead(
+        lead_id, only_if_status=("queued",), status="ready", subject_1=None, body_1=None,
+        variant_1=None, pdf_path=None, pdf_sha256=None, queued_at=None)
+    try:
+        result = leads.score(lead, leads.effective_numbers(lead, saved))
+        store.update_lead(lead_id, score=result["score"], score_json=result)
+    except Exception as e:  # the audit is saved; the score is shown, not a gate here
+        print(f"[Outreach] rescoring lead {lead_id} after its audit failed: {e}")
+    print(f"[Outreach] manual audit saved for lead {lead_id}"
+          + (" (lead put back to ready)" if unqueued else ""))
+    return dict(saved, unqueued=unqueued)
+
+
+def _auto_from_snapshot(lead: dict, snapshot: dict) -> dict:
+    """The automatic snapshot in the audit shape (source "auto")."""
+    issues = snapshot.get("issues") if isinstance(snapshot, dict) else None
+    findings = []
+    for i in issues if isinstance(issues, list) else []:
+        if isinstance(i, dict) and str(i.get("label") or "").strip():
+            findings.append({"severity": i.get("severity") if i.get("severity") in ("high", "medium", "low")
+                             else "low", "label": str(i.get("label")), "detail": str(i.get("detail") or ""),
+                             "why": "", "fix": ""})
+    numbers = leads.effective_numbers(dict(lead, auto_snapshot=snapshot), None)
+    numbers.pop("sources", None)
+    return {"source": "auto", "auditor": "auto", "audited_on": date.today().isoformat(),
+            "brand_observation": "", "stat_choice": "", "numbers": numbers,
+            "findings": findings, "screenshots": []}
+
+
+def save_auto_audit(lead_id: int, snapshot: dict) -> None:
+    """Store the automatic snapshot as the lead's `auto` audit row."""
+    lead = store.get_lead(lead_id) or {}
+    audit = _auto_from_snapshot(lead, snapshot or {})
+    conn = _connect()
+    try:
+        _upsert(conn, lead_id, "auto", audit, auditor="auto")
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def get_audits(lead_id: int) -> dict:
+    """{"manual": row or None, "auto": row or None, "effective": effective_audit}."""
+    conn = _connect()
+    try:
+        manual = _row(conn, lead_id, "manual")
+        auto = _row(conn, lead_id, "auto")
+    finally:
+        conn.close()
+    return {"manual": manual, "auto": auto, "effective": _effective(lead_id, manual, auto)}
+
+
+def _effective(lead_id: int, manual: dict | None, auto: dict | None) -> dict | None:
+    if manual:
+        return manual
+    if auto:
+        return auto
+    lead = store.get_lead(lead_id)
+    snapshot = (lead or {}).get("auto_snapshot_json")
+    if isinstance(snapshot, dict) and snapshot:
+        return dict(_auto_from_snapshot(lead, snapshot), lead_id=lead_id)
+    return None
+
+
+def effective_audit(lead_id: int) -> dict | None:
+    """The manual audit when there is one, else the stored automatic audit,
+    else the lead's automatic snapshot in the same shape (source "auto")."""
+    return get_audits(lead_id)["effective"]
+
+
+# ---------------------------------------------------------------- screenshots
+
+def _shot_dir(lead_id: int) -> str:
+    root = os.path.realpath(SCREENSHOTS_DIR)
+    folder = os.path.realpath(os.path.join(root, "outreach", str(int(lead_id))))
+    if os.path.commonpath([root, folder]) != root:
+        raise ValueError("screenshot folder outside the screenshots directory")
+    return folder
+
+
+def image_type(content: bytes) -> str | None:
+    """"png" or "jpg" by magic bytes, else None."""
+    for magic, kind in _MAGIC:
+        if content.startswith(magic):
+            return kind
+    return None
+
+
+def save_screenshot(lead_id: int, filename: str, content: bytes, *, caption: str,
+                    finding: int | None) -> dict:
+    """Store one screenshot for the lead's manual audit. `filename` is never
+    used on disk (only its base name is kept, for display). Raises LookupError
+    without a manual audit, ValueError for anything else wrong."""
+    content = bytes(content or b"")
+    if not content:
+        raise ValueError("the screenshot is empty")
+    if len(content) > MAX_SCREENSHOT_BYTES:
+        raise ValueError(f"the screenshot is over 5 MB ({len(content):,} bytes)")
+    kind = image_type(content)
+    if kind is None:
+        raise ValueError("only PNG or JPEG screenshots are accepted")
+    caption = str(caption or "").strip()[:300]
+    original = os.path.basename(str(filename or "").replace("\\", "/"))[:120]
+    name = f"{hashlib.sha256(content).hexdigest()[:16]}.{kind}"
+
+    conn = _connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        audit = _row(conn, lead_id, "manual")
+        if audit is None:
+            raise LookupError("save the manual audit before adding screenshots")
+        count = len(audit["findings"])
+        if finding is not None and not (isinstance(finding, int) and 1 <= finding <= count):
+            raise ValueError(f"finding must be between 1 and {count}")
+        shots = [s for s in audit["screenshots"] if s.get("file") != name]
+        if len(shots) >= MAX_SCREENSHOTS:
+            raise ValueError(f"at most {MAX_SCREENSHOTS} screenshots per audit")
+        folder = _shot_dir(lead_id)
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, name)
+        fd, tmp = tempfile.mkstemp(dir=folder, suffix=".part")
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(content)
+            os.replace(tmp, path)
+        except Exception:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+            raise
+        entry = {"file": name, "caption": caption, "finding": finding, "type": kind,
+                 "bytes": len(content), "original_name": original}
+        shots.append(entry)
+        conn.execute("UPDATE outreach_audits SET screenshots_json = ?, updated_at = ? WHERE id = ?",
+                     (json.dumps(shots), _now(), audit["id"]))
+        conn.commit()
+        return entry
+    finally:
+        conn.close()
+
+
+def screenshot_path(lead_id: int, name: str) -> str | None:
+    """The file of a screenshot stored on this lead's manual audit, else None."""
+    name = str(name or "")
+    if not _SHOT_NAME_RE.fullmatch(name):
+        return None
+    conn = _connect()
+    try:
+        audit = _row(conn, lead_id, "manual")
+    finally:
+        conn.close()
+    if audit is None or name not in {s.get("file") for s in audit["screenshots"]}:
+        return None
+    try:
+        folder = _shot_dir(lead_id)
+    except ValueError:
+        return None
+    path = os.path.realpath(os.path.join(folder, name))
+    if os.path.dirname(path) != folder or not os.path.isfile(path):
+        return None
+    return path

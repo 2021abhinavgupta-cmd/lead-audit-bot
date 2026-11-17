@@ -11,7 +11,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, Literal
 from urllib.parse import quote as _urlquote
-from fastapi import FastAPI, HTTPException, BackgroundTasks, Header, Depends, Request, Query
+from fastapi import FastAPI, HTTPException, BackgroundTasks, Header, Depends, Request, Query, Body, Path
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -55,6 +55,8 @@ from importer import service as import_service
 from importer import send_policy as import_send_policy
 from importer import audit_runner
 from importer import presend_gate
+from outreach import audits as outreach_audits
+from outreach import store as outreach_store
 from reporting import collect as reporting_collect
 from reporting import report as reporting_report
 from reporting import social_pdf as reporting_social_pdf
@@ -3064,6 +3066,9 @@ class SocialPdfIssue(BaseModel):
     severity: str = Field(default="", max_length=10)
     label: str = Field(default="", max_length=200)
     detail: str = Field(default="", max_length=1000)
+    # A hand made outreach audit's own text (D5); empty -> the fixed copy by label.
+    why: str = Field(default="", max_length=1000)
+    fix: str = Field(default="", max_length=1000)
 
 
 class SocialPdfEmail(BaseModel):
@@ -3223,9 +3228,135 @@ async def combined_pdf(
                     headers={"Content-Disposition": f'attachment; filename="{name}-website-and-instagram-audit.pdf"'})
 
 
+# --- Outreach audits (D5) -------------------------------------------------------
+# The controller audits each lead by hand in a real browser and posts the audit
+# here. Copy rule problems answer 422 with the full list and nothing is saved.
+
+OUTREACH_AUDIT_PUT_RATE_LIMIT = rate_limit(30, 60)
+OUTREACH_AUDIT_GET_RATE_LIMIT = rate_limit(120, 60)
+OUTREACH_SHOT_POST_RATE_LIMIT = rate_limit(20, 60)
+OUTREACH_SHOT_GET_RATE_LIMIT = rate_limit(120, 60)
+
+# 5 MB decoded is at most 6,990,508 base64 characters; room for a data: prefix.
+_SHOT_B64_MAX = 7_000_100
+
+
+class OutreachScreenshotIn(BaseModel):
+    filename: str = Field(default="", max_length=200)
+    caption: str = Field(default="", max_length=300)
+    finding: int | None = Field(default=None, ge=1, le=outreach_audits.MAX_FINDINGS)
+    content_base64: str = Field(min_length=1, max_length=_SHOT_B64_MAX)
+
+
+async def _outreach_lead_or_404(lead_id: int) -> dict:
+    lead = await asyncio.to_thread(outreach_store.get_lead, lead_id)
+    if lead is None:
+        raise HTTPException(status_code=404, detail={"message": "No such outreach lead.", "code": "lead_not_found"})
+    return lead
+
+
+@app.put("/api/outreach/leads/{lead_id}/audit")
+async def put_outreach_audit(
+    lead_id: int = Path(ge=1),
+    payload: dict = Body(...),
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(OUTREACH_AUDIT_PUT_RATE_LIMIT),
+):
+    """Save the hand made audit for a lead (overwrites the previous one). A
+    queued lead goes back to ready with its rendered copy and PDF cleared."""
+    lead = await _outreach_lead_or_404(lead_id)
+    clean, problems = outreach_audits.validate_manual_audit(payload, lead=lead)
+    if problems:
+        raise HTTPException(status_code=422, detail={
+            "message": "The audit breaks the audit rules, so nothing was saved.",
+            "code": "audit_rules", "problems": problems})
+    try:
+        saved = await asyncio.to_thread(outreach_audits.save_manual_audit, lead_id, clean,
+                                        auditor=clean["auditor"])
+    except LookupError:
+        raise HTTPException(status_code=404, detail={"message": "No such outreach lead.", "code": "lead_not_found"})
+    unqueued = bool(saved.pop("unqueued", False))
+    fresh = await asyncio.to_thread(outreach_store.get_lead, lead_id) or {}
+    return {"audit": saved, "unqueued": unqueued,
+            "lead": {"id": lead_id, "status": fresh.get("status"), "score": fresh.get("score")}}
+
+
+@app.get("/api/outreach/leads/{lead_id}/audit")
+async def get_outreach_audit(
+    lead_id: int = Path(ge=1),
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(OUTREACH_AUDIT_GET_RATE_LIMIT),
+):
+    """The lead's manual audit, automatic audit and the effective one."""
+    await _outreach_lead_or_404(lead_id)
+    return await asyncio.to_thread(outreach_audits.get_audits, lead_id)
+
+
+@app.post("/api/outreach/leads/{lead_id}/audit/screenshots")
+async def post_outreach_audit_screenshot(
+    req: OutreachScreenshotIn,
+    lead_id: int = Path(ge=1),
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(OUTREACH_SHOT_POST_RATE_LIMIT),
+):
+    """One PNG or JPEG screenshot (base64 JSON, at most 5 MB decoded) for the
+    lead's manual audit. The stored name is generated; the client's is not used."""
+    import base64
+    import binascii
+    await _outreach_lead_or_404(lead_id)
+
+    def bad(message):
+        return HTTPException(status_code=422, detail={
+            "message": message, "code": "screenshot_invalid", "problems": [message]})
+
+    text = req.content_base64.strip()
+    if text.startswith("data:"):
+        text = text.split(",", 1)[1] if "," in text else ""
+    try:
+        content = base64.b64decode(text, validate=True)
+    except (binascii.Error, ValueError):
+        raise bad("content_base64 is not valid base64")
+    try:
+        entry = await asyncio.to_thread(outreach_audits.save_screenshot, lead_id, req.filename, content,
+                                        caption=req.caption, finding=req.finding)
+    except LookupError:
+        raise HTTPException(status_code=409, detail={
+            "message": "Save the manual audit before adding screenshots.", "code": "audit_missing"})
+    except ValueError as e:
+        raise bad(str(e))
+    return {"screenshot": entry}
+
+
+@app.get("/api/outreach/leads/{lead_id}/audit/screenshots/{name}")
+async def get_outreach_audit_screenshot(
+    name: str,
+    lead_id: int = Path(ge=1),
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(OUTREACH_SHOT_GET_RATE_LIMIT),
+):
+    path = await asyncio.to_thread(outreach_audits.screenshot_path, lead_id, name)
+    if not path:
+        raise HTTPException(status_code=404, detail={"message": "No such screenshot.", "code": "screenshot_not_found"})
+    media = "image/png" if path.endswith(".png") else "image/jpeg"
+    return FileResponse(path, media_type=media, headers={
+        "X-Content-Type-Options": "nosniff", "Cache-Control": "private, max-age=300"})
+
+
+class _PublicScreenshots(StaticFiles):
+    """The public /screenshots mount (email images), minus the outreach audit
+    screenshots: those are only served by the authenticated route above."""
+
+    async def get_response(self, path, scope):
+        parts = os.path.normpath(path).replace("\\", "/").strip("/").split("/")
+        if parts and parts[0].lower() == "outreach":
+            from starlette.exceptions import HTTPException as StarletteHTTPException
+            raise StarletteHTTPException(status_code=404)
+        return await super().get_response(path, scope)
+
+
 # Mount screenshots folder
 os.makedirs(SCREENSHOTS_DIR, exist_ok=True)
-app.mount("/screenshots", StaticFiles(directory=SCREENSHOTS_DIR), name="screenshots")
+app.mount("/screenshots", _PublicScreenshots(directory=SCREENSHOTS_DIR), name="screenshots")
 
 # Mount Vite frontend (for production deployment on Railway)
 frontend_dist = os.path.join(os.path.dirname(__file__), "frontend", "dist")
