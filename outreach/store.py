@@ -27,6 +27,8 @@ _COLUMNS = (
 _WRITABLE = frozenset(_COLUMNS)
 _JSON_FIELDS = {"auto_snapshot_json": dict, "score_json": dict}
 _BOOL_FIELDS = ("sells_d2c", "brand_visible")
+# Statuses a lead may only hold while it has an Instagram handle.
+_NEEDS_HANDLE = ("ready", "queued")
 
 
 def now_sql() -> str:
@@ -93,6 +95,8 @@ def create_lead(fields: dict) -> int:
     fields.setdefault("geography", "other")
     fields.setdefault("revenue_band", "unknown")
     fields.setdefault("status", leads.base_status(fields))
+    if fields["status"] in _NEEDS_HANDLE and not fields.get("instagram_handle"):
+        raise ValueError(f"A lead without an Instagram handle cannot be {fields['status']!r}")
     names = list(fields)
     conn = _connect()
     try:
@@ -140,18 +144,43 @@ def list_leads(*, status: str | None = None, geography: str | None = None,
 def update_lead(lead_id: int, *, only_if_status: tuple | None = None, **fields) -> bool:
     """Update a lead and refresh updated_at. With only_if_status the write is a
     compare and set: it applies only while the lead is still in one of those
-    statuses. Returns True if a row changed."""
+    statuses (a bare string is one status; an empty set matches nothing, so
+    nothing is written). Returns True if a row changed.
+
+    A lead is ready or queued only while it has an Instagram handle: setting
+    either status on a lead whose resulting handle is empty raises ValueError,
+    and clearing the handle of a ready or queued lead drops it back to
+    needs_research (a lead already in its sequence keeps its status)."""
+    if isinstance(only_if_status, str):
+        only_if_status = (only_if_status,)
+    if only_if_status is not None and len(only_if_status) == 0:
+        return False
     fields = _prepare(fields)
     if not fields:
         return False
-    sets = ", ".join(f"{name} = ?" for name in fields)
-    sql = f"UPDATE outreach_leads SET {sets}, updated_at = ? WHERE id = ?"
-    params = [*fields.values(), now_sql(), lead_id]
-    if only_if_status:
+    target = fields.get("status")
+    clearing_handle = "instagram_handle" in fields and not fields["instagram_handle"]
+    if target in _NEEDS_HANDLE and clearing_handle:
+        raise ValueError(f"A lead without an Instagram handle cannot be {target!r}")
+
+    sets = [f"{name} = ?" for name in fields]
+    params: list = list(fields.values())
+    if clearing_handle and "status" not in fields:
+        sets.append("status = CASE WHEN status IN ('ready', 'queued') THEN 'needs_research' ELSE status END")
+    sql = f"UPDATE outreach_leads SET {', '.join(sets)}, updated_at = ? WHERE id = ?"
+    params += [now_sql(), lead_id]
+    if target in _NEEDS_HANDLE and "instagram_handle" not in fields:
+        # The handle stays as stored, so it must already be there.
+        sql += " AND COALESCE(instagram_handle, '') != ''"
+    if only_if_status is not None:
         sql += f" AND status IN ({', '.join('?' * len(only_if_status))})"
         params.extend(only_if_status)
     conn = _connect()
     try:
+        if target in _NEEDS_HANDLE and "instagram_handle" not in fields:
+            row = conn.execute("SELECT instagram_handle FROM outreach_leads WHERE id = ?", (lead_id,)).fetchone()
+            if row is not None and not row["instagram_handle"]:
+                raise ValueError(f"A lead without an Instagram handle cannot be {target!r}")
         changed = conn.execute(sql, params).rowcount > 0
         conn.commit()
         return changed

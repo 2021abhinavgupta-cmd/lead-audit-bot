@@ -11,6 +11,7 @@ Lead rules for cold outreach. Pure functions: no database, no network.
   services) are archived, never deleted (owner rule D3).
 """
 import json
+import math
 import re
 from types import SimpleNamespace
 
@@ -87,22 +88,59 @@ def geography_from_country(country: str) -> str:
 
 # ---------------------------------------------------------------- handle
 
-_HANDLE_RE = re.compile(r"^[A-Za-z0-9._]{1,30}$")
-_URL_PREFIX = re.compile(r"^(https?://)?(www\.|m\.)?instagram\.com/", re.IGNORECASE)
-# First path segments of instagram.com links that are not a profile.
-_NOT_PROFILES = frozenset({"p", "reel", "reels", "tv", "explore", "stories", "accounts", "direct"})
+_HANDLE_RE = re.compile(r"[A-Za-z0-9._]{1,30}")
+# instagram.com paths whose first segment is not a profile.
+_NOT_PROFILES = frozenset({
+    "p", "reel", "reels", "tv", "explore", "stories", "accounts", "direct",
+    "about", "developer", "legal",
+})
+# Last labels that make "word.xx" a web address rather than a username
+# (an Instagram handle like "glow.co" is lost too; it then needs research,
+# which is the safe side).
+_TLDS = frozenset({
+    "com", "net", "org", "in", "io", "co", "ae", "uk", "sg", "am", "me", "app", "shop",
+    "store", "online", "site", "biz", "info", "xyz", "us", "au", "ca", "de", "fr", "gg", "ly",
+})
+
+
+def _looks_like_host(text: str) -> bool:
+    labels = text.lower().split(".")
+    return len(labels) >= 2 and all(labels) and labels[-1] in _TLDS
 
 
 def normalise_handle(raw: str) -> str:
-    """The rules of frontend/src/fullAudit.js:parseInstagramUsername (profile URL
-    or @name -> bare username, 1 to 30 of [A-Za-z0-9._]), lowercased because
-    Instagram usernames are case insensitive. "" when it is not a username."""
-    text = _URL_PREFIX.sub("", str(raw or "").strip())
-    text = text.removeprefix("@")
-    text = re.split(r"[/?#]", text)[0]
-    if not _HANDLE_RE.match(text) or text.lower() in _NOT_PROFILES:
+    """A typed Instagram username, @name or instagram.com profile link -> the
+    bare username, lowercased (usernames are case insensitive); "" when it is
+    not one. Same rules as frontend/src/fullAudit.js:parseInstagramUsername
+    (test_outreach_leads.py runs both on the same cases):
+    - a link must be on instagram.com (www. or m.); any other host, a bare
+      instagram.com and a non profile path (/p/, /reel/, /about, ...) give "";
+      instagram.com/_u/<name> gives <name>;
+    - a username is 1 to 30 of [A-Za-z0-9._], not ending in "." and without
+      ".."; anything that looks like a web address (glowco.com) is refused."""
+    text = str(raw or "").strip()
+    had_scheme = bool(re.match(r"https?://", text, re.IGNORECASE))
+    text = re.sub(r"^https?://", "", text, flags=re.IGNORECASE)
+    text = re.split(r"[?#]", text)[0]
+    parts = text.split("/")
+    if _looks_like_host(parts[0]):
+        host = re.sub(r"^(www\.|m\.)", "", parts[0].lower())
+        if host != "instagram.com":
+            return ""
+        segments = [p for p in parts[1:] if p]
+        if segments and segments[0].lower() == "_u":
+            segments = segments[1:]
+        if not segments:
+            return ""
+        name = segments[0]
+    elif had_scheme:
         return ""
-    return text.lower()
+    else:
+        name = parts[0].removeprefix("@")
+    if (not _HANDLE_RE.fullmatch(name) or name.endswith(".") or ".." in name
+            or _looks_like_host(name) or name.lower() in _NOT_PROFILES):
+        return ""
+    return name.lower()
 
 
 def base_status(lead: dict) -> str:
@@ -117,8 +155,10 @@ def _as_int(value) -> int | None:
     Accepts "15,200" and "12.5K" the way an auditor might type them."""
     if value is None or isinstance(value, bool):
         return None
-    if isinstance(value, (int, float)):
-        return int(value)
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if math.isfinite(value) else None
     text = str(value).strip().replace(",", "").lower()
     if not text:
         return None
@@ -127,9 +167,21 @@ def _as_int(value) -> int | None:
         scale = 1_000 if text[-1] == "k" else 1_000_000
         text = text[:-1].strip()
     try:
-        return int(round(float(text) * scale))
+        number = float(text) * scale
     except ValueError:
         return None
+    return int(round(number)) if math.isfinite(number) else None
+
+
+def _checked(value) -> bool:
+    """An operator checkbox: only True, 1 or "true"/"1"/"yes" count as ticked."""
+    if value is True:
+        return True
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value == 1
+    if isinstance(value, str):
+        return value.strip().lower() in ("true", "1", "yes")
+    return False
 
 
 def _auto_numbers(lead: dict) -> dict:
@@ -217,8 +269,8 @@ def score(lead: dict, numbers: dict) -> dict:
         "has_instagram": bool(handle) and followers is not None,
         "followers_in_range": followers is not None and FOLLOWERS_MIN <= followers <= FOLLOWERS_MAX,
         "posts_regularly": posts is not None and posts >= POSTS_REGULARLY_MIN,
-        "sells_d2c": bool(lead.get("sells_d2c")),
-        "brand_visible": bool(lead.get("brand_visible")),
+        "sells_d2c": _checked(lead.get("sells_d2c")),
+        "brand_visible": _checked(lead.get("brand_visible")),
     }
     reasons: list[str] = []
     if not handle:
@@ -270,39 +322,54 @@ _INDUSTRY_RULES = (
 )
 
 # Organisation names are noisier than an industry column, so only words that
-# almost always mean an off target business.
+# almost always mean an off target business. Ordered: "garments exporter" is a
+# textile exporter before it is a generic exporter.
 _ORGANISATION_RULES = (
-    ("agriculture", re.compile(r"\bagro\b|\bagri\w*|\bkrishi\b|fertili[sz]er|\bseeds?\b", re.I)),
-    ("textile_exporter", re.compile(r"textiles?\b|\byarns?\b|\bspinning\b|\bfabrics\b", re.I)),
-    ("it_services", re.compile(r"\binfotech\b|\binfosystems?\b|\bsoftware\b|\bit (services|solutions)\b", re.I)),
-    ("b2b_manufacturer", re.compile(r"manufactur|machinery|\bimpex\b|\bexports?\b|\bindustries\b", re.I)),
+    ("agriculture", re.compile(
+        r"\bagro\w*|\bagri\w*|\bkrishi\b|\bkisan\b|fertili[sz]er|\bseeds?\b", re.I)),
+    ("textile_exporter", re.compile(
+        r"textiles?\b|\byarns?\b|\bspinning\b|\bfabrics\b|\bgarments? exporters?\b", re.I)),
+    ("it_services", re.compile(
+        r"\binfotech\b|\binfosystems?\b|\bsoftware\b|\bit (services|solutions)\b"
+        r"|\b\w*(tech|info|data|net|web|cyber|micro)soft\b", re.I)),
+    ("b2b_manufacturer", re.compile(
+        r"manufactur|machinery|\bimpex\b|\bexports?\b|\bexporters?\b|\bindustries\b", re.I)),
 )
 
-# An industry column that clearly names a consumer business: the generic
-# manufacturer rule does not override it ("Food & Beverages manufacturer"
-# can be a D2C brand), and the organisation name is not second guessed.
+# A consumer or D2C word in the industry column OR the organisation name: the
+# lead is not suggested at all ("Textiles" + "Glow Fashion Label", "Farming" +
+# "Green Farm to Table Cafe"). Missing an off target lead is cheap (it still
+# needs a handle, a score of 4 and a hand audit before anything is sent);
+# archiving a real consumer brand loses it from every list.
 _CONSUMER = re.compile(
-    r"cosmetic|beauty|skin ?care|apparel|fashion|cloth|jewel|footwear|lifestyle|e-?commerce|retail"
-    r"|consumer|food|beverage|restaurant|cafe|hospitality|bakery|supplement|nutrition|wellness"
-    r"|fitness|health|clinic|dental|dermatolog|aesthetic|hospital|real estate|propert|co-?living"
-    r"|education|e-?learning|edtech|coaching|tutor", re.I)
+    r"cosmetic|beauty|skin ?care|apparel|fashion|cloth|jewel|footwear|\w*wear\b|lifestyle"
+    r"|e-?commerce|retail|consumer|\bd2c\b|\bbrands?\b|\blabel\b|food|beverage|restaurant"
+    r"|\bcafe|hospitality|bakery|farm to table|organic|resort|touris|\bstudio|supplement"
+    r"|nutrition|wellness|fitness|health|clinic|dental|dermatolog|aesthetic|hospital"
+    r"|real estate|propert|co-?living|education|e-?learning|edtech|coaching|tutor", re.I)
+
+
+def off_target_suggestion(industry_text: str, organization: str) -> dict | None:
+    """{"reason": ARCHIVE_REASONS key, "matched": the words that matched,
+    "field": "industry" | "organization"} when the lead looks like one of the
+    brief's "do not target" groups, else None. A suggestion only: the operator
+    previews and confirms every archive (Task 7); nothing is archived here."""
+    industry = str(industry_text or "").strip()
+    org = str(organization or "").strip()
+    if _CONSUMER.search(f"{industry} | {org}"):
+        return None
+    for field, text, rules in (("industry", industry, _INDUSTRY_RULES),
+                               ("organization", org, _ORGANISATION_RULES)):
+        if not text:
+            continue
+        for reason, pattern in rules:
+            hit = pattern.search(text)
+            if hit:
+                return {"reason": reason, "matched": hit.group(0), "field": field}
+    return None
 
 
 def off_target_reason(industry_text: str, organization: str) -> str | None:
-    """ARCHIVE_REASONS key when the industry text or organisation name looks
-    like one of the brief's "do not target" groups, else None. A suggestion
-    only: archiving is previewed and confirmed by the operator (Task 7)."""
-    industry = str(industry_text or "").strip()
-    org = str(organization or "").strip()
-    consumer = bool(industry) and bool(_CONSUMER.search(industry))
-    for reason, pattern in _INDUSTRY_RULES:
-        if industry and pattern.search(industry):
-            if reason == "b2b_manufacturer" and consumer:
-                continue
-            return reason
-    if consumer:
-        return None
-    for reason, pattern in _ORGANISATION_RULES:
-        if org and pattern.search(org):
-            return reason
-    return None
+    """Just the ARCHIVE_REASONS key of off_target_suggestion, or None."""
+    hit = off_target_suggestion(industry_text, organization)
+    return hit["reason"] if hit else None

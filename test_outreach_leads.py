@@ -122,6 +122,79 @@ def test_normalise_handle_follows_the_frontend_rules():
     assert leads.normalise_handle("https://instagram.com/p/Cxyz123/") == ""
 
 
+# Review fix round 1: input -> expected handle ("" = not a profile username).
+HANDLE_CASES = [
+    ("glowco", "glowco"),
+    ("@GlowCo", "glowco"),
+    ("glow.co_", "glow.co_"),
+    ("glowco/", "glowco"),
+    ("glowco\n", "glowco"),
+    ("  @glowco \t", "glowco"),
+    ("https://www.instagram.com/glow.co_/?hl=en", "glow.co_"),
+    ("http://m.instagram.com/glowco", "glowco"),
+    ("instagram.com/glowco/", "glowco"),
+    ("instagram.com/_u/foo", "foo"),
+    ("https://instagram.com/_u/foo/", "foo"),
+    ("glowco.com", ""),
+    ("www.glowco.in", ""),
+    ("facebook.com/glowco", ""),
+    ("https://facebook.com/glowco", ""),
+    ("ig.me/foo", ""),
+    ("instagr.am/foo", ""),
+    ("instagram.com", ""),
+    ("https://instagram.com/", ""),
+    ("instagram.com/_u/", ""),
+    ("instagram.com/about", ""),
+    ("instagram.com/developer", ""),
+    ("instagram.com/legal/terms", ""),
+    ("instagram.com/accounts/login", ""),
+    ("instagram.com/explore/tags/x", ""),
+    ("instagram.com/reel/abc", ""),
+    ("instagram.com/glowco.com", ""),
+    ("https://glowco", ""),
+    ("foo.", ""),
+    ("@foo.", ""),
+    ("foo..bar", ""),
+    ("foo\n/bar", ""),
+    ("foo bar", ""),
+    ("", ""),
+]
+
+
+@pytest.mark.parametrize("raw,expected", HANDLE_CASES)
+def test_normalise_handle_review_cases(raw, expected):
+    assert leads.normalise_handle(raw) == expected
+
+
+def test_frontend_parser_follows_the_same_rules():
+    import json
+    import pathlib
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not installed")
+    module = (pathlib.Path(__file__).parent / "frontend" / "src" / "fullAudit.js").resolve().as_uri()
+    script = (
+        f"import {{ parseInstagramUsername }} from {json.dumps(module)};\n"
+        "let data = '';\n"
+        "process.stdin.on('data', c => data += c);\n"
+        "process.stdin.on('end', () => {\n"
+        "  const out = JSON.parse(data).map(s => parseInstagramUsername(s));\n"
+        "  process.stdout.write(JSON.stringify(out));\n"
+        "});\n"
+    )
+    raws = [raw for raw, _ in HANDLE_CASES]
+    done = subprocess.run(
+        [node, "--input-type=module", "-e", script], input=json.dumps(raws),
+        capture_output=True, text=True, timeout=60,
+    )
+    assert done.returncode == 0, done.stderr
+    got = [(v or "").lower() for v in json.loads(done.stdout)]
+    assert got == [expected for _, expected in HANDLE_CASES]
+
+
 # ---------------------------------------------------------------- score
 
 def _numbers(followers=12000, posts=9):
@@ -156,6 +229,24 @@ def test_score_counts_the_five_criteria():
 
     assert leads.score(lead, _numbers(posts=3))["criteria"]["posts_regularly"] is False
     assert leads.score(lead, _numbers(posts=4))["criteria"]["posts_regularly"] is True
+
+
+@pytest.mark.parametrize("value,expected", [
+    (True, True), (1, True), ("true", True), ("1", True), ("yes", True), (" Yes ", True),
+    (False, False), (0, False), (None, False), ("false", False), ("0", False), ("no", False),
+    ("", False), (2, False), ("maybe", False), ([1], False),
+])
+def test_operator_checkboxes_are_read_strictly(value, expected):
+    result = leads.score(_full_lead(sells_d2c=value, brand_visible=value), _numbers())
+    assert result["criteria"]["sells_d2c"] is expected
+    assert result["criteria"]["brand_visible"] is expected
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), "nan", "inf", "-inf", "1e999"])
+def test_non_finite_numbers_are_unknown(value):
+    numbers = leads.effective_numbers(_full_lead(), {"source": "manual", "numbers": {"followers": value}})
+    assert numbers["followers"] == 12000  # falls back to the snapshot
+    assert numbers["sources"]["followers"] == "auto"
 
 
 def test_handle_without_a_readable_profile_does_not_count_as_has_instagram():
@@ -253,6 +344,51 @@ def test_off_target_reason():
     assert leads.off_target_reason("", "Acme Infotech Pvt Ltd") == "it_services"
 
 
+@pytest.mark.parametrize("industry,org,expected", [
+    # still caught
+    ("Agriculture", "", "agriculture"),
+    ("Textiles exporter", "", "textile_exporter"),
+    ("Information Technology & Services", "", "it_services"),
+    ("Industrial machinery manufacturer", "", "b2b_manufacturer"),
+    # false positives the review listed: a consumer or D2C word wins
+    ("Textiles", "Glow Fashion Label", None),
+    ("Textiles", "Ruh Apparel", None),
+    ("", "Kurta Wear Co", None),
+    ("Farming", "Green Farm to Table Cafe", None),
+    ("Farming", "Hill Organic Bakery", None),
+    ("", "Sunrise Agro Resort", None),
+    ("Agriculture", "Valley Tourism", None),
+    ("", "Pixel Seeds Studio", None),
+    ("", "Smile Dental Clinic", None),
+    ("", "Indie D2C Brand", None),
+    ("Cosmetics", "Herbal Industries", None),
+    ("Restaurants", "", None),
+    # false negatives the review listed: caught from the organisation name
+    ("", "Bharat Agro Pvt Ltd", "agriculture"),
+    ("", "Kisan Traders", "agriculture"),
+    ("", "Shree Seeds", "agriculture"),
+    ("", "National Fertilizer Co", "agriculture"),
+    ("", "Rangoli Garments Exporter", "textile_exporter"),
+    ("", "Global Exporters", "b2b_manufacturer"),
+    ("", "Acme Software Pvt Ltd", "it_services"),
+    ("", "Nimbus Techsoft", "it_services"),
+    ("", "Kappa Infosoft", "it_services"),
+    ("", "Babysoft Diapers", None),
+    ("", "", None),
+])
+def test_off_target_review_cases(industry, org, expected):
+    assert leads.off_target_reason(industry, org) == expected
+
+
+def test_off_target_suggestion_names_the_matched_keyword():
+    hit = leads.off_target_suggestion("Information Technology & Services", "Acme")
+    assert hit == {"reason": "it_services", "matched": "Information Technology", "field": "industry"}
+    hit = leads.off_target_suggestion("", "Nimbus Techsoft")
+    assert hit["reason"] == "it_services" and hit["field"] == "organization"
+    assert hit["matched"].lower() == "techsoft"
+    assert leads.off_target_suggestion("Cosmetics", "") is None
+
+
 # ---------------------------------------------------------------- store
 
 def test_archive_hides_from_default_list_and_keeps_data(monkeypatch, tmp_path):
@@ -334,6 +470,56 @@ def test_update_lead_compare_and_set(monkeypatch, tmp_path):
     assert store.update_lead(999, status="ready") is False
 
 
+def test_update_lead_only_if_status_edge_cases(monkeypatch, tmp_path):
+    use_temp_db(monkeypatch, tmp_path)
+    lead_id = store.create_lead(_full_lead())
+    before = store.get_lead(lead_id)
+
+    # An empty status set matches nothing: no write at all.
+    assert store.update_lead(lead_id, only_if_status=(), status="queued") is False
+    assert store.update_lead(lead_id, only_if_status=[], status="queued") is False
+    assert store.get_lead(lead_id) == before
+
+    # A bare string is one status, not a set of characters.
+    assert store.update_lead(lead_id, only_if_status="queued", status="sending_1") is False
+    assert store.update_lead(lead_id, only_if_status="ready", status="queued") is True
+    assert store.get_lead(lead_id)["status"] == "queued"
+    assert store.update_lead(lead_id, only_if_status=["queued"], status="ready") is True
+
+
+def test_ready_or_queued_needs_a_handle(monkeypatch, tmp_path):
+    use_temp_db(monkeypatch, tmp_path)
+    for status in ("ready", "queued"):
+        with pytest.raises(ValueError):
+            store.create_lead(_full_lead(instagram_handle="", status=status))
+        with pytest.raises(ValueError):
+            store.create_lead(_full_lead(instagram_handle="glowco.com", status=status))
+
+    no_handle = store.create_lead(_full_lead(email="n@x.in", instagram_handle=""))
+    with pytest.raises(ValueError):
+        store.update_lead(no_handle, status="ready")
+    with pytest.raises(ValueError):
+        store.update_lead(no_handle, status="queued", instagram_handle="")
+    assert store.get_lead(no_handle)["status"] == "needs_research"
+    # Setting a handle and ready together is fine.
+    assert store.update_lead(no_handle, status="ready", instagram_handle="@newco") is True
+    assert store.get_lead(no_handle)["status"] == "ready"
+
+    # Clearing the handle drops a ready or queued lead back to needs_research ...
+    ready = store.create_lead(_full_lead())
+    assert store.update_lead(ready, instagram_handle="") is True
+    lead = store.get_lead(ready)
+    assert lead["status"] == "needs_research" and lead["instagram_handle"] is None
+    queued = store.create_lead(_full_lead(email="q@x.in", instagram_handle="qco", status="queued"))
+    store.update_lead(queued, instagram_handle="not a handle")
+    assert store.get_lead(queued)["status"] == "needs_research"
+
+    # ... but never rewrites a lead that is already in its sequence.
+    sent = store.create_lead(_full_lead(email="s@x.in", instagram_handle="sco", status="sent_1"))
+    store.update_lead(sent, instagram_handle="")
+    assert store.get_lead(sent)["status"] == "sent_1"
+
+
 # ---------------------------------------------------------------- import leads
 
 def test_import_list_leads_excludes_archived_by_default(monkeypatch, tmp_path):
@@ -349,6 +535,8 @@ def test_import_list_leads_excludes_archived_by_default(monkeypatch, tmp_path):
     archived = import_store.get_lead(ids[1])
     assert archived["archived_reason"] == "textile_exporter" and archived["archived_at"]
     assert import_store.next_leads_to_audit(batch, 10) == [ids[0]]
+    assert import_store.lead_ids_in_batch(batch, [ids[1], ids[0]]) == [ids[0]]
+    assert import_store.lead_ids_in_batch(batch, ids, statuses=("ready",)) == [ids[0]]
 
     with pytest.raises(ValueError):
         import_store.archive_lead(ids[0], "bad")
