@@ -101,6 +101,7 @@ export default function SendingBanner() {
             )}
             {error && <div style={{ marginTop: 6, fontWeight: 600 }}>{error}</div>}
             {connectionLine}
+            <WeeklyCounter weekly={status?.weekly} onSaved={setStatus} />
           </div>
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
@@ -124,11 +125,12 @@ export default function SendingBanner() {
       color: '#d1fae5', padding: '6px 24px', fontSize: 13, zIndex: 11,
       display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 12, justifyContent: 'space-between',
     }}>
-      <span>
+      <div>
         Sending is on, from <strong>{status.outreach?.from_email || 'the configured sender'}</strong>.
         {error && <span style={{ marginLeft: 8, color: '#fecaca' }}>{error}</span>}
         {connectionLine}
-      </span>
+        <WeeklyCounter weekly={status?.weekly} onSaved={setStatus} />
+      </div>
       <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
         <BannerButton label="Test connection" icon={PlugZap} busy={testing} onClick={testConnection} disabled={testing} />
         <BannerButton label="Pause now" icon={Pause} busy={busy} onClick={() => setPaused(true)} disabled={busy} />
@@ -136,6 +138,95 @@ export default function SendingBanner() {
     </div>
   );
 }
+
+const CAP_MIN = 1;
+const CAP_MAX = 500;
+const DELIVERABILITY_NOTE = 'A new domain should start slow: about 5 to 10 a day for the first 2 weeks, then 30 to 50 a day per mailbox. Going much higher from one mailbox sends more mail to spam.';
+
+// "N of CAP sent this week" (Monday 00:00 IST reset), amber from the warning
+// threshold, and the owner's control to change the cap.
+function WeeklyCounter({ weekly, onSaved }) {
+  const [editing, setEditing] = useState(false);
+  const [value, setValue] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [capError, setCapError] = useState('');
+
+  if (!weekly) return null;
+
+  const startEdit = () => {
+    setValue(String(weekly.cap));
+    setCapError('');
+    setEditing(true);
+  };
+
+  const save = async () => {
+    const cap = Number(value);
+    if (!Number.isInteger(cap) || cap < CAP_MIN || cap > CAP_MAX) {
+      setCapError(`Enter a whole number from ${CAP_MIN} to ${CAP_MAX}.`);
+      return;
+    }
+    setSaving(true);
+    setCapError('');
+    try {
+      const res = await axios.post(`${API_BASE}/api/sending/weekly-cap`, { cap });
+      onSaved(res.data);
+      setEditing(false);
+    } catch (err) {
+      setCapError(errorText(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const amber = weekly.warning || weekly.blocked;
+  const pill = {
+    display: 'inline-block', padding: '2px 10px', borderRadius: 999, fontWeight: 600,
+    background: amber ? '#f59e0b' : 'rgba(255,255,255,0.14)',
+    color: amber ? '#1c1917' : 'inherit',
+  };
+
+  return (
+    <div style={{ marginTop: 6, fontSize: 13, display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
+      <span style={pill} title={`Warning from ${weekly.warn_at}. Resets Monday 00:00 India time. ${DELIVERABILITY_NOTE}`}>
+        {weekly.sent} of {weekly.cap} sent this week
+      </span>
+      {weekly.blocked && <span>Weekly cap reached; resets Monday 00:00 India time.</span>}
+      {!weekly.blocked && weekly.warning && <span>Close to the weekly cap.</span>}
+      {!editing && (
+        <button type="button" onClick={startEdit} style={linkButton}>Change cap</button>
+      )}
+      {editing && (
+        <div style={{ flexBasis: '100%', display: 'flex', flexDirection: 'column', gap: 6 }}>
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
+            <label htmlFor="weekly-cap-input">Weekly cap</label>
+            <input
+              id="weekly-cap-input" type="number" min={CAP_MIN} max={CAP_MAX} step={1}
+              value={value} onChange={(e) => setValue(e.target.value)}
+              onKeyDown={(e) => { if (e.key === 'Enter') save(); if (e.key === 'Escape') setEditing(false); }}
+              style={{
+                width: 80, padding: '4px 8px', borderRadius: 6, border: '1px solid rgba(255,255,255,0.35)',
+                background: 'rgba(0,0,0,0.25)', color: 'inherit', fontSize: 13,
+              }}
+            />
+            <button type="button" onClick={save} disabled={saving} style={linkButton}>
+              {saving ? 'Saving…' : 'Save'}
+            </button>
+            <button type="button" onClick={() => setEditing(false)} disabled={saving} style={linkButton}>
+              Cancel
+            </button>
+          </div>
+          <div style={{ opacity: 0.9, maxWidth: 640 }}>{DELIVERABILITY_NOTE}</div>
+          {capError && <div style={{ fontWeight: 600 }}>{capError}</div>}
+        </div>
+      )}
+    </div>
+  );
+}
+
+const linkButton = {
+  padding: '2px 10px', borderRadius: 6, border: '1px solid rgba(255,255,255,0.35)',
+  background: 'rgba(255,255,255,0.12)', color: 'inherit', fontSize: 12, fontWeight: 600, cursor: 'pointer',
+};
 
 function BannerButton({ label, icon: Icon, busy, onClick, disabled }) {
   return (

@@ -445,6 +445,40 @@ def count_emails_sent_today() -> int:
     return row[0] if row else 0
 
 
+def count_emails_sent_since(utc_iso: str) -> int:
+    """Rows in the send log at or after `utc_iso` ("YYYY-MM-DD HH:MM:SS", UTC,
+    the same format CURRENT_TIMESTAMP writes). Every send path logs a row, so
+    this counts first touches, follow-ups and social emails alike."""
+    init_db()
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM email_history WHERE timestamp >= ?", (utc_iso,)
+        ).fetchone()
+    finally:
+        conn.close()
+    return row[0] if row else 0
+
+
+def has_genuine_reply_from(email: str) -> bool:
+    """True when `email` has sent a real reply (not an auto reply, not a
+    bounce), matched either as the reply's sender or as the address we mailed."""
+    address = (email or "").strip().lower()
+    if not address:
+        return False
+    init_db()
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM email_replies WHERE (lower(trim(target_email)) = ? OR lower(trim(from_email)) = ?) "
+            "AND COALESCE(is_auto, 0) = 0 AND COALESCE(is_bounce, 0) = 0 LIMIT 1",
+            (address, address),
+        ).fetchone()
+    finally:
+        conn.close()
+    return row is not None
+
+
 def add_suppression(email: str, reason: str = "unsubscribe"):
     init_db()
     conn = sqlite3.connect(DB_PATH)

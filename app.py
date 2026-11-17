@@ -1399,14 +1399,43 @@ def _enforce_presend_gate(to_email: str, subject: str, body: str) -> None:
         })
 
 
-async def _guard_send(from_email: str, to_email: str, kind: str, reply_to: str | None = None) -> None:
+async def _guard_send(from_email: str, to_email: str, kind: str, reply_to: str | None = None,
+                      daily_cap_message=None) -> None:
     """The global send guard, first thing in every send route: 423 while
-    sending is paused, 409 for a From (or Reply-To) the guard will not allow.
-    Runs before any cap check, claim or Sheets read, so a refusal changes nothing."""
+    sending is paused, 409 for a From (or Reply-To) the guard will not allow,
+    429 at the weekly or daily cap. Runs before any claim or Sheets read, so a
+    refusal changes nothing. `daily_cap_message(sent, limit)` keeps a route's
+    existing plain-string daily cap answer (the frontends match its words)."""
     try:
         await asyncio.to_thread(send_guard.check, from_email, to_email, kind=kind, reply_to=reply_to)
     except send_guard.SendRefused as e:
+        if e.code == "daily_cap" and daily_cap_message is not None:
+            raise HTTPException(
+                status_code=429,
+                detail=daily_cap_message(e.extra.get("sent", 0), e.extra.get("limit", config.DAILY_EMAIL_LIMIT)),
+            )
         raise HTTPException(status_code=e.http_status, detail=e.to_detail())
+
+
+async def _guard_legacy_route(to_email: str, sector: str = "") -> None:
+    """409 legacy_cold_disabled when a legacy route would cold email someone
+    who has never replied (emailer/send_guard.check_legacy_route)."""
+    try:
+        await asyncio.to_thread(send_guard.check_legacy_route, to_email, sector=sector or "")
+    except send_guard.SendRefused as e:
+        raise HTTPException(status_code=e.http_status, detail=e.to_detail())
+
+
+def _send_daily_cap_message(sent: int, limit: int) -> str:
+    return (
+        f"Daily sending limit reached ({sent}/{limit} in the last 24h). "
+        "This cap protects sender reputation while the domain warms up — raise DAILY_EMAIL_LIMIT "
+        "gradually once Postmaster Tools shows spam placement improving."
+    )
+
+
+def _followup_daily_cap_message(sent: int, limit: int) -> str:
+    return f"Daily sending limit reached ({sent}/{limit} in the last 24h)."
 
 
 def _sender_address(sender) -> str:
@@ -1460,7 +1489,8 @@ async def send_email(
     try:
         # Global pause / sender identity first: before the cap check and,
         # above all, before an import lead is claimed approved -> sent.
-        await _guard_send(_sender_address(ses), req.email, "first_touch", _sender_reply_to(ses))
+        await _guard_send(_sender_address(ses), req.email, "first_touch", _sender_reply_to(ses),
+                          daily_cap_message=_send_daily_cap_message)
 
         # Enforce the daily sending cap HERE, because this is the only path
         # emails actually go out on. main.py's batch loop has its own
@@ -1474,11 +1504,7 @@ async def send_email(
         if sent_today >= config.DAILY_EMAIL_LIMIT:
             raise HTTPException(
                 status_code=429,
-                detail=(
-                    f"Daily sending limit reached ({sent_today}/{config.DAILY_EMAIL_LIMIT} in the last 24h). "
-                    "This cap protects sender reputation while the domain warms up — raise DAILY_EMAIL_LIMIT "
-                    "gradually once Postmaster Tools shows spam placement improving."
-                ),
+                detail=_send_daily_cap_message(sent_today, config.DAILY_EMAIL_LIMIT),
             )
 
         # CSV Import page sends: load the stored lead and apply the import
@@ -1511,6 +1537,12 @@ async def send_email(
         # cite findings that are no longer true. Both now need one explicit
         # acknowledgement rather than passing silently.
         draft = None if import_lead is not None else await asyncio.to_thread(db.get_draft_by_website, req.website)
+
+        # Legacy routes cannot cold email (cold first touches go through the
+        # Outreach tab). Before the claim below, so a refused import lead
+        # stays approved. Import leads have no sector.
+        await _guard_legacy_route(send_to, (draft or {}).get("sector") or "")
+
         if draft and not req.acknowledge_warnings:
             blockers = list(draft.get("review_warnings") or [])
 
@@ -1544,6 +1576,9 @@ async def send_email(
             [] if import_lead is not None
             else await asyncio.to_thread(_clean_extra_recipients, req.extra_emails, draft, send_to)
         )
+        # Everyone on the To line is a recipient: none of them may be cold.
+        for extra_address in extra_to:
+            await _guard_legacy_route(extra_address, (draft or {}).get("sector") or "")
 
         # Use existing screenshots (same collision-safe names
         # generate_audit_screenshot wrote). All three captures are attached
@@ -1979,11 +2014,12 @@ async def send_followup_route(
     history row itself rather than trusting them from the client — only
     the subject/body a human may have edited come from the request body.
     """
-    await _guard_send(_sender_address(ses), "", "followup", _sender_reply_to(ses))
+    await _guard_send(_sender_address(ses), "", "followup", _sender_reply_to(ses),
+                      daily_cap_message=_followup_daily_cap_message)
 
     sent_today = await asyncio.to_thread(db.count_emails_sent_today)
     if sent_today >= config.DAILY_EMAIL_LIMIT:
-        raise HTTPException(status_code=429, detail=f"Daily sending limit reached ({sent_today}/{config.DAILY_EMAIL_LIMIT} in the last 24h).")
+        raise HTTPException(status_code=429, detail=_followup_daily_cap_message(sent_today, config.DAILY_EMAIL_LIMIT))
 
     original = await asyncio.to_thread(db.get_email_history_by_id, req.history_id)
     if not original:
@@ -1992,6 +2028,8 @@ async def send_followup_route(
     to_email = original.get("target_email", "")
     if not to_email:
         raise HTTPException(status_code=400, detail="That sent email has no recipient address on record.")
+
+    await _guard_legacy_route(to_email, original.get("sector") or "")
 
     _enforce_presend_gate(to_email, req.subject, req.body)
 
@@ -2007,7 +2045,8 @@ async def send_followup_route(
         # send_followup returns False for a guard refusal too (paused between
         # the check above and the send, or during a retry wait). Ask the guard
         # again so that case answers 423/409, not the suppression message.
-        await _guard_send(_sender_address(ses), to_email, "followup", _sender_reply_to(ses))
+        await _guard_send(_sender_address(ses), to_email, "followup", _sender_reply_to(ses),
+                          daily_cap_message=_followup_daily_cap_message)
         raise HTTPException(status_code=400, detail="Send failed — recipient may be on the suppression list, or the transport rejected it. Check server logs.")
 
     await asyncio.to_thread(db.log_cost, "AWS SES", 0.0001, description=f"Follow-up to {to_email}")
@@ -2056,6 +2095,25 @@ async def sending_pause(
     except send_guard.SendRefused as e:
         raise HTTPException(status_code=409, detail=e.to_detail())
     return await asyncio.to_thread(send_guard.status, live_from)
+
+
+class WeeklyCapIn(BaseModel):
+    cap: int = Field(ge=1, le=500)
+
+
+@app.post("/api/sending/weekly-cap")
+async def sending_weekly_cap(
+    req: WeeklyCapIn,
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(rate_limit(10, 60)),
+):
+    """Set the owner's weekly send cap (1 to 500; 422 outside). Takes effect
+    for the next send; this week's count is kept. Returns the new status."""
+    try:
+        await asyncio.to_thread(send_guard.set_weekly_cap, req.cap)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail={"message": str(e), "code": "invalid_weekly_cap"})
+    return await asyncio.to_thread(send_guard.status, _sender_address(ses))
 
 
 @app.post("/api/sending/test-connection")
@@ -2235,6 +2293,7 @@ async def social_send(
     # The sender's real From, outside the try below, which would turn the
     # refusal into {"sent": false}.
     await _guard_send(_sender_address(sender), req.target, "social", _sender_reply_to(sender))
+    await _guard_legacy_route(req.target)
     _enforce_presend_gate(req.target, req.subject, req.body)
     try:
         message_id = await asyncio.to_thread(
@@ -2242,15 +2301,27 @@ async def social_send(
         )
         if not message_id:
             return {"sent": False, "error": "sender returned no message id"}
-        await asyncio.to_thread(
-            db.log_cost, "Social Outreach", 0.0001,
-            description=f"Social email to {req.company}",
-        )
-        return {"sent": True}
     except send_guard.SendRefused as refused:
         raise HTTPException(status_code=refused.http_status, detail=refused.to_detail())
     except Exception as e:  # noqa: BLE001
         return {"sent": False, "error": str(e)}
+    # It went out: a logging failure below must not report it as unsent.
+    # The history row is what the weekly and daily caps count.
+    try:
+        await asyncio.to_thread(
+            db.log_email, req.company, "", req.target, _sender_address(sender),
+            req.subject, req.body, message_id=message_id, variant="social-email",
+        )
+    except Exception as e:  # noqa: BLE001
+        print(f"[Social] Sent to {req.target} but could not log the send: {e}")
+    try:
+        await asyncio.to_thread(
+            db.log_cost, "Social Outreach", 0.0001,
+            description=f"Social email to {req.company}",
+        )
+    except Exception as e:  # noqa: BLE001
+        print(f"[Social] Could not log the send cost: {e}")
+    return {"sent": True}
 
 
 async def _social_search_impl(req: SocialSearchIn, progress_key: str | None = None) -> dict:
@@ -2694,10 +2765,15 @@ async def import_status(
 ):
     sent_today = await asyncio.to_thread(db.count_emails_sent_today)
     rows = await asyncio.to_thread(db.get_variant_performance)
+    weekly = await asyncio.to_thread(send_guard.weekly_usage)
+    remaining = max(0, config.DAILY_EMAIL_LIMIT - sent_today)
     return {
         "sent_today": sent_today,
         "daily_limit": config.DAILY_EMAIL_LIMIT,
-        "remaining": max(0, config.DAILY_EMAIL_LIMIT - sent_today),
+        "remaining": remaining,
+        "weekly": weekly,
+        # what a send run may actually use: the smaller of the daily and weekly room
+        "send_remaining": min(remaining, weekly["remaining"]),
         "bounce": import_send_policy.bounce_status(
             rows, config.IMPORT_BOUNCE_MIN_SENT, config.IMPORT_BOUNCE_PAUSE_PCT
         ),

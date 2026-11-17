@@ -1606,6 +1606,7 @@ function App() {
     let sent = 0;
     let failed = 0;
     let stoppedAtDailyCap = false;
+    let stoppedAtWeeklyCap = false;
     let rateLimitWaits = 0;
 
     for (let idx = 0; idx < sendable.length; idx++) {
@@ -1627,7 +1628,13 @@ function App() {
         setDrafts(prev => prev.filter(d => d.id !== draft.id));
       } catch (err) {
         const detail = typeof err.response?.data?.detail === 'string' ? err.response.data.detail : '';
-        if (err.response?.status === 429 && /daily sending limit/i.test(detail)) {
+        const capCode = err.response?.data?.detail?.code;
+        if (err.response?.status === 429 && capCode === 'weekly_cap') {
+          // The weekly cap (resets Monday 00:00 IST). Retrying cannot help.
+          stoppedAtWeeklyCap = true;
+          break;
+        }
+        if (err.response?.status === 429 && (capCode === 'daily_cap' || /daily sending limit/i.test(detail))) {
           // The real cap — SES warm-up ceiling. Retrying just 429s again
           // until the rolling 24h window clears, so stop the whole run.
           stoppedAtDailyCap = true;
@@ -1668,6 +1675,7 @@ function App() {
       `Send All finished.\n\nSent: ${sent}` +
       (failed ? `\nFailed: ${failed}` : '') +
       (stoppedAtDailyCap ? `\nStopped: hit the daily sending cap (SES warm-up limit) — run again tomorrow for the rest.` : '') +
+      (stoppedAtWeeklyCap ? `\nStopped: hit the weekly sending cap. It resets on Monday at 00:00 India time.` : '') +
       (rateLimitWaits > 6 ? `\nStopped: the send endpoint kept rate-limiting — wait a few minutes and run again for the rest.` : '') +
       (sendAllStopRef.current ? `\nStopped early by you.` : '')
     );

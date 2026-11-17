@@ -386,6 +386,8 @@ def test_a_refusal_after_the_claim_puts_the_import_lead_back(routes, monkeypatch
     BaseSender refuses and the lead goes back to approved, not failed."""
     from storage import import_store
     client, sender = routes
+    # This test is about the transport refusing; let the legacy route pass.
+    monkeypatch.setattr(config, "LEGACY_COLD_SENDS", True)
     calls = {"n": 0}
     real_check = send_guard.check
 
@@ -432,6 +434,8 @@ def test_social_route_guards_the_senders_real_from(routes, monkeypatch):
 
 def test_followup_route_423_when_the_sender_refuses_after_the_route_guard(routes, monkeypatch):
     client, sender = routes
+    # This test is about the transport refusing; let the legacy route pass.
+    monkeypatch.setattr(config, "LEGACY_COLD_SENDS", True)
     db.log_email("Acme", "acme.com", "jane@acme.com", "k@outreach-example.com",
                  "Hello", "Body", message_id="<orig2@x.com>")
     history_id = db.get_email_history_by_message_id("<orig2@x.com>")["id"]

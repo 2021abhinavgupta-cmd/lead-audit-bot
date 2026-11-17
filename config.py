@@ -138,6 +138,33 @@ WARMUP_HOUR = int(os.getenv("WARMUP_HOUR", "13"))  # 24h, Asia/Kolkata — match
 # default won't change production behavior until that's updated too.
 DAILY_EMAIL_LIMIT = int(os.getenv("DAILY_EMAIL_LIMIT", "50"))
 
+# Weekly cap across every send path (emailer/send_guard.py), counted from
+# email_history; the week starts Monday 00:00 Asia/Kolkata. The owner can
+# change it from the UI (app_settings `weekly_send_cap`, 1 to 500), which wins
+# over this env value. The warning shows at floor(cap * 5 / 6) (25 of 30)
+# unless WEEKLY_SEND_WARN is set explicitly.
+WEEKLY_SEND_CAP_MIN = 1
+WEEKLY_SEND_CAP_MAX = 500
+
+
+def _env_int(name: str, default: int | None) -> int | None:
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
+WEEKLY_SEND_CAP = _env_int("WEEKLY_SEND_CAP", 30)
+WEEKLY_SEND_WARN = _env_int("WEEKLY_SEND_WARN", None)   # None -> derived from the cap
+
+# The old Dashboard / Import / Social / manual follow-up routes may only email
+# someone who has genuinely replied; cold first touches go through Outreach.
+# Agriculture and textile leads are never cold emailed, even when this is on.
+LEGACY_COLD_SENDS = os.getenv("LEGACY_COLD_SENDS", "false").strip().lower() in ("true", "1", "yes")
+
 # === Outreach sender (emailer/send_guard.py) ===
 # Domains cold outreach must never be sent from (the agency's own domain and
 # every subdomain of it). Comma separated. Never empty: a blank or malformed

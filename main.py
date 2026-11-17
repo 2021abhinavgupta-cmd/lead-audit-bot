@@ -293,6 +293,16 @@ async def run_followups():
         if not email or not subject:
             continue
 
+        # The Sheets drip is a legacy route: it may only write to someone who
+        # replied, unless LEGACY_COLD_SENDS is on (never agriculture/textile).
+        # The sector comes from the original send's history row (Sheets has none).
+        try:
+            first = await asyncio.to_thread(db.get_email_history_by_message_id, original_message_id)
+            send_guard.check_legacy_route(email, sector=((first or {}).get("sector") or ""))
+        except send_guard.SendRefused as e:
+            print(f"  Skipping follow-up to {company} ({email}): {e.message}")
+            continue
+
         new_stage = int(stage) + 1
         print(f"Sending Follow-up {new_stage} to {company} ({email})")
 

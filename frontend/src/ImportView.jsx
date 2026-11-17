@@ -306,7 +306,7 @@ export default function ImportView() {
     stopRef.current = false;
     setStarting(true);
     try {
-      const remaining = status?.remaining ?? 0;
+      const remaining = status ? (status.send_remaining ?? status.remaining ?? 0) : 0;
       let queue = [];
       try {
         const list = await axios.get(`${API_BASE}/api/import/batches/${batchId}/leads`, { params: { status: 'approved', limit: 200 } });
@@ -331,6 +331,8 @@ export default function ImportView() {
           } catch (err) {
             const detail = errText(err);
             if (err.response?.status === 429 && /Daily sending limit/i.test(detail)) { note = detail; stopRef.current = true; break; }
+            const capCode = err.response?.data?.detail?.code;
+            if (err.response?.status === 429 && (capCode === 'weekly_cap' || capCode === 'daily_cap')) { note = detail; stopRef.current = true; break; }
             if (err.response?.status === 429 && attempt === 0) { attempt += 1; await sleep(20000); continue; }
             if (err.response?.data?.detail?.code === 'import_paused') { note = detail; stopRef.current = true; break; }
             failed += 1; note = detail; break;
@@ -412,7 +414,9 @@ export default function ImportView() {
   const facets = page.facets || {};
   const busy = (!!job && !job.finished) || starting;
   const approvedCount = facets.status?.approved || 0;
-  const sendDisabled = busy || !status || status.remaining <= 0 || approvedCount === 0 || usBlocked || !!status?.bounce?.paused;
+  // The smaller of today's and this week's room (weekly cap, Monday IST reset).
+  const sendRemaining = status ? (status.send_remaining ?? status.remaining ?? 0) : 0;
+  const sendDisabled = busy || !status || sendRemaining <= 0 || approvedCount === 0 || usBlocked || !!status?.bounce?.paused;
 
   return (
     <div className="glass" style={{ padding: 24, display: 'flex', flexDirection: 'column', gap: 20 }}>
@@ -445,6 +449,7 @@ export default function ImportView() {
         {status && (
           <span style={{ color: '#cbd5e1', fontSize: 13 }}>
             Sent today {status.sent_today} of {status.daily_limit}, {status.remaining} left
+            {status.weekly && ` · this week ${status.weekly.sent} of ${status.weekly.cap}`}
             {status.bounce?.sent > 0 && ` · bounce rate ${status.bounce.rate_pct}% over ${status.bounce.sent} sent`}
           </span>
         )}
@@ -512,7 +517,7 @@ export default function ImportView() {
               Select all ready on this page
             </button>
             <button style={btn('#10b981', sendDisabled)} disabled={sendDisabled} onClick={sendApproved}>
-              <Send size={14} /> Send up to {Math.min(approvedCount, status?.remaining ?? 0)} approved
+              <Send size={14} /> Send up to {Math.min(approvedCount, sendRemaining)} approved
             </button>
             {busy && <button style={btn('#f87171')} onClick={() => { stopRef.current = true; }}><X size={14} /> Stop</button>}
           </div>

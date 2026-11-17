@@ -14,14 +14,27 @@ no op in tests that are not about the guard.
 
 State: the app_settings row `sending_paused`. Anything other than "0",
 including a missing row or a read error, means paused.
+
+Caps: check() also enforces the weekly cap (Monday 00:00 Asia/Kolkata reset,
+owner editable through the app_settings row `weekly_send_cap`) and the rolling
+24h DAILY_EMAIL_LIMIT, both counted from email_history, so every path that
+logs its sends (first touches, follow-ups, social emails) counts.
 """
 
+from datetime import datetime, timedelta, timezone
 from email.utils import parseaddr
+from zoneinfo import ZoneInfo
 
 import config
 from storage import db
 
 _PAUSE_KEY = "sending_paused"
+_WEEKLY_CAP_KEY = "weekly_send_cap"
+_IST = ZoneInfo("Asia/Kolkata")
+_SQL_TIME = "%Y-%m-%d %H:%M:%S"
+
+# Sectors the legacy routes never cold email, whatever LEGACY_COLD_SENDS says.
+NEVER_COLD_SECTORS = ("agriculture", "textile")
 
 PAUSED_MESSAGE = (
     "Sending is paused. Nothing is sent from any tab, the scheduler or follow-ups."
@@ -29,18 +42,21 @@ PAUSED_MESSAGE = (
 
 
 class SendRefused(Exception):
-    """A send the guard will not allow. http_status: 423 paused, 409 sender problems."""
+    """A send the guard will not allow. http_status: 423 paused, 409 sender
+    problems and legacy cold sends, 429 the weekly or daily cap. `extra` is
+    merged into the HTTP detail (counts for the caps)."""
 
     def __init__(self, code: str, message: str, http_status: int = 409,
-                 problems: list[str] | None = None):
+                 problems: list[str] | None = None, extra: dict | None = None):
         super().__init__(message)
         self.code = code
         self.message = message
         self.http_status = http_status
         self.problems = list(problems or [])
+        self.extra = dict(extra or {})
 
     def to_detail(self) -> dict:
-        detail = {"message": self.message, "code": self.code}
+        detail = {**self.extra, "message": self.message, "code": self.code}
         if self.problems:
             detail["problems"] = list(self.problems)
         return detail
@@ -202,11 +218,155 @@ def set_paused(paused: bool, *, live_from: str | None = None) -> None:
 def check(from_email: str, to_email: str, *, kind: str = "first_touch",
           reply_to: str | None = None) -> None:
     """Raise SendRefused unless an email From `from_email` (with replies going
-    to `reply_to`, when the caller knows it) may be sent now."""
+    to `reply_to`, when the caller knows it) may be sent now. Order: pause
+    (423), sender (409), weekly cap (429), daily cap (429)."""
     if is_paused():
         raise SendRefused("sending_paused", PAUSED_MESSAGE, 423)
-    if not config.OUTREACH_REQUIRED:
+    if config.OUTREACH_REQUIRED:
+        _check_sender(from_email, reply_to)
+    _check_caps()
+
+
+# ---- caps ------------------------------------------------------------------
+
+def _valid_cap(value) -> int | None:
+    try:
+        cap = int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    if config.WEEKLY_SEND_CAP_MIN <= cap <= config.WEEKLY_SEND_CAP_MAX:
+        return cap
+    return None
+
+
+def weekly_cap() -> int:
+    """The owner's setting (app_settings `weekly_send_cap`) when it is a valid
+    1 to 500, else WEEKLY_SEND_CAP from the environment, else 30."""
+    try:
+        stored = _valid_cap(db.get_setting(_WEEKLY_CAP_KEY))
+    except Exception as e:
+        print(f"[SendGuard] Could not read the weekly cap setting ({e}); using WEEKLY_SEND_CAP.")
+        stored = None
+    if stored is not None:
+        return stored
+    return _valid_cap(getattr(config, "WEEKLY_SEND_CAP", None)) or 30
+
+
+def weekly_warn_at(cap: int) -> int:
+    """WEEKLY_SEND_WARN when set explicitly (never above the cap), otherwise
+    floor(cap * 5 / 6), so 25 for a cap of 30. At least 1."""
+    explicit = getattr(config, "WEEKLY_SEND_WARN", None)
+    if explicit is not None:
+        try:
+            return max(1, min(int(explicit), cap))
+        except (TypeError, ValueError):
+            pass
+    return max(1, cap * 5 // 6)
+
+
+def set_weekly_cap(cap: int) -> int:
+    """Store the owner's weekly cap. ValueError outside 1 to 500."""
+    value = _valid_cap(cap)
+    if value is None or isinstance(cap, bool):
+        raise ValueError(
+            f"The weekly cap must be a whole number from {config.WEEKLY_SEND_CAP_MIN} "
+            f"to {config.WEEKLY_SEND_CAP_MAX}."
+        )
+    db.set_setting(_WEEKLY_CAP_KEY, str(value))
+    print(f"[SendGuard] Weekly send cap set to {value}.")
+    return value
+
+
+def week_start_utc(now: datetime | None = None) -> datetime:
+    """Start of the current sending week, Monday 00:00 Asia/Kolkata, as a
+    naive UTC datetime. `now` is naive UTC (default: the current time)."""
+    if now is None:
+        now = datetime.now(timezone.utc)
+    elif now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    local = now.astimezone(_IST)
+    monday = (local - timedelta(days=local.weekday())).replace(
+        hour=0, minute=0, second=0, microsecond=0
+    )
+    return monday.astimezone(timezone.utc).replace(tzinfo=None)
+
+
+def weekly_usage(now: datetime | None = None) -> dict:
+    """This week's sends against the cap: sent, cap, warn_at, remaining,
+    warning (sent >= warn_at), blocked (sent >= cap), week_start_ist and
+    resets_at_ist (ISO strings with the +05:30 offset)."""
+    start = week_start_utc(now)
+    sent = db.count_emails_sent_since(start.strftime(_SQL_TIME))
+    cap = weekly_cap()
+    warn_at = weekly_warn_at(cap)
+    start_ist = start.replace(tzinfo=timezone.utc).astimezone(_IST)
+    return {
+        "sent": sent,
+        "cap": cap,
+        "warn_at": warn_at,
+        "remaining": max(0, cap - sent),
+        "warning": sent >= warn_at,
+        "blocked": sent >= cap,
+        "week_start_ist": start_ist.isoformat(),
+        "resets_at_ist": (start_ist + timedelta(days=7)).isoformat(),
+    }
+
+
+def daily_usage() -> dict:
+    """The rolling 24h DAILY_EMAIL_LIMIT: sent, limit, remaining, blocked."""
+    sent = db.count_emails_sent_today()
+    limit = config.DAILY_EMAIL_LIMIT
+    return {"sent": sent, "limit": limit, "remaining": max(0, limit - sent), "blocked": sent >= limit}
+
+
+def _check_caps() -> None:
+    weekly = weekly_usage()
+    if weekly["blocked"]:
+        raise SendRefused(
+            "weekly_cap",
+            f"Weekly sending cap reached ({weekly['sent']} of {weekly['cap']} this week). "
+            "It resets on Monday at 00:00 India time; the owner can change the cap in the "
+            "sending banner.",
+            429,
+            extra={"sent": weekly["sent"], "cap": weekly["cap"], "remaining": 0,
+                   "resets_at_ist": weekly["resets_at_ist"]},
+        )
+    daily = daily_usage()
+    if daily["blocked"]:
+        raise SendRefused(
+            "daily_cap",
+            f"Daily sending limit reached ({daily['sent']}/{daily['limit']} in the last 24h).",
+            429,
+            extra={"sent": daily["sent"], "limit": daily["limit"], "remaining": 0},
+        )
+
+
+# ---- legacy routes -----------------------------------------------------------
+
+def check_legacy_route(to_email: str, *, sector: str = "") -> None:
+    """The old Dashboard, Import, Social and manual follow-up routes may not
+    start a cold conversation: raise SendRefused(409 legacy_cold_disabled)
+    unless the recipient has genuinely replied. LEGACY_COLD_SENDS=true allows
+    cold sends again, except to agriculture and textile leads."""
+    if db.has_genuine_reply_from(bare_address(to_email) or to_email):
         return
+    if (sector or "").strip().lower() in NEVER_COLD_SECTORS:
+        raise SendRefused(
+            "legacy_cold_disabled",
+            f"{(sector or '').strip().capitalize()} leads are never cold emailed. Only someone "
+            "who has replied can be emailed from this tab.",
+            409,
+        )
+    if not getattr(config, "LEGACY_COLD_SENDS", False):
+        raise SendRefused(
+            "legacy_cold_disabled",
+            f"{to_email or 'This recipient'} has not replied, and cold emails from this tab are "
+            "off. New cold emails go through the Outreach tab.",
+            409,
+        )
+
+
+def _check_sender(from_email: str, reply_to: str | None) -> None:
     from_domain = domain_of(from_email)
     if is_main_domain(from_domain):
         raise SendRefused(
@@ -264,6 +424,11 @@ def pause_if_not_ready(live_from: str | None = None) -> list[str]:
 
 
 def status(live_from: str | None = None) -> dict:
+    try:
+        weekly, daily = weekly_usage(), daily_usage()
+    except Exception as e:
+        print(f"[SendGuard] Could not count this week's sends ({e}).")
+        weekly = daily = None
     return {
         "paused": is_paused(),
         "unpause_blockers": unpause_blockers(live_from),
@@ -271,4 +436,6 @@ def status(live_from: str | None = None) -> dict:
             "from_email": config.OUTREACH_FROM_EMAIL or "",
             "domain": domain_of(config.OUTREACH_FROM_EMAIL),
         },
+        "weekly": weekly,
+        "daily": daily,
     }
