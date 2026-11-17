@@ -11,6 +11,7 @@ import config
 from analyzer.ai_audit import AIAuditor
 from analyzer.budget_signal import estimate_budget_fit, clears_min_tier
 from emailer import get_sender
+from emailer import send_guard
 from enrichment.decision_maker import DecisionMaker
 from scrapers.instagram import InstagramScraper
 from scrapers.website import WebsiteScraper
@@ -206,6 +207,9 @@ _MAX_SEND_DELAY_SECONDS = 240
 async def run_batch():
     """Run a batch of emails for pending leads."""
     global emails_sent
+    if send_guard.is_paused():
+        print("[Batch] Sending is paused; nothing to do.")
+        return
     emails_sent = 0
 
     print("--- Starting Lead Audit Bot Batch ---")
@@ -256,6 +260,9 @@ async def run_batch():
 
 async def run_followups():
     """Run follow-up drip campaigns."""
+    if send_guard.is_paused():
+        print("[Batch] Sending is paused; nothing to do.")
+        return
     print("--- Starting Follow-up Batch ---")
 
     leads = sheets.get_leads_for_followup(max_stage=2)

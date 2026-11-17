@@ -137,6 +137,16 @@ WARMUP_HOUR = int(os.getenv("WARMUP_HOUR", "13"))  # 24h, Asia/Kolkata — match
 # env var — if DAILY_EMAIL_LIMIT is already set in Railway, this code
 # default won't change production behavior until that's updated too.
 DAILY_EMAIL_LIMIT = int(os.getenv("DAILY_EMAIL_LIMIT", "50"))
+
+# === Outreach sender (emailer/send_guard.py) ===
+# Domains cold outreach must never be sent from (the agency's own domain and
+# every subdomain of it). Comma separated.
+MAIN_SENDING_DOMAINS = [d.strip().lower() for d in os.getenv("MAIN_SENDING_DOMAINS", "mmga.agency").split(",") if d.strip()]
+# The mailbox on the separate outreach domain. Empty -> sending stays paused.
+OUTREACH_FROM_EMAIL = (os.getenv("OUTREACH_FROM_EMAIL") or "").strip()
+# When on (the default), every send must come From the outreach domain and
+# never from a MAIN_SENDING_DOMAINS address.
+OUTREACH_REQUIRED = os.getenv("OUTREACH_REQUIRED", "true").strip().lower() not in ("false", "0", "no")
 LEAD_SOURCE = os.getenv("LEAD_SOURCE", "maps").lower() # options: maps, ecommerce, startups, b2b, agriculture, agriculture_gov
 
 # Self-consistency: generate the audit copy twice and keep only the claims

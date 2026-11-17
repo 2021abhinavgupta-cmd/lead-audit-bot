@@ -24,6 +24,7 @@ from urllib.parse import quote
 
 import config
 from storage import db
+from emailer import send_guard
 from emailer import themed_email
 from emailer.tracking import pixel_html, tracking_id_for
 
@@ -790,11 +791,12 @@ class BaseSender:
     def send_email(self, to_email: str, subject: str, body: str, image_path: str = None,
                    mobile_image_path: str = None, closeup_image_path: str = None,
                    extra_to: list[str] | None = None, pdf_path: str = None,
-                   pdf_name: str = None):
+                   pdf_name: str = None, send_kind: str = "first_touch"):
         """
         Send the first-touch cold email.
 
         pdf_path: optional report PDF attached to the message as a file.
+        send_kind: what kind of send this is, passed to send_guard.check.
 
         Args:
             extra_to:           Other people on the same To line (addresses from
@@ -813,9 +815,12 @@ class BaseSender:
             email, False if the recipient is on the suppression list.
 
         Raises:
+            send_guard.SendRefused: sending is paused or this From is not
+            allowed (checked before anything else).
             Exception: if the transport rejected or failed the send, with the
             server's real error message preserved.
         """
+        send_guard.check(self.from_email, to_email, kind=send_kind)
         if db.is_suppressed(to_email):
             print(f"Skipping {to_email}: on the unsubscribe/suppression list")
             return False
@@ -865,13 +870,14 @@ class BaseSender:
 
     def send_designed_email(
         self, to_email: str, subject: str, text_body: str, html_body: str,
-        images: list[tuple[str, bytes]],
+        images: list[tuple[str, bytes]], send_kind: str = "first_touch",
     ):
         """
-        Send the designed HTML first-touch email. Same suppression check,
-        retry and error behavior as send_email; returns the Message-ID, or
-        False for a suppressed recipient.
+        Send the designed HTML first-touch email. Same guard, suppression
+        check, retry and error behavior as send_email; returns the Message-ID,
+        or False for a suppressed recipient.
         """
+        send_guard.check(self.from_email, to_email, kind=send_kind)
         if db.is_suppressed(to_email):
             print(f"Skipping {to_email}: on the unsubscribe/suppression list")
             return False
@@ -893,8 +899,14 @@ class BaseSender:
 
         Unlike send_email this swallows every failure to False, matching the
         original SES behaviour — its only caller is main.py's batch runner,
-        which has no error path to surface a raise into.
+        which has no error path to surface a raise into. A send_guard refusal
+        (paused, wrong From) is printed and returns False too.
         """
+        try:
+            send_guard.check(self.from_email, to_email, kind="followup")
+        except send_guard.SendRefused as e:
+            print(f"[{self.provider_name}] Follow-up refused: {e.message}")
+            return False
         if db.is_suppressed(to_email):
             print(f"Skipping follow-up to {to_email}: on the unsubscribe/suppression list")
             return False

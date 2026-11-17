@@ -13,6 +13,21 @@ def _no_bcc_copy_from_the_real_env(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _permissive_send_guard(request, monkeypatch):
+    # Sending is paused whenever the app_settings row is missing, which is
+    # every test database. Tests that are not about the guard get a no op
+    # check (and an unpaused scheduler); tests for the guard opt back in with
+    # @pytest.mark.real_send_guard.
+    if request.node.get_closest_marker("real_send_guard"):
+        return
+    from emailer import send_guard
+
+    monkeypatch.setattr(send_guard, "check", lambda *a, **k: None)
+    monkeypatch.setattr(send_guard, "check_legacy_route", lambda *a, **k: None, raising=False)
+    monkeypatch.setattr(send_guard, "is_paused", lambda: False)
+
+
+@pytest.fixture(autouse=True)
 def _no_live_instagram(monkeypatch, tmp_path):
     # The Instagram web reader opens a real browser on instagram.com by
     # default. No test may do that: point the spare-session dir at an empty

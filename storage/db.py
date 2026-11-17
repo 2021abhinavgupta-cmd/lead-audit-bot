@@ -337,8 +337,47 @@ def init_db():
                 cursor.execute(f"ALTER TABLE {table} ADD COLUMN extra_emails TEXT")
         cursor.execute("PRAGMA user_version = 17")
 
+    # Schema v18 (2026-11-17): app-wide key/value settings. First key is
+    # `sending_paused` (emailer/send_guard.py); a MISSING row means paused, so a
+    # fresh database or a restored backup never starts sending on its own.
+    if schema_version < 18:
+        cursor.execute("""
+        CREATE TABLE IF NOT EXISTS app_settings (
+            key TEXT PRIMARY KEY,
+            value TEXT,
+            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        )
+        """)
+        cursor.execute("PRAGMA user_version = 18")
+
     conn.commit()
     conn.close()
+
+
+def get_setting(key: str, default: str | None = None) -> str | None:
+    """Value of an app_settings row, or `default` when the row is missing."""
+    init_db()
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        row = conn.execute("SELECT value FROM app_settings WHERE key = ?", (key,)).fetchone()
+    finally:
+        conn.close()
+    return row[0] if row else default
+
+
+def set_setting(key: str, value: str) -> None:
+    """Insert or replace an app_settings row (updated_at refreshed)."""
+    init_db()
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        conn.execute(
+            "INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP",
+            (key, value),
+        )
+        conn.commit()
+    finally:
+        conn.close()
 
 def log_cost(category: str, cost: float, description: str = ""):
     init_db()

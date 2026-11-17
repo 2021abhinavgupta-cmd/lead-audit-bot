@@ -26,6 +26,7 @@ from scrapers.website import WebsiteScraper
 from scrapers.instagram import InstagramScraper
 from analyzer.ai_audit import AIAuditor
 from emailer import get_sender
+from emailer import send_guard
 from emailer.tracking import TRANSPARENT_GIF, hash_ip, looks_automated
 from enrichment.decision_maker import DecisionMaker
 from analyzer.visuals import (
@@ -1391,6 +1392,21 @@ def _enforce_presend_gate(to_email: str, subject: str, body: str) -> None:
         })
 
 
+async def _guard_send(from_email: str, to_email: str, kind: str) -> None:
+    """The global send guard, first thing in every send route: 423 while
+    sending is paused, 409 for a From the guard will not allow. Runs before
+    any cap check, claim or Sheets read, so a refusal changes nothing."""
+    try:
+        await asyncio.to_thread(send_guard.check, from_email, to_email, kind=kind)
+    except send_guard.SendRefused as e:
+        raise HTTPException(status_code=e.http_status, detail=e.to_detail())
+
+
+def _sender_address(sender) -> str:
+    """The From a sender will use (tests swap in fakes without one)."""
+    return getattr(sender, "from_email", None) or config.FROM_EMAIL or ""
+
+
 async def _prepare_import_send(req: SendRequest) -> tuple[dict, list[tuple[str, bytes]] | None]:
     """
     Load an import lead and apply every import gate; raise HTTPException on a
@@ -1429,6 +1445,10 @@ async def send_email(
     _rl: None = Depends(rate_limit(10, 60)),
 ):
     try:
+        # Global pause / sender identity first: before the cap check and,
+        # above all, before an import lead is claimed approved -> sent.
+        await _guard_send(_sender_address(ses), req.email, "first_touch")
+
         # Enforce the daily sending cap HERE, because this is the only path
         # emails actually go out on. main.py's batch loop has its own
         # DAILY_EMAIL_LIMIT check, but that loop only ever drafts (its
@@ -1590,6 +1610,19 @@ async def send_email(
                     closeup_image_path=closeup_image_path,
                     **extra_kwargs,
                 )
+        except send_guard.SendRefused as refused:
+            # Paused (or the From changed) between the route guard and the
+            # transport: BaseSender refused before anything left. Nothing was
+            # sent, so an import lead goes back to approved, not failed.
+            if import_lead is not None:
+                try:
+                    await asyncio.to_thread(
+                        import_store.update_lead, import_lead["id"], only_if_status=("sent",),
+                        status="approved", sent_at=None, error=None,
+                    )
+                except Exception as db_error:
+                    print(f"[Send] Could not put import lead {import_lead['id']} back to approved: {db_error}")
+            raise HTTPException(status_code=refused.http_status, detail=refused.to_detail())
         except Exception as send_error:
             if import_lead is not None:   # IMPORT: keep the real transport error on the lead
                 try:
@@ -1926,6 +1959,8 @@ async def send_followup_route(
     history row itself rather than trusting them from the client — only
     the subject/body a human may have edited come from the request body.
     """
+    await _guard_send(_sender_address(ses), "", "followup")
+
     sent_today = await asyncio.to_thread(db.count_emails_sent_today)
     if sent_today >= config.DAILY_EMAIL_LIMIT:
         raise HTTPException(status_code=429, detail=f"Daily sending limit reached ({sent_today}/{config.DAILY_EMAIL_LIMIT} in the last 24h).")
@@ -1967,6 +2002,34 @@ async def send_followup_route(
         sector=original.get("sector") or "", niche=original.get("niche") or "",
     )
     return {"status": "success"}
+
+
+class SendingPauseIn(BaseModel):
+    paused: bool
+
+
+@app.get("/api/sending/status")
+async def sending_status(
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(rate_limit(120, 60)),
+):
+    """Global sending pause state, what blocks resuming, and the outreach From."""
+    return await asyncio.to_thread(send_guard.status)
+
+
+@app.post("/api/sending/pause")
+async def sending_pause(
+    req: SendingPauseIn,
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(rate_limit(10, 60)),
+):
+    """Pause (always allowed) or resume (409 outreach_not_ready with the
+    problems while the outreach sender is not set up). Returns the new status."""
+    try:
+        await asyncio.to_thread(send_guard.set_paused, req.paused)
+    except send_guard.SendRefused as e:
+        raise HTTPException(status_code=409, detail=e.to_detail())
+    return await asyncio.to_thread(send_guard.status)
 
 
 @app.get("/api/sent-websites")
@@ -2127,6 +2190,8 @@ async def social_send(
     """Real send for a social EMAIL draft only. Thin wrapper over the
     configured sender: no screenshot, no review_warnings gate, no staleness
     check (that machinery is website-draft specific)."""
+    # Outside the try below, which would turn the refusal into {"sent": false}.
+    await _guard_send(config.FROM_EMAIL or "", req.target, "social")
     _enforce_presend_gate(req.target, req.subject, req.body)
     try:
         sender = get_sender()
@@ -2140,6 +2205,8 @@ async def social_send(
             description=f"Social email to {req.company}",
         )
         return {"sent": True}
+    except send_guard.SendRefused as refused:
+        raise HTTPException(status_code=refused.http_status, detail=refused.to_detail())
     except Exception as e:  # noqa: BLE001
         return {"sent": False, "error": str(e)}
 

@@ -3,6 +3,7 @@ import axios from 'axios';
 import { createPdfReport, downloadReportPdf, reportErrorMessage, blobErrorMessage } from './pdfReport';
 import { parseInstagramUsername, normaliseWebsite, defaultCompany } from './fullAudit';
 import ImportView from './ImportView.jsx';
+import SendingBanner from './SendingBanner.jsx';
 import { Search, Zap, Send, Loader2, X, Check, Activity, BarChart, FileText, Home, Clock, DollarSign, LayoutDashboard, Calendar, FileEdit, MapPin, Eye, EyeOff, MessageSquare, MessageCircle, AlertTriangle, RefreshCw, Sprout, Shirt, HelpCircle, Bot, FileSpreadsheet, Layers } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { NICHES, CITIES } from './searchOptions';
@@ -4355,6 +4356,7 @@ function App() {
         </>
       )}
 
+      <SendingBanner />
       {/* Main Content */}
       <main className="main-content" style={{ flex: 1, padding: '40px', overflowY: 'auto' }}>
         {currentView === 'home' && renderHome()}
