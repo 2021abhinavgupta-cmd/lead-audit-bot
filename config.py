@@ -371,6 +371,11 @@ OUTREACH_FOLLOWUP_ATTACH_PDF = os.getenv("OUTREACH_FOLLOWUP_ATTACH_PDF", "true")
 # profile has moved on, so the observation and the numbers may no longer be
 # true. Re-audit the lead instead.
 OUTREACH_AUDIT_MAX_AGE_DAYS = _env_int("OUTREACH_AUDIT_MAX_AGE_DAYS", 14)
+# Day 1 batches (outreach/runner.py): a random gap of this many seconds
+# between two sends (none after the last one), so a batch never looks like a
+# blast.
+OUTREACH_SEND_GAP_MIN_S = _env_int("OUTREACH_SEND_GAP_MIN_S", 60)
+OUTREACH_SEND_GAP_MAX_S = _env_int("OUTREACH_SEND_GAP_MAX_S", 240)
 
 # Probe a guessed contact address against its mail server before trusting it
 # (enrichment/decision_maker.py). When a name comes from LinkedIn but no

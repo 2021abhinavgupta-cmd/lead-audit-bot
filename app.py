@@ -58,6 +58,7 @@ from importer import presend_gate
 from outreach import audits as outreach_audits
 from outreach import store as outreach_store
 from outreach import service as outreach_service
+from outreach import runner as outreach_runner
 from reporting import collect as reporting_collect
 from reporting import report as reporting_report
 from reporting import social_pdf as reporting_social_pdf
@@ -75,6 +76,12 @@ async def _lifespan(_app: FastAPI):
         await asyncio.to_thread(audit_runner.reset_stale_running)
     except Exception as e:
         print(f"[Import] Could not reset stale audit state: {e}")
+    # Outreach leads a crashed process left mid send (sending_1) are never
+    # re-queued: failed, or check_delivery when History shows a send.
+    try:
+        await asyncio.to_thread(outreach_runner.reset_interrupted)
+    except Exception as e:
+        print(f"[Outreach] Could not settle interrupted sends: {e}")
     # Env vars can change across a restart: if sending is on but the outreach
     # sender is no longer ready (or this process sends as another address),
     # pause it now and log why.
@@ -3606,6 +3613,74 @@ async def archive_off_target(
     if req.dry_run:
         return await _outreach_call(outreach_service.off_target_preview)
     return await _outreach_call(outreach_service.archive_many, req.items)
+
+
+# --- Outreach day 1 batches (Task 8) -------------------------------------------
+# The only path a cold first touch takes: one geography per batch, paced, every
+# gate re-checked right before each send (outreach/runner.py). Sent with the
+# app's own sender, so the From is the address the readiness check verified.
+
+OUTREACH_BATCH_RATE_LIMIT = rate_limit(5, 60)
+OUTREACH_BATCH_PROGRESS_RATE_LIMIT = rate_limit(300, 60)
+OUTREACH_BATCH_CANCEL_RATE_LIMIT = rate_limit(10, 60)
+OUTREACH_RETRY_RATE_LIMIT = rate_limit(10, 60)
+
+
+class OutreachBatchIn(BaseModel):
+    lead_ids: list[StrictInt] = Field(min_length=1, max_length=config.WEEKLY_SEND_CAP_MAX)
+
+
+class OutreachRetryIn(BaseModel):
+    # The owner checked History and the Sent folder after an interrupted send.
+    confirm_not_sent: bool = False
+
+
+@app.post("/api/outreach/batches")
+async def start_outreach_batch(
+    req: OutreachBatchIn,
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(OUTREACH_BATCH_RATE_LIMIT),
+):
+    """Start sending day 1 to these queued leads (one geography only)."""
+    try:
+        return await outreach_runner.start_batch(req.lead_ids, sender=ses)
+    except outreach_service.FlowError as e:
+        raise HTTPException(status_code=e.status_code, detail=e.detail)
+
+
+@app.get("/api/outreach/batches/progress")
+async def outreach_batch_progress(
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(OUTREACH_BATCH_PROGRESS_RATE_LIMIT),
+):
+    return outreach_runner.progress()
+
+
+@app.post("/api/outreach/batches/cancel")
+async def cancel_outreach_batch(
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(OUTREACH_BATCH_CANCEL_RATE_LIMIT),
+):
+    """Stop before the next send; the leads not sent yet stay queued."""
+    return outreach_runner.cancel()
+
+
+@app.post("/api/outreach/leads/{lead_id}/retry")
+async def retry_outreach_lead(
+    req: OutreachRetryIn,
+    lead_id: int = Path(ge=1),
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(OUTREACH_RETRY_RATE_LIMIT),
+):
+    """Owner triggered retry of a failed lead: every queue check runs again and
+    it is queued again (fresh copy and PDF). Nothing is sent here. A lead whose
+    day 1 may have been delivered (check_delivery) is never retried."""
+    try:
+        lead = await outreach_runner.retry_failed(lead_id, _outreach_today(),
+                                                  confirm_not_sent=req.confirm_not_sent)
+    except outreach_service.FlowError as e:
+        raise HTTPException(status_code=e.status_code, detail=e.detail)
+    return {"lead": lead}
 
 
 def _is_outreach_shot_path(directory: str, path: str) -> bool:

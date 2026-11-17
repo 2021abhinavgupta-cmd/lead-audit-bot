@@ -45,8 +45,9 @@ MAX_SNAPSHOT_BYTES = 500_000
 _TEXT_LIMITS = {"company": 200, "contact_name": 120, "contact_role": 120, "email": 254, "website": 500,
                 "instagram_handle": 200, "industry": 200, "source_ref": 200}
 
-# A lead in flight or waiting for its follow-up keeps its identity.
-LOCKED_STATUSES = ("sending_1", "sent_1", "sending_2")
+# A lead in flight or waiting for its follow-up keeps its identity, and so
+# does one whose day 1 may have been delivered (check_delivery: never resent).
+LOCKED_STATUSES = ("sending_1", "sent_1", "sending_2", "check_delivery")
 # Statuses whose value follows the handle (needs_research <-> ready).
 _PRE_SEND = ("needs_research", "ready", "queued")
 _RENDERED_CLEARED = {"subject_1": None, "body_1": None, "variant_1": None, "pdf_path": None,
@@ -57,7 +58,7 @@ STATUS_LABELS = {
     "needs_research": "Needs Research", "ready": "Ready", "queued": "Queued", "sending_1": "Sending day 1",
     "sent_1": "Day 1 sent", "sending_2": "Sending day 4", "inactive": "Inactive",
     "replied_manual": "Replied - Manual", "bounced": "Bounced", "unsubscribed": "Unsubscribed",
-    "failed": "Failed",
+    "failed": "Failed", "check_delivery": "Check delivery",
 }
 
 

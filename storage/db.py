@@ -445,6 +445,17 @@ def init_db():
         """)
         cursor.execute("PRAGMA user_version = 20")
 
+    # Schema v21 (2026-11-17): email_history.delivery_status. NULL or "" is a
+    # normal accepted send; "unknown" is a send whose SMTP connection failed
+    # during or after the message data (emailer/smtp_sender.DeliveryUnknownError):
+    # it may have been delivered, so it is logged (the caps and reply matching
+    # see it) and never retried. Same skip-if-present rule as v17.
+    if schema_version < 21:
+        existing = {row[1] for row in cursor.execute("PRAGMA table_info(email_history)")}
+        if "delivery_status" not in existing:
+            cursor.execute("ALTER TABLE email_history ADD COLUMN delivery_status TEXT")
+        cursor.execute("PRAGMA user_version = 21")
+
     conn.commit()
     conn.close()
 
@@ -485,10 +496,12 @@ def log_cost(category: str, cost: float, description: str = ""):
     conn.commit()
     conn.close()
 
-def log_email(company: str, website: str, target_email: str, sender_email: str, subject: str, body: str, message_id: str = "", variant: str = "", followup_of: int | None = None, sector: str = "", niche: str = "", extra_emails: list[str] | None = None):
+def log_email(company: str, website: str, target_email: str, sender_email: str, subject: str, body: str, message_id: str = "", variant: str = "", followup_of: int | None = None, sector: str = "", niche: str = "", extra_emails: list[str] | None = None, delivery_status: str = "") -> int:
     """
-    Record a real send. `extra_emails` are the other To recipients of the same
-    message (None/empty = a single recipient).
+    Record a real send and return the new row's id. `extra_emails` are the
+    other To recipients of the same message (None/empty = a single recipient).
+    `delivery_status` "unknown" flags a send that may or may not have been
+    delivered (schema v21); it still counts toward the caps.
 
     `variant` exists so engagement can later be attributed to a copy decision
     rather than to nothing — see get_variant_performance(). The word count is
@@ -506,13 +519,15 @@ def log_email(company: str, website: str, target_email: str, sender_email: str, 
     conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
     cursor.execute(
-        "INSERT INTO email_history (company, website, target_email, sender_email, subject, body, message_id, variant, body_word_count, followup_of, sector, niche, extra_emails) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO email_history (company, website, target_email, sender_email, subject, body, message_id, variant, body_word_count, followup_of, sector, niche, extra_emails, delivery_status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (company, website, target_email, sender_email, subject, body, message_id,
          variant or None, len((body or "").split()), followup_of, sector or None, niche or None,
-         json.dumps(extra_emails) if extra_emails else None)
+         json.dumps(extra_emails) if extra_emails else None, delivery_status or None)
     )
+    row_id = cursor.lastrowid
     conn.commit()
     conn.close()
+    return row_id
 
 def count_emails_sent_today() -> int:
     """

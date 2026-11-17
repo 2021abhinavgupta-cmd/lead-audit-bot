@@ -886,6 +886,14 @@ class BaseSender:
                 raise Exception(str(e)) from e
             except Exception as e:
                 print(f"[{self.provider_name}] Error sending email: {e}")
+                # The Message-ID this attempt carried: after a "delivery
+                # unknown" failure the caller logs it, so a reply threaded to
+                # it is still matched.
+                if getattr(e, "message_id", None) is None:
+                    try:
+                        e.message_id = message_id
+                    except Exception:
+                        pass
                 raise
 
     def send_designed_email(

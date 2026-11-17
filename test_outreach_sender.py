@@ -324,6 +324,21 @@ def test_refused_recipients_are_logged(ready, fake_smtp, capsys):
     assert "other@shop-example.com" in capsys.readouterr().out
 
 
+def test_a_refused_primary_recipient_is_a_permanent_error(ready, fake_smtp):
+    fake_smtp.script = {"refused": {"Lead@Shop-Example.com": (550, b"no such user")}}
+    with pytest.raises(Exception, match="refused the recipient") as raised:
+        get_sender().send_email("lead@shop-example.com", "Subj", "Body")
+    assert "delivery unknown" not in str(raised.value).lower()
+    assert len(fake_smtp.instances) == 1, "never retried"
+
+
+def test_a_delivery_unknown_error_carries_the_message_id_it_was_sent_with(ready, fake_smtp):
+    fake_smtp.script = {"after_data": socket.timeout("timed out")}
+    with pytest.raises(Exception) as raised:
+        get_sender().send_email("lead@shop-example.com", "Subj", "Body")
+    assert re.fullmatch(r"<[^>]+@outreach-example\.com>", raised.value.message_id)
+
+
 def test_smtp_sender_without_password_fails_loudly(fake_smtp):
     sender = SMTPSender(host="smtp.example-host.com", port=587, user=OUTREACH, password="", from_email=OUTREACH)
     with pytest.raises(Exception, match="not configured"):

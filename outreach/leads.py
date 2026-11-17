@@ -50,7 +50,7 @@ ARCHIVE_REASONS: dict[str, str] = {
 
 STATUSES = (
     "needs_research", "ready", "queued", "sending_1", "sent_1", "sending_2", "inactive",
-    "replied_manual", "bounced", "unsubscribed", "failed",
+    "replied_manual", "bounced", "unsubscribed", "failed", "check_delivery",
 )
 
 SOURCES = ("social", "full_audit", "import", "manual")

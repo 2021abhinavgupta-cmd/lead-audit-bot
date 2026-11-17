@@ -367,7 +367,7 @@ def test_industries_are_the_approved_list():
     }
     assert leads.STATUSES == (
         "needs_research", "ready", "queued", "sending_1", "sent_1", "sending_2", "inactive",
-        "replied_manual", "bounced", "unsubscribed", "failed",
+        "replied_manual", "bounced", "unsubscribed", "failed", "check_delivery",
     )
 
 

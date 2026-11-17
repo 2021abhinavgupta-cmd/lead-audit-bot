@@ -27,6 +27,11 @@ class DeliveryUnknownError(Exception):
     have been delivered. Permanent on purpose: a retry could send it twice."""
 
 
+class RecipientRefusedError(Exception):
+    """The server accepted the message for other envelope recipients but
+    refused the primary recipient. Permanent: nothing reached the lead."""
+
+
 class SMTPSender(BaseSender):
     """Send through an authenticated SMTP mailbox (STARTTLS)."""
 
@@ -131,6 +136,16 @@ class SMTPSender(BaseSender):
         except Exception as e:
             print(f"[SMTP] QUIT after an accepted message failed (ignored, not retried): {e}")
             self._close(server)
+        primary = (to_email or "").strip().lower()
+        refused_primary = [addr for addr in (refused or {}) if str(addr).strip().lower() == primary]
+        if primary and refused_primary:
+            # The server took the message only for the other envelope
+            # recipients (a BCC copy, co-recipients): the lead did not get it.
+            # Permanent, never retried, and the caller must not log it as sent.
+            raise RecipientRefusedError(
+                f"{self.host} refused the recipient {to_email}: {refused[refused_primary[0]]}. "
+                "The message was not delivered to them."
+            )
 
     def _before_data_error(self, e: Exception, to_email: str) -> Exception:
         """Classify a failure before DATA: nothing was handed over, so a
