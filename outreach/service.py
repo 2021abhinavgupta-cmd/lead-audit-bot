@@ -239,6 +239,10 @@ def create_from_import(import_lead_ids: list[int]) -> dict:
         if db.is_suppressed(email):
             skipped.append({"id": import_id, "reason": "suppressed"})
             continue
+        if row.get("status") == "sent" or db.has_been_emailed(email):
+            # Never cold email someone twice (controller ruling).
+            skipped.append({"id": import_id, "reason": "already_emailed"})
+            continue
         if _duplicate(email, None):
             skipped.append({"id": import_id, "reason": "duplicate"})
             continue
@@ -272,6 +276,21 @@ def _remove_pdf(path: str | None) -> None:
             os.remove(real)
     except Exception as e:
         print(f"[Outreach] could not remove the old PDF {path}: {e}")
+
+
+def remove_stale_pdf(lead_id: int, path: str | None) -> None:
+    """Remove a PDF this lead no longer uses: the row is read again first and
+    the file it points to now is never deleted (a later queue may have
+    written the same file)."""
+    if not path:
+        return
+    current = (store.get_lead(lead_id) or {}).get("pdf_path")
+    try:
+        if current and os.path.realpath(current) == os.path.realpath(path):
+            return
+    except Exception:
+        return
+    _remove_pdf(path)
 
 
 def update_fields(lead_id: int, fields: dict) -> dict:
@@ -308,7 +327,7 @@ def update_fields(lead_id: int, fields: dict) -> dict:
     if not changed:
         raise _fail(409, "The lead changed while saving; reload it and try again.", "lead_changed")
     if unqueued:
-        _remove_pdf(lead.get("pdf_path"))
+        remove_stale_pdf(lead_id, lead.get("pdf_path"))
         print(f"[Outreach] lead {lead_id} edited while queued, put back to ready")
     rescore(lead_id)
     return {"lead": store.get_lead(lead_id), "unqueued": unqueued}
@@ -322,7 +341,7 @@ def unqueue(lead_id: int) -> dict:
     if not store.update_lead(lead_id, only_if_status=("queued",), status=leads.base_status(lead),
                              **_RENDERED_CLEARED):
         raise _fail(409, "The lead changed meanwhile; reload it.", "lead_changed")
-    _remove_pdf(lead.get("pdf_path"))
+    remove_stale_pdf(lead_id, lead.get("pdf_path"))
     return store.get_lead(lead_id)
 
 
@@ -343,7 +362,12 @@ def archive(lead_id: int, reason: str) -> dict:
 
 
 def unarchive(lead_id: int) -> dict:
-    _load(lead_id)
+    """Bring an archived lead back, unless another active lead already holds
+    its email or handle (409 duplicate)."""
+    lead = _load(lead_id)
+    existing = _duplicate(lead.get("email"), lead.get("instagram_handle"), exclude=lead_id)
+    if existing:
+        raise _duplicate_error(existing)
     store.unarchive(lead_id)
     return store.get_lead(lead_id)
 
@@ -461,6 +485,11 @@ def _check(lead: dict, manual: dict | None, today: date) -> tuple[list[str], lis
         blockers.append("The email address is not valid.")
     elif db.is_suppressed(email):
         blockers.append("The email address is on the suppression list.")
+    if email and _already_emailed(lead, email):
+        blockers.append("Already emailed: this address has been sent to before (never cold email twice).")
+    other = _duplicate(email or None, handle or None, exclude=lead.get("id"))
+    if other:
+        blockers.append(f"Another active lead has this email or handle (outreach lead {other['id']}).")
     if lead.get("industry") not in leads.INDUSTRIES:
         blockers.append("The industry is not on the approved list.")
     if lead.get("geography") not in leads.GEOGRAPHIES or lead.get("geography") == "other":
@@ -480,6 +509,11 @@ def _check(lead: dict, manual: dict | None, today: date) -> tuple[list[str], lis
     if not (manual.get("brand_observation") or "").strip():
         blockers.append("The manual audit has no brand observation.")
     findings = [f for f in manual.get("findings") or [] if isinstance(f, dict) and (f.get("label") or "").strip()]
+    for n, f in enumerate(manual.get("findings") or [], 1):
+        if isinstance(f, dict) and not ((f.get("why") or "").strip() and (f.get("fix") or "").strip()):
+            # D5: the client PDF carries the auditor's own words, never the
+            # canned WHY_TEXT / FIX_TEXT of the Social tab's automatic PDF.
+            blockers.append(f"Finding {n} needs why and fix (its own text for the client PDF).")
     if len(findings) < outreach_copy.DAY4_MIN_POINTS:
         blockers.append(f"The manual audit has {len(findings)} findings; the day 4 breakdown needs "
                         f"at least {outreach_copy.DAY4_MIN_POINTS} findings.")
@@ -511,6 +545,18 @@ def _check(lead: dict, manual: dict | None, today: date) -> tuple[list[str], lis
         return blockers + problems, missing, None
     return blockers, missing, {"subject": subject, "body": body, "variant": variant,
                                "day4_subject": day4_subject, "day4_body": day4_body}
+
+
+def _already_emailed(lead: dict, email: str) -> bool:
+    """True when email_history has any send to this address, or the import
+    lead this one came from was sent."""
+    if db.has_been_emailed(email):
+        return True
+    if lead.get("source") == "import" and str(lead.get("source_ref") or "").isdigit():
+        row = import_store.get_lead(int(lead["source_ref"]))
+        if row and row.get("status") == "sent":
+            return True
+    return False
 
 
 def queue_blockers(lead_id: int, today: date) -> list[str]:
@@ -569,26 +615,27 @@ def _commit(prepared: dict, pdf: bytes) -> dict:
     manual audit changed while the PDF rendered."""
     lead, manual = prepared["lead"], prepared["manual"]
     lead_id = lead["id"]
-    now_lead = store.get_lead(lead_id) or {}
     now_audit = _manual_audit(lead_id) or {}
-    if now_lead.get("updated_at") != lead.get("updated_at") or now_audit.get("updated_at") != manual.get("updated_at"):
+    if now_audit.get("updated_at") != manual.get("updated_at"):
         raise _fail(409, "The lead or its audit changed while the PDF was built; queue it again.", "lead_changed")
     path, sha = _write_pdf(lead_id, pdf)
     r = prepared["rendered"]
     try:
+        # Compare and set on the row as it was read before rendering: same
+        # status, same updated_at (microseconds), still not archived.
         changed = store.update_lead(
-            lead_id, only_if_status=(lead["status"],), status="queued", subject_1=r["subject"],
+            lead_id, only_if_status=(lead["status"],), only_if_updated_at=lead.get("updated_at"),
+            only_if_active=True, status="queued", subject_1=r["subject"],
             body_1=r["body"], variant_1=r["variant"], pdf_path=path, pdf_sha256=sha,
             queued_at=store.now_sql(), last_error=None)
     except ValueError as e:
         changed = False
         print(f"[Outreach] queueing lead {lead_id} refused by the store: {e}")
     if not changed:
-        if path != lead.get("pdf_path"):
-            _remove_pdf(path)
+        remove_stale_pdf(lead_id, path)
         raise _fail(409, "The lead changed while the PDF was built; queue it again.", "lead_changed")
     if lead.get("pdf_path") and lead["pdf_path"] != path:
-        _remove_pdf(lead["pdf_path"])
+        remove_stale_pdf(lead_id, lead["pdf_path"])
     print(f"[Outreach] lead {lead_id} queued ({r['variant']})")
     return store.get_lead(lead_id)
 

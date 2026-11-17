@@ -35,6 +35,12 @@ def now_sql() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
 
+def version_stamp() -> str:
+    """updated_at: UTC with microseconds, so two writes in the same second
+    still differ (the queue step compares it before setting a lead queued)."""
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f")
+
+
 def _connect() -> sqlite3.Connection:
     db.init_db()
     conn = sqlite3.connect(db.DB_PATH)
@@ -142,11 +148,15 @@ def list_leads(*, status: str | None = None, geography: str | None = None,
         conn.close()
 
 
-def update_lead(lead_id: int, *, only_if_status: tuple | None = None, **fields) -> bool:
+def update_lead(lead_id: int, *, only_if_status: tuple | None = None, only_if_updated_at: str | None = None,
+                only_if_active: bool = False, **fields) -> bool:
     """Update a lead and refresh updated_at. With only_if_status the write is a
     compare and set: it applies only while the lead is still in one of those
     statuses (a bare string is one status; an empty set matches nothing, so
-    nothing is written). Returns True if a row changed.
+    nothing is written). only_if_updated_at applies it only while updated_at
+    still holds that value (nothing else wrote the row since it was read);
+    only_if_active only while the lead is not archived. Returns True if a row
+    changed.
 
     A lead is ready or queued only while it has an Instagram handle: setting
     either status on a lead whose resulting handle is empty raises ValueError,
@@ -169,13 +179,18 @@ def update_lead(lead_id: int, *, only_if_status: tuple | None = None, **fields) 
     if clearing_handle and "status" not in fields:
         sets.append("status = CASE WHEN status IN ('ready', 'queued') THEN 'needs_research' ELSE status END")
     sql = f"UPDATE outreach_leads SET {', '.join(sets)}, updated_at = ? WHERE id = ?"
-    params += [now_sql(), lead_id]
+    params += [version_stamp(), lead_id]
     if target in _NEEDS_HANDLE and "instagram_handle" not in fields:
         # The handle stays as stored, so it must already be there.
         sql += " AND COALESCE(instagram_handle, '') != ''"
     if only_if_status is not None:
         sql += f" AND status IN ({', '.join('?' * len(only_if_status))})"
         params.extend(only_if_status)
+    if only_if_updated_at is not None:
+        sql += " AND updated_at IS ?"
+        params.append(only_if_updated_at)
+    if only_if_active:
+        sql += " AND archived_at IS NULL"
     conn = _connect()
     try:
         if target in _NEEDS_HANDLE and "instagram_handle" not in fields:

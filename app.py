@@ -3348,6 +3348,11 @@ async def put_outreach_audit(
     """Save the hand made audit for a lead (overwrites the previous one). A
     queued lead goes back to ready with its rendered copy and PDF cleared."""
     lead = await _outreach_lead_or_404(lead_id)
+    if lead.get("status") in outreach_service.LOCKED_STATUSES:
+        # The copy and PDF in flight were built from the current audit.
+        raise HTTPException(status_code=409, detail={
+            "message": f"This lead is '{lead['status']}', so its audit cannot be changed now.",
+            "code": "lead_in_sequence"})
     clean, problems = outreach_audits.validate_manual_audit(payload, lead=lead)
     if problems:
         raise HTTPException(status_code=422, detail={
@@ -3430,7 +3435,11 @@ async def get_outreach_audit_screenshot(
 # confirm, D3: never deleted) and queue (render the copy and build the PDF).
 # The logic is in outreach/service.py; these routes are thin. Nothing here sends.
 
-OUTREACH_READ_RATE_LIMIT = rate_limit(120, 60)
+# One limiter instance per read route (each has its own bucket).
+OUTREACH_META_RATE_LIMIT = rate_limit(120, 60)
+OUTREACH_LIST_RATE_LIMIT = rate_limit(120, 60)
+OUTREACH_GET_RATE_LIMIT = rate_limit(120, 60)
+OUTREACH_PDF_RATE_LIMIT = rate_limit(120, 60)
 OUTREACH_WRITE_RATE_LIMIT = rate_limit(30, 60)
 OUTREACH_QUEUE_RATE_LIMIT = rate_limit(10, 60)
 
@@ -3468,7 +3477,7 @@ class OutreachArchiveOffTargetIn(BaseModel):
 @app.get("/api/outreach/meta")
 async def outreach_meta(
     _auth: None = Depends(require_api_key),
-    _rl: None = Depends(OUTREACH_READ_RATE_LIMIT),
+    _rl: None = Depends(OUTREACH_META_RATE_LIMIT),
 ):
     return outreach_service.meta()
 
@@ -3479,7 +3488,7 @@ async def list_outreach_leads(
     geography: str | None = None,
     include_archived: bool = False,
     _auth: None = Depends(require_api_key),
-    _rl: None = Depends(OUTREACH_READ_RATE_LIMIT),
+    _rl: None = Depends(OUTREACH_LIST_RATE_LIMIT),
 ):
     rows = await asyncio.to_thread(outreach_store.list_leads, status=status or None,
                                    geography=geography or None, include_archived=include_archived)
@@ -3509,7 +3518,7 @@ async def create_outreach_leads_from_import(
 async def get_outreach_lead(
     lead_id: int = Path(ge=1),
     _auth: None = Depends(require_api_key),
-    _rl: None = Depends(OUTREACH_READ_RATE_LIMIT),
+    _rl: None = Depends(OUTREACH_GET_RATE_LIMIT),
 ):
     """The lead and every reason it cannot be queued today (empty = it can)."""
     lead = await _outreach_lead_or_404(lead_id)
@@ -3575,7 +3584,7 @@ async def unqueue_outreach_lead(
 async def get_outreach_lead_pdf(
     lead_id: int = Path(ge=1),
     _auth: None = Depends(require_api_key),
-    _rl: None = Depends(OUTREACH_READ_RATE_LIMIT),
+    _rl: None = Depends(OUTREACH_PDF_RATE_LIMIT),
 ):
     path = await asyncio.to_thread(outreach_service.pdf_file, lead_id)
     if not path:

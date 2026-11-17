@@ -196,7 +196,9 @@ def validate_manual_audit(payload: dict, *, lead: dict) -> tuple[dict | None, li
 # ---------------------------------------------------------------- storage
 
 def _now() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    # Microseconds, so an edit in the same second still changes updated_at
+    # (outreach/service.py compares it before setting a lead queued).
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f")
 
 
 def _connect() -> sqlite3.Connection:
@@ -276,6 +278,9 @@ def save_manual_audit(lead_id: int, clean: dict, *, auditor: str) -> dict:
     unqueued = store.update_lead(
         lead_id, only_if_status=("queued",), status="ready", subject_1=None, body_1=None,
         variant_1=None, pdf_path=None, pdf_sha256=None, queued_at=None, batch_id=None)
+    if unqueued and lead.get("pdf_path"):
+        from outreach import service  # lazy: service imports this module
+        service.remove_stale_pdf(lead_id, lead["pdf_path"])
     try:
         result = leads.score(lead, leads.effective_numbers(lead, saved))
         store.update_lead(lead_id, score=result["score"], score_json=result)

@@ -555,6 +555,23 @@ def count_emails_sent_since(utc_iso: str) -> int:
     return row[0] if row else 0
 
 
+def has_been_emailed(email: str) -> bool:
+    """True when email_history holds any send (any variant) to this address,
+    compared lowercased like import_store.load_blockers (and trimmed)."""
+    address = (email or "").strip().lower()
+    if not address:
+        return False
+    init_db()
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM email_history WHERE lower(trim(target_email)) = ? LIMIT 1", (address,)
+        ).fetchone()
+    finally:
+        conn.close()
+    return row is not None
+
+
 def has_genuine_reply_from(email: str) -> bool:
     """True when `email` has sent a real reply (not an auto reply, not a
     bounce), matched either as the reply's sender or as the address we mailed."""

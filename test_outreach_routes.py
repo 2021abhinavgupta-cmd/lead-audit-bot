@@ -80,7 +80,8 @@ def _audit(**over) -> dict:
              "fix": "Point the link at the current collection page."},
             {"severity": "medium", "label": "Contact line is cut off",
              "detail": "The phone line in the bio stops halfway.",
-             "why": "", "fix": ""},
+             "why": "A visitor who wants to call cannot see the whole number.",
+             "fix": "Rewrite the contact line so it fits on one line."},
             {"severity": "low", "label": "Another account's reel in the grid",
              "detail": "A reel from a different account sits in the main grid.",
              "why": "Visitors may not know whose page they are on.",
@@ -249,6 +250,9 @@ def _raw_audit(lead_id, **over):
     ("two_findings", "at least 3 findings"),
     ("suppressed", "suppression list"),
     ("no_email", "email address"),
+    ("finding_without_why", "Finding 2 needs why and fix"),
+    ("already_emailed", "Already emailed"),
+    ("duplicate", "Another active lead has this email or handle"),
 ])
 def test_queue_blocked_reasons(env, case, expected):
     lead = _create(env)
@@ -277,6 +281,16 @@ def test_queue_blocked_reasons(env, case, expected):
         db.add_suppression("founder@glowco.in")
     elif case == "no_email":
         _set(lead_id, email=None)
+    elif case == "finding_without_why":
+        findings = _audit()["findings"]
+        findings[1] = dict(findings[1], why="", fix="Rewrite it.")
+        _raw_audit(lead_id, findings=findings)
+    elif case == "already_emailed":
+        db.log_email("Glow Co", "glowco.in", " Founder@GlowCo.in ", "old@sender.example", "s", "b",
+                     variant="import-automation")
+    elif case == "duplicate":
+        # a concurrent create can slip past the create time check
+        store.create_lead({"company": "Glow Twin", "email": "founder@glowco.in", "instagram_handle": "glowtwin"})
     assert expected in _blockers(env, lead_id)
     assert env.rendered == []  # no PDF is built for a blocked lead
 
@@ -542,6 +556,117 @@ def test_archived_import_lead_cannot_be_sent(env, monkeypatch):
     assert "archived" in r.text
     assert sender.calls == []
     assert import_store.get_lead(lead_id)["status"] == "approved"
+
+
+# ---------------------------------------------------------------- review fixes
+
+def test_unarchive_refuses_when_another_active_lead_holds_the_email_or_handle(env):
+    first = _create(env)
+    store.archive(first["id"], "other_off_target")
+    second = _create(env)  # same email and handle: allowed while the first is archived
+    r = env.post(f"/api/outreach/leads/{first['id']}/unarchive")
+    assert r.status_code == 409
+    assert r.json()["detail"]["code"] == "duplicate" and r.json()["detail"]["lead_id"] == second["id"]
+    assert store.get_lead(first["id"])["archived_at"] is not None
+    store.archive(second["id"], "other_off_target")
+    assert env.post(f"/api/outreach/leads/{first['id']}/unarchive").status_code == 200
+
+
+def test_a_lead_from_a_sent_import_lead_is_blocked_as_already_emailed(env):
+    import_id = seed_lead(email="founder@glowco.in", organization="Glow Co", country="india")
+    created = env.post("/api/outreach/leads/from-import", json={"import_lead_ids": [import_id]}).json()["created"]
+    lead_id = created[0]["id"]
+    r = env.patch(f"/api/outreach/leads/{lead_id}", json={
+        "instagram_handle": "glowco", "industry": "d2c_ecommerce", "sells_d2c": True, "brand_visible": True})
+    assert r.status_code == 200, r.text
+    _save_audit(env, lead_id)
+    assert env.get(f"/api/outreach/leads/{lead_id}").json()["blockers"] == []
+    import_store.update_lead(import_id, status="sent")
+    assert "Already emailed" in _blockers(env, lead_id)
+
+
+def test_create_from_import_skips_already_emailed(env):
+    sent = seed_lead(email="a@brand.in", organization="Brand A", country="india", status="sent")
+    mailed = seed_lead(email="b@brand.in", organization="Brand B", country="india")
+    db.log_email("Brand B", "brand.in", "B@Brand.in", "old@sender.example", "s", "b", variant="short")
+    fresh = seed_lead(email="c@brand.in", organization="Brand C", country="india")
+    out = env.post("/api/outreach/leads/from-import", json={"import_lead_ids": [sent, mailed, fresh]}).json()
+    assert [c["email"] for c in out["created"]] == ["c@brand.in"]
+    assert out["skipped"] == [{"id": sent, "reason": "already_emailed"},
+                              {"id": mailed, "reason": "already_emailed"}]
+
+
+@pytest.mark.parametrize("change", ["edit_same_second", "archive_without_touching_updated_at"])
+def test_a_lead_changed_or_archived_while_the_pdf_renders_is_not_queued(env, monkeypatch, change):
+    lead_id = _queueable(env)
+
+    async def change_meanwhile(html, margin_mm=0):
+        if change == "edit_same_second":
+            store.update_lead(lead_id, contact_name="Meera")
+        else:
+            conn = sqlite3.connect(db.DB_PATH)
+            conn.execute("UPDATE outreach_leads SET archived_at = '2026-01-01 00:00:00', "
+                         "archived_reason = 'other_off_target' WHERE id = ?", (lead_id,))
+            conn.commit()
+            conn.close()
+        return FAKE_PDF
+
+    monkeypatch.setattr(reporting_report, "render_pdf", change_meanwhile)
+    r = env.post(f"/api/outreach/leads/{lead_id}/queue")
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "lead_changed"
+    lead = store.get_lead(lead_id)
+    assert lead["status"] == "ready" and not lead["subject_1"] and not lead["pdf_path"]
+    assert not os.path.isdir(service.PDF_DIR) or not os.listdir(service.PDF_DIR)
+
+
+def test_saving_the_audit_of_a_queued_lead_removes_its_pdf(env):
+    lead_id = _queueable(env)
+    assert env.post(f"/api/outreach/leads/{lead_id}/queue").status_code == 200
+    pdf_path = store.get_lead(lead_id)["pdf_path"]
+    assert os.path.exists(pdf_path)
+    _save_audit(env, lead_id, brand_observation="The bio link opens an old page and the grid looks quiet.")
+    lead = store.get_lead(lead_id)
+    assert lead["status"] == "ready" and not lead["pdf_path"]
+    assert not os.path.exists(pdf_path)
+
+
+def test_a_lost_race_never_deletes_the_pdf_the_row_points_to(env, monkeypatch):
+    lead_id = _queueable(env)
+    assert env.post(f"/api/outreach/leads/{lead_id}/queue").status_code == 200
+    pdf_path = store.get_lead(lead_id)["pdf_path"]
+
+    async def bump_meanwhile(html, margin_mm=0):
+        conn = sqlite3.connect(db.DB_PATH)
+        conn.execute("UPDATE outreach_leads SET updated_at = 'changed' WHERE id = ?", (lead_id,))
+        conn.commit()
+        conn.close()
+        return FAKE_PDF  # same bytes, so the same file name as the stored PDF
+
+    monkeypatch.setattr(reporting_report, "render_pdf", bump_meanwhile)
+    r = env.post(f"/api/outreach/leads/{lead_id}/queue")
+    assert r.status_code == 409
+    assert store.get_lead(lead_id)["pdf_path"] == pdf_path
+    assert os.path.exists(pdf_path)
+    assert env.get(f"/api/outreach/leads/{lead_id}/pdf").status_code == 200
+
+
+def test_the_audit_of_a_lead_in_its_sequence_is_locked(env):
+    lead_id = _queueable(env)
+    for status in ("sending_1", "sent_1", "sending_2"):
+        store.update_lead(lead_id, status=status)
+        r = env.put(f"/api/outreach/leads/{lead_id}/audit", json=_audit())
+        assert r.status_code == 409 and r.json()["detail"]["code"] == "lead_in_sequence"
+    store.update_lead(lead_id, status="ready")
+    assert env.put(f"/api/outreach/leads/{lead_id}/audit", json=_audit()).status_code == 200
+
+
+def test_read_routes_have_their_own_rate_limiters():
+    import inspect
+    pairs = (("outreach_meta", "OUTREACH_META_RATE_LIMIT"), ("list_outreach_leads", "OUTREACH_LIST_RATE_LIMIT"),
+             ("get_outreach_lead", "OUTREACH_GET_RATE_LIMIT"), ("get_outreach_lead_pdf", "OUTREACH_PDF_RATE_LIMIT"))
+    assert len({id(getattr(app_module, name)) for _, name in pairs}) == 4
+    for fn, name in pairs:
+        assert f"Depends({name})" in inspect.getsource(getattr(app_module, fn))
 
 
 # ---------------------------------------------------------------- auth

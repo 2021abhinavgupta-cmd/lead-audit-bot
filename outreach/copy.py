@@ -104,7 +104,7 @@ _NOT_A_NAME = {
     "customer", "care", "reception", "enquiries", "enquiry", "accounts", "bookings", "booking", "hr",
     "careers", "billing", "orders", "help", "desk", "frontdesk",
 }
-_LEGAL_SUFFIX = (r"(?:pvt\.?\s*ltd\.?|private\s+limited|ltd\.?\s*co\.?|pvt\.?|ltd\.?|limited|llp"
+_LEGAL_SUFFIX = (r"(?:pvt\.?\s*ltd\.?|private\s+limited|private\s+ltd\.?|ltd\.?\s*co\.?|pvt\.?|ltd\.?|limited|llp"
                  r"|l\.l\.c\.?|llc\.?|inc\.?|fz[\s\-]?llc\.?|fz[\s\-]?co|fzc|fze|dmcc|plc)")
 _LEGAL_SUFFIX_RE = re.compile(rf"[\s,]+{_LEGAL_SUFFIX}$", re.I)
 # A company written as nothing but legal words ("Pvt Ltd") is kept as written.

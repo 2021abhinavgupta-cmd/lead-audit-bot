@@ -130,6 +130,8 @@ def test_subject_is_brand_comma_one_thing_i_noticed():
     ("Pvt Ltd", "Pvt Ltd"),
     ("Pvt. Ltd.", "Pvt. Ltd."),
     ("Private Limited", "Private Limited"),
+    ("Bloom Private Ltd", "Bloom"),
+    ("Bloom Private Ltd.", "Bloom"),
 ])
 def test_brand_drops_a_legal_suffix(company, brand):
     assert oc.brand_name(_lead(company=company)) == brand
@@ -425,7 +427,7 @@ def test_day4_label_ending_in_a_question_or_exclamation_mark_gets_no_extra_full_
     assert "?." not in body and "!." not in body
 
 
-def test_day4_bare_label_with_a_question_mark_keeps_it(monkeypatch):
+def test_day4_bare_label_with_a_question_mark_keeps_it():
     findings = [_finding("high", "Where do people buy?", _long("a", 60)),
                 _finding("medium", "Why so quiet!", _long("b", 60)),
                 _finding("low", "Old highlights", _long("c", 60))]

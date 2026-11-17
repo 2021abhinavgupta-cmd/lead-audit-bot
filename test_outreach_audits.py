@@ -483,10 +483,10 @@ def test_editing_audit_unqueues_lead(env):
     assert lead["subject_1"] is None and lead["body_1"] is None
     assert lead["pdf_path"] is None and lead["pdf_sha256"] is None
     assert lead["batch_id"] is None and lead["queued_at"] is None
-    # a lead already in its sequence is left alone
+    # a lead already in its sequence is left alone: its audit is locked (Task 7 review)
     store.update_lead(lead_id, status="sent_1", subject_1="s", body_1="b", batch_id=7)
     r = _client().put(f"/api/outreach/leads/{lead_id}/audit", json=_payload())
-    assert r.status_code == 200 and r.json()["unqueued"] is False
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "lead_in_sequence"
     lead = store.get_lead(lead_id)
     assert lead["status"] == "sent_1" and lead["body_1"] == "b" and lead["batch_id"] == 7
 
