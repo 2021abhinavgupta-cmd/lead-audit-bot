@@ -353,6 +353,21 @@ MCA_COMPANY_MASTER_RESOURCE_ID = os.getenv("MCA_COMPANY_MASTER_RESOURCE_ID", "")
 # loading in under 2s." Left unset, the original generic line is used.
 SOCIAL_PROOF_LINE = os.getenv("SOCIAL_PROOF_LINE", "")
 
+# === Outreach copy (outreach/copy.py, owner decisions D1 and D2) ===
+# One real, checkable client result, placed word for word before the day 1
+# ask. Empty (the default) means no proof line at all: no result or benchmark
+# claim goes out until the owner supplies a real one (D1). SOCIAL_PROOF_LINE
+# above is never used in outreach copy. The line still has to pass the copy
+# rules (no dashes, no "3x", no pricing words) and the 100 word limit.
+OUTREACH_PROOF_LINE = (os.getenv("OUTREACH_PROOF_LINE") or "").strip()
+# The name every outreach email is signed with. No agency name (no MMGA intro).
+OUTREACH_SIGN_OFF = (os.getenv("OUTREACH_SIGN_OFF") or "Kshitij").strip()
+# Attach the long client facing Instagram audit PDF to the day 4 follow-up
+# (D2). The follow-up body carries the numbered findings either way, so it
+# reads on its own when this is off.
+OUTREACH_FOLLOWUP_ATTACH_PDF = os.getenv("OUTREACH_FOLLOWUP_ATTACH_PDF", "true").strip().lower() not in (
+    "false", "0", "no")
+
 # Probe a guessed contact address against its mail server before trusting it
 # (enrichment/decision_maker.py). When a name comes from LinkedIn but no
 # published address does, the tool builds "first.last@domain" and flags it
