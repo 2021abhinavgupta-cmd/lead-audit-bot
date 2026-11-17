@@ -74,6 +74,7 @@ def create_batch(filename: str, leads: list[dict]) -> int:
 
 
 def list_batches() -> list[dict]:
+    """Batches newest first; status_counts leave out archived (off target) leads (D3)."""
     conn = _connect()
     try:
         batches = [dict(r) for r in conn.execute("SELECT * FROM import_batches ORDER BY id DESC")]
@@ -81,7 +82,8 @@ def list_batches() -> list[dict]:
             batch["status_counts"] = {
                 r["status"]: r["n"]
                 for r in conn.execute(
-                    "SELECT status, COUNT(*) AS n FROM import_leads WHERE batch_id = ? GROUP BY status",
+                    "SELECT status, COUNT(*) AS n FROM import_leads WHERE batch_id = ? AND archived_at IS NULL "
+                    "GROUP BY status",
                     (batch["id"],),
                 )
             }
@@ -181,6 +183,7 @@ def lead_ids_in_batch(batch_id: int, lead_ids: list[int], statuses: tuple | None
 
 
 def facets(batch_id: int) -> dict:
+    """Filter counts for a batch, archived (off target) leads left out like list_leads."""
     out = {}
     conn = _connect()
     try:
@@ -191,7 +194,7 @@ def facets(batch_id: int) -> dict:
         ):
             rows = conn.execute(
                 f"SELECT {column} AS v, COUNT(*) AS n FROM import_leads "
-                f"WHERE batch_id = ? AND {column} IS NOT NULL AND {column} != '' "
+                f"WHERE batch_id = ? AND archived_at IS NULL AND {column} IS NOT NULL AND {column} != '' "
                 f"GROUP BY {column} ORDER BY n DESC, v",
                 (batch_id,),
             )
@@ -264,6 +267,20 @@ def unarchive_lead(lead_id: int) -> bool:
         ).rowcount > 0
         conn.commit()
         return changed
+    finally:
+        conn.close()
+
+
+def unarchived_targeting_rows() -> list[dict]:
+    """id, person_name, organization, industry and status of every import lead
+    that is not archived, by id: what the off target preview reads."""
+    conn = _connect()
+    try:
+        rows = conn.execute(
+            "SELECT id, person_name, organization, industry, status FROM import_leads "
+            "WHERE archived_at IS NULL ORDER BY id"
+        ).fetchall()
+        return [dict(r) for r in rows]
     finally:
         conn.close()
 

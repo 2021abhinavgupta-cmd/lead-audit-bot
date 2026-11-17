@@ -1,0 +1,568 @@
+"""Outreach lead API (Task 7): add from Social / Full Audit / Import, edit,
+archive off target (preview, then confirm), and the queue step that renders
+the day 1 copy and builds the client PDF from the manual audit (D5)."""
+import hashlib
+import json
+import os
+import sqlite3
+from datetime import date, timedelta
+
+import pytest
+
+import app as app_module
+from import_test_support import client_with_key, make_outreach_ready, seed_lead, use_temp_db
+from outreach import audits, service, store
+from reporting import report as reporting_report
+from storage import db, import_store
+
+TODAY = date.today()
+LAST_POST = TODAY - timedelta(days=35)
+REPLY_TO = "kshitij@outreach-mmga.example"
+FAKE_PDF = b"%PDF-1.4 fake"
+
+
+@pytest.fixture
+def env(monkeypatch, tmp_path):
+    use_temp_db(monkeypatch, tmp_path)
+    monkeypatch.setattr(service, "PDF_DIR", str(tmp_path / "outreach_pdfs"))
+    monkeypatch.setattr(audits, "SHOTS_DIR", str(tmp_path / "outreach_shots"))
+    make_outreach_ready(monkeypatch, REPLY_TO)
+    rendered = []
+
+    async def fake_render(html, margin_mm=0):
+        rendered.append({"html": html, "margin_mm": margin_mm})
+        return FAKE_PDF
+
+    monkeypatch.setattr(reporting_report, "render_pdf", fake_render)
+    client = client_with_key(monkeypatch)
+    client.rendered = rendered
+    return client
+
+
+def _snapshot(followers=12000, posts=9):
+    return {
+        "platform": "instagram",
+        "profile": {"platform": "instagram", "handle": "glowco", "analyzed": True, "activity_known": True,
+                    "followers": followers, "following": 300, "posts_count": 480,
+                    "posts_last_30_days": posts},
+        "issues": [{"severity": "medium", "label": "Thin or empty bio", "detail": "The bio has one line."}],
+        "lead_score": {"score": 70, "label": "strong", "reasons": ["Posts often"]},
+        "outreach": {"subject": "an old AI email", "body": "never stored"},
+    }
+
+
+def _payload(**over) -> dict:
+    p = {
+        "company": "Glow Co", "contact_name": "Asha Rao", "email": "founder@glowco.in",
+        "instagram_handle": "@GlowCo", "website": "glowco.in", "industry": "d2c_ecommerce",
+        "geography": "india", "revenue_band": "under_5cr", "sells_d2c": True, "brand_visible": True,
+        "source": "social", "auto_snapshot": _snapshot(),
+    }
+    p.update(over)
+    return p
+
+
+def _audit(**over) -> dict:
+    a = {
+        "auditor": "Claude",
+        "audited_on": TODAY.isoformat(),
+        "brand_observation": "The bio link still opens the Diwali gift page, and the contact line is cut off.",
+        "stat_choice": "last_post",
+        "numbers": {
+            "followers": 12400, "following": 310, "posts_count": 486, "posts_last_30_days": 2,
+            "median_likes": 85, "median_comments": 4, "last_post_date": LAST_POST.isoformat(),
+            "other": [{"label": "story highlights seen", "value": "777"}],
+        },
+        "findings": [
+            {"severity": "high", "label": "Bio link opens an old gift page",
+             "detail": "Tapping the link in the bio lands on last season's gift page.",
+             "why": "People who tap the link want the current range and find an old offer instead.",
+             "fix": "Point the link at the current collection page."},
+            {"severity": "medium", "label": "Contact line is cut off",
+             "detail": "The phone line in the bio stops halfway.",
+             "why": "", "fix": ""},
+            {"severity": "low", "label": "Another account's reel in the grid",
+             "detail": "A reel from a different account sits in the main grid.",
+             "why": "Visitors may not know whose page they are on.",
+             "fix": "Remove it from the grid or pin your own reels above it."},
+        ],
+    }
+    a.update(over)
+    return a
+
+
+def _create(client, **over) -> dict:
+    r = client.post("/api/outreach/leads", json=_payload(**over))
+    assert r.status_code == 200, r.text
+    return r.json()["lead"]
+
+
+def _save_audit(client, lead_id, **over):
+    r = client.put(f"/api/outreach/leads/{lead_id}/audit", json=_audit(**over))
+    assert r.status_code == 200, r.text
+
+
+def _queueable(client, **over) -> int:
+    lead = _create(client, **over)
+    _save_audit(client, lead["id"])
+    return lead["id"]
+
+
+def _rows(table: str) -> int:
+    conn = sqlite3.connect(db.DB_PATH)
+    try:
+        return conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------- create
+
+def test_create_from_social_payload_scores_and_sets_status(env):
+    lead = _create(env)
+    assert lead["status"] == "ready"
+    assert lead["instagram_handle"] == "glowco" and lead["email"] == "founder@glowco.in"
+    assert lead["score"] == 5 and lead["score_json"]["criteria"]["followers_in_range"] is True
+    assert lead["source"] == "social"
+    stored = store.get_lead(lead["id"])
+    snap = stored["auto_snapshot_json"]
+    assert snap["profile"]["followers"] == 12000 and snap["issues"][0]["label"] == "Thin or empty bio"
+    assert "outreach" not in snap  # the old AI email is never kept
+    auto = audits.get_audits(lead["id"])["auto"]
+    assert auto is not None and auto["findings"][0]["label"] == "Thin or empty bio"
+
+
+def test_create_takes_the_handle_from_the_snapshot_and_full_audit_source(env):
+    lead = _create(env, instagram_handle="", source="full_audit")
+    assert lead["instagram_handle"] == "glowco" and lead["source"] == "full_audit"
+
+
+def test_create_without_handle_is_needs_research_and_cannot_queue(env):
+    lead = _create(env, instagram_handle="", auto_snapshot=None)
+    assert lead["status"] == "needs_research" and lead["score"] == 0
+    r = env.post(f"/api/outreach/leads/{lead['id']}/queue")
+    assert r.status_code == 409
+    blockers = " ".join(r.json()["detail"]["blockers"])
+    assert "Instagram handle" in blockers
+    assert store.get_lead(lead["id"])["status"] == "needs_research"
+
+
+def test_duplicate_email_or_handle_409(env):
+    first = _create(env)
+    r = env.post("/api/outreach/leads", json=_payload(instagram_handle="otherbrand"))
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "duplicate"
+    assert r.json()["detail"]["lead_id"] == first["id"]
+    r = env.post("/api/outreach/leads", json=_payload(email="someone@else.in",
+                                                      instagram_handle="instagram.com/GlowCo"))
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "duplicate"
+    # an archived lead does not block a new one
+    store.archive(first["id"], "other_off_target")
+    assert env.post("/api/outreach/leads", json=_payload()).status_code == 200
+
+
+def test_create_rejects_unknown_fields_and_values(env):
+    assert env.post("/api/outreach/leads", json=_payload(geography="mars")).status_code == 422
+    assert env.post("/api/outreach/leads", json=_payload(colour="red")).status_code == 422
+    assert env.post("/api/outreach/leads", json=_payload(status="queued")).status_code == 422
+
+
+def test_create_from_import_maps_geography_and_skips_archived_and_suppressed(env):
+    india = seed_lead(email="a@brand.in", organization="Brand A", country="india", industry="cosmetics")
+    uae = seed_lead(email="b@brand.ae", organization="Brand B", country="united arab emirates")
+    archived = seed_lead(email="c@brand.in", organization="Brand C", country="india")
+    import_store.archive_lead(archived, "agriculture")
+    suppressed = seed_lead(email="d@brand.in", organization="Brand D", country="india")
+    db.add_suppression("d@brand.in")
+
+    r = env.post("/api/outreach/leads/from-import", json={"import_lead_ids": [india, uae, archived, suppressed, 999]})
+    assert r.status_code == 200, r.text
+    out = r.json()
+    created = {c["email"]: c for c in out["created"]}
+    assert set(created) == {"a@brand.in", "b@brand.ae"}
+    assert created["a@brand.in"]["geography"] == "india" and created["b@brand.ae"]["geography"] == "uae"
+    assert created["a@brand.in"]["status"] == "needs_research"
+    assert created["a@brand.in"]["company"] == "Brand A" and created["a@brand.in"]["source"] == "import"
+    assert created["a@brand.in"]["source_ref"] == str(india)
+    assert created["a@brand.in"]["contact_name"] == "Jane Doe"
+    skipped = {s["id"]: s["reason"] for s in out["skipped"]}
+    assert skipped == {archived: "archived", suppressed: "suppressed", 999: "not_found"}
+    # a second send of the same lead is a duplicate, not a second row
+    again = env.post("/api/outreach/leads/from-import", json={"import_lead_ids": [india]}).json()
+    assert again["created"] == [] and again["skipped"] == [{"id": india, "reason": "duplicate"}]
+
+
+# ---------------------------------------------------------------- list, get, meta
+
+def test_list_get_and_meta(env):
+    lead = _create(env)
+    other = _create(env, email="x@y.in", instagram_handle="ybrand", geography="uae")
+    store.archive(other["id"], "it_services")
+    listed = env.get("/api/outreach/leads").json()["leads"]
+    assert [l["id"] for l in listed] == [lead["id"]]
+    assert "auto_snapshot_json" not in listed[0]
+    both = env.get("/api/outreach/leads?include_archived=true").json()["leads"]
+    assert {l["id"] for l in both} == {lead["id"], other["id"]}
+    assert env.get("/api/outreach/leads?geography=uae").json()["leads"] == []
+    got = env.get(f"/api/outreach/leads/{lead['id']}").json()
+    assert got["lead"]["id"] == lead["id"] and isinstance(got["blockers"], list)
+    assert env.get("/api/outreach/leads/9999").status_code == 404
+    meta = env.get("/api/outreach/meta").json()
+    assert "d2c_ecommerce" in meta["industries"] and "uk_sg" in meta["geographies"]
+    assert "over_50cr" in meta["revenue_bands"] and "agriculture" in meta["archive_reasons"]
+    assert "needs_research" in meta["statuses"]
+
+
+# ---------------------------------------------------------------- queue gates
+
+def _set(lead_id, **fields):
+    store.update_lead(lead_id, **fields)
+
+
+def _blockers(client, lead_id) -> str:
+    r = client.post(f"/api/outreach/leads/{lead_id}/queue")
+    assert r.status_code == 409, r.text
+    assert store.get_lead(lead_id)["status"] != "queued"
+    return " | ".join(r.json()["detail"]["blockers"])
+
+
+def _raw_audit(lead_id, **over):
+    """Write a manual audit row directly (shapes the API would refuse)."""
+    a = _audit()
+    a.update(over)
+    conn = sqlite3.connect(db.DB_PATH)
+    try:
+        audits._upsert(conn, lead_id, "manual", a, auditor="Claude")
+        conn.commit()
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("case,expected", [
+    ("archived", "archived"),
+    ("no_handle", "Instagram handle"),
+    ("bad_industry", "approved list"),
+    ("geography_other", "Other"),
+    ("over_50cr", "50 Cr"),
+    ("score_3", "score is 3"),
+    ("no_manual_audit", "manual audit"),
+    ("empty_observation", "brand observation"),
+    ("two_findings", "at least 3 findings"),
+    ("suppressed", "suppression list"),
+    ("no_email", "email address"),
+])
+def test_queue_blocked_reasons(env, case, expected):
+    lead = _create(env)
+    lead_id = lead["id"]
+    if case != "no_manual_audit":
+        _save_audit(env, lead_id)
+    if case == "archived":
+        store.archive(lead_id, "b2b_manufacturer")
+    elif case == "no_handle":
+        r = env.patch(f"/api/outreach/leads/{lead_id}", json={"instagram_handle": ""})
+        assert r.status_code == 200, r.text
+    elif case == "bad_industry":
+        _set(lead_id, industry="Information Technology & Services")
+    elif case == "geography_other":
+        _set(lead_id, geography="other")
+    elif case == "over_50cr":
+        _set(lead_id, revenue_band="over_50cr")
+    elif case == "score_3":
+        _set(lead_id, brand_visible=False, sells_d2c=True)
+        # followers in range + has instagram + sells d2c = 3 (posts 2 in the audit)
+    elif case == "empty_observation":
+        _raw_audit(lead_id, brand_observation="")
+    elif case == "two_findings":
+        _raw_audit(lead_id, findings=_audit()["findings"][:2])
+    elif case == "suppressed":
+        db.add_suppression("founder@glowco.in")
+    elif case == "no_email":
+        _set(lead_id, email=None)
+    assert expected in _blockers(env, lead_id)
+    assert env.rendered == []  # no PDF is built for a blocked lead
+
+
+def test_an_old_audit_blocks_the_queue(env, monkeypatch):
+    lead_id = _create(env)["id"]
+    _save_audit(env, lead_id, audited_on=(TODAY - timedelta(days=15)).isoformat())
+    assert "the audit is 15 days old, re-audit before queueing" in _blockers(env, lead_id).lower()
+    monkeypatch.setattr(app_module.config, "OUTREACH_AUDIT_MAX_AGE_DAYS", 20)
+    assert env.post(f"/api/outreach/leads/{lead_id}/queue").status_code == 200
+
+
+def test_audit_age_limit_is_inclusive(env):
+    assert service.audit_age_problem({"audited_on": (TODAY - timedelta(days=14)).isoformat()}, TODAY) is None
+    assert "15 days old" in service.audit_age_problem(
+        {"audited_on": (TODAY - timedelta(days=15)).isoformat()}, TODAY)
+
+
+def test_missing_variables_use_their_own_code(env):
+    lead_id = _queueable(env)
+    _raw_audit(lead_id, brand_observation="", numbers={})
+    r = env.post(f"/api/outreach/leads/{lead_id}/queue")
+    assert r.status_code == 409
+    detail = r.json()["detail"]
+    assert detail["code"] == "missing_variables"
+    assert "brand_observation" in detail["missing"] and "instagram_stat" in detail["missing"]
+
+
+def test_a_day4_that_cannot_fit_blocks_with_its_message(env, monkeypatch):
+    lead_id = _queueable(env)
+    from outreach import copy as outreach_copy
+
+    def too_long(*a, **k):
+        raise ValueError("the day 4 breakdown is 140 words, at most 100; shorten the finding labels")
+
+    monkeypatch.setattr(outreach_copy, "render_day4", too_long)
+    assert "shorten the finding labels" in _blockers(env, lead_id)
+
+
+def test_copy_rule_problems_block_the_queue(env, monkeypatch):
+    lead_id = _queueable(env)
+    from outreach import copy as outreach_copy
+    real = outreach_copy.render_day1
+
+    def with_a_bad_number(lead, audit, today):
+        subject, body, variant = real(lead, audit, today)
+        return subject, body.replace("Hi Asha,", "Hi Asha, 9999 brands asked me."), variant
+
+    monkeypatch.setattr(outreach_copy, "render_day1", with_a_bad_number)
+    assert "9999" in _blockers(env, lead_id)
+
+
+# ---------------------------------------------------------------- queue
+
+def test_queue_renders_copy_and_builds_pdf(env):
+    lead_id = _queueable(env)
+    r = env.post(f"/api/outreach/leads/{lead_id}/queue")
+    assert r.status_code == 200, r.text
+    lead = store.get_lead(lead_id)
+    assert lead["status"] == "queued" and lead["queued_at"]
+    assert lead["subject_1"] == "Glow Co, one thing I noticed"
+    assert "@glowco" in lead["body_1"] and lead["variant_1"] == "outreach-d1-india"
+    assert len(lead["body_1"].split()) <= 100
+    sha = hashlib.sha256(FAKE_PDF).hexdigest()
+    assert lead["pdf_sha256"] == sha
+    assert os.path.basename(lead["pdf_path"]) == f"{lead_id}-{sha[:12]}.pdf"
+    with open(lead["pdf_path"], "rb") as fh:
+        assert hashlib.sha256(fh.read()).hexdigest() == sha
+    assert os.path.dirname(os.path.realpath(lead["pdf_path"])) == os.path.realpath(service.PDF_DIR)
+
+    assert len(env.rendered) == 1
+    html = env.rendered[0]["html"]
+    assert env.rendered[0]["margin_mm"] == 0
+    assert "People who tap the link want the current range" in html  # the manual why
+    assert "Point the link at the current collection page." in html  # the manual fix
+    assert REPLY_TO in html
+    assert "@mmga.agency" not in html
+    assert "777" not in html and "story highlights seen" not in html  # numbers.other never rendered
+    assert "Thin or empty bio" not in html  # the auto snapshot's issues are not the client audit
+
+    pdf = env.get(f"/api/outreach/leads/{lead_id}/pdf")
+    assert pdf.status_code == 200 and pdf.content == FAKE_PDF
+    assert pdf.headers["content-type"] == "application/pdf"
+
+
+def test_queue_without_an_outreach_mailbox_is_blocked(env, monkeypatch):
+    lead_id = _queueable(env)
+    monkeypatch.setattr(app_module.config, "OUTREACH_FROM_EMAIL", "", raising=False)
+    assert "outreach mailbox" in _blockers(env, lead_id)
+
+
+def test_a_failed_pdf_leaves_the_lead_ready(env, monkeypatch):
+    lead_id = _queueable(env)
+
+    async def broken(html, margin_mm=0):
+        raise RuntimeError("chromium crashed")
+
+    monkeypatch.setattr(reporting_report, "render_pdf", broken)
+    r = env.post(f"/api/outreach/leads/{lead_id}/queue")
+    assert r.status_code == 500 and r.json()["detail"]["code"] == "pdf_failed"
+    lead = store.get_lead(lead_id)
+    assert lead["status"] == "ready" and not lead["pdf_path"] and not lead["subject_1"]
+
+
+def test_an_audit_saved_while_the_pdf_renders_is_not_queued_stale(env, monkeypatch):
+    lead_id = _queueable(env)
+
+    async def edit_meanwhile(html, margin_mm=0):
+        _raw_audit(lead_id, brand_observation="A different observation about the grid.")
+        conn = sqlite3.connect(db.DB_PATH)
+        conn.execute("UPDATE outreach_audits SET updated_at = '2999-01-01 00:00:00' WHERE lead_id = ?", (lead_id,))
+        conn.commit()
+        conn.close()
+        return FAKE_PDF
+
+    monkeypatch.setattr(reporting_report, "render_pdf", edit_meanwhile)
+    r = env.post(f"/api/outreach/leads/{lead_id}/queue")
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "lead_changed"
+    assert store.get_lead(lead_id)["status"] == "ready"
+    assert not os.path.isdir(service.PDF_DIR) or not os.listdir(service.PDF_DIR)
+
+
+def test_patch_on_queued_lead_unqueues_and_removes_rendered_copy(env):
+    lead_id = _queueable(env)
+    assert env.post(f"/api/outreach/leads/{lead_id}/queue").status_code == 200
+    pdf_path = store.get_lead(lead_id)["pdf_path"]
+    r = env.patch(f"/api/outreach/leads/{lead_id}", json={"contact_name": "Meera"})
+    assert r.status_code == 200, r.text
+    assert r.json()["unqueued"] is True
+    lead = store.get_lead(lead_id)
+    assert lead["status"] == "ready" and lead["contact_name"] == "Meera"
+    for name in ("subject_1", "body_1", "variant_1", "pdf_path", "pdf_sha256", "queued_at"):
+        assert not lead[name], name
+    assert not os.path.exists(pdf_path)
+
+
+def test_patch_recomputes_status_and_score_when_the_handle_changes(env):
+    lead = _create(env, instagram_handle="", auto_snapshot=None)
+    assert lead["status"] == "needs_research"
+    r = env.patch(f"/api/outreach/leads/{lead['id']}", json={"instagram_handle": "https://instagram.com/GlowCo/"})
+    assert r.status_code == 200, r.text
+    got = r.json()["lead"]
+    assert got["status"] == "ready" and got["instagram_handle"] == "glowco"
+    r = env.patch(f"/api/outreach/leads/{lead['id']}", json={"instagram_handle": ""})
+    assert r.json()["lead"]["status"] == "needs_research" and r.json()["lead"]["score"] == 0
+
+
+def test_patch_rejects_status_and_duplicates_and_locked_leads(env):
+    a = _create(env)
+    b = _create(env, email="other@brand.in", instagram_handle="otherbrand")
+    assert env.patch(f"/api/outreach/leads/{a['id']}", json={"status": "queued"}).status_code == 422
+    r = env.patch(f"/api/outreach/leads/{b['id']}", json={"email": "FOUNDER@glowco.in"})
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "duplicate"
+    store.update_lead(a["id"], status="sent_1")
+    r = env.patch(f"/api/outreach/leads/{a['id']}", json={"email": "new@glowco.in"})
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "lead_in_sequence"
+
+
+def test_unqueue_and_archive_a_queued_lead(env):
+    lead_id = _queueable(env)
+    assert env.post(f"/api/outreach/leads/{lead_id}/unqueue").status_code == 409  # not queued yet
+    assert env.post(f"/api/outreach/leads/{lead_id}/queue").status_code == 200
+    r = env.post(f"/api/outreach/leads/{lead_id}/unqueue")
+    assert r.status_code == 200 and r.json()["lead"]["status"] == "ready"
+    assert not store.get_lead(lead_id)["subject_1"]
+    assert env.post(f"/api/outreach/leads/{lead_id}/queue").status_code == 200
+    r = env.post(f"/api/outreach/leads/{lead_id}/archive", json={"reason": "other_off_target"})
+    assert r.status_code == 200
+    lead = store.get_lead(lead_id)
+    assert lead["archived_reason"] == "other_off_target" and lead["status"] == "ready"
+    assert not lead["pdf_path"]
+    assert env.post(f"/api/outreach/leads/{lead_id}/archive", json={"reason": "nope"}).status_code == 422
+    r = env.post(f"/api/outreach/leads/{lead_id}/unarchive")
+    assert r.status_code == 200 and store.get_lead(lead_id)["archived_at"] is None
+
+
+# ---------------------------------------------------------------- archive off target
+
+def test_off_target_preview_then_confirm_archives_and_nothing_is_deleted(env):
+    agri = seed_lead(email="a@farm.in", organization="Green Seeds Pvt Ltd", industry="Farming", country="india")
+    it = seed_lead(email="b@soft.in", organization="Acme Infotech", industry="Information Technology & Services",
+                   country="india")
+    consumer = seed_lead(email="c@glow.in", organization="Glow Beauty", industry="Cosmetics", country="india")
+    mfg = _create(env, email="ops@steel.in", instagram_handle="steelco", company="Shree Steel Industries",
+                  industry="Steel manufacturing")
+    keep = _create(env)
+    before = {t: _rows(t) for t in ("import_leads", "outreach_leads", "outreach_audits")}
+
+    r = env.post("/api/outreach/archive-off-target", json={"dry_run": True})
+    assert r.status_code == 200, r.text
+    preview = r.json()
+    imp = {i["id"]: i for i in preview["import"]}
+    out = {i["id"]: i for i in preview["outreach"]}
+    assert set(imp) == {agri, it} and set(out) == {mfg["id"]}
+    assert imp[agri]["reason"] == "agriculture" and imp[agri]["matched"]
+    assert imp[it]["reason"] == "it_services" and imp[it]["name"] == "Acme Infotech"
+    assert out[mfg["id"]]["reason"] == "b2b_manufacturer" and out[mfg["id"]]["matched"]
+    # the preview archives nothing
+    assert import_store.get_lead(agri)["archived_at"] is None
+    assert store.get_lead(mfg["id"])["archived_at"] is None
+
+    # the user confirms only some of them
+    r = env.post("/api/outreach/archive-off-target", json={"dry_run": False, "items": [
+        {"kind": "import", "id": agri, "reason": "agriculture"},
+        {"kind": "outreach", "id": mfg["id"], "reason": "b2b_manufacturer"},
+        {"kind": "import", "id": 99999, "reason": "agriculture"},
+    ]})
+    assert r.status_code == 200, r.text
+    result = r.json()
+    assert {(a["kind"], a["id"]) for a in result["archived"]} == {("import", agri), ("outreach", mfg["id"])}
+    assert result["skipped"] == [{"kind": "import", "id": 99999, "reason": "not_found"}]
+    assert import_store.get_lead(agri)["archived_reason"] == "agriculture"
+    assert import_store.get_lead(it)["archived_at"] is None  # not confirmed, not archived
+    assert import_store.get_lead(consumer)["archived_at"] is None
+    assert store.get_lead(mfg["id"])["archived_reason"] == "b2b_manufacturer"
+    assert store.get_lead(keep["id"])["archived_at"] is None
+    assert {t: _rows(t) for t in before} == before  # nothing deleted
+
+    again = env.post("/api/outreach/archive-off-target", json={"dry_run": True}).json()
+    assert {i["id"] for i in again["import"]} == {it} and again["outreach"] == []
+
+
+def test_archive_confirm_needs_items_and_valid_reasons(env):
+    lead = seed_lead(email="a@farm.in", organization="Green Seeds", industry="Farming", country="india")
+    r = env.post("/api/outreach/archive-off-target", json={"dry_run": False, "items": []})
+    assert r.status_code == 422
+    r = env.post("/api/outreach/archive-off-target", json={"dry_run": False, "items": [
+        {"kind": "import", "id": lead, "reason": "not_a_reason"}]})
+    assert r.status_code == 422
+    assert import_store.get_lead(lead)["archived_at"] is None
+
+
+def test_import_facets_and_batch_counts_exclude_archived(env):
+    a = seed_lead(email="a@x.in", industry="Farming")
+    import_store.archive_lead(a, "agriculture")
+    seed_lead(email="b@x.in", industry="Cosmetics")
+    batch_id = import_store.get_lead(a)["batch_id"]
+    assert "Farming" not in import_store.facets(batch_id)["industry"]
+    batches = {b["id"]: b for b in import_store.list_batches()}
+    assert sum(batches[batch_id]["status_counts"].values()) == 0
+
+
+# ---------------------------------------------------------------- import send
+
+def test_archived_import_lead_cannot_be_sent(env, monkeypatch):
+    class _Sender:
+        calls = []
+
+        def send_email(self, *a, **k):
+            self.calls.append(a)
+            return "<x@y>"
+
+    sender = _Sender()
+    monkeypatch.setattr(app_module, "ses", sender)
+    monkeypatch.setattr(app_module.config, "MAILING_ADDRESS", "1 Example Road, Mumbai")
+    lead_id = seed_lead(status="approved", subject="Stored subject", body="Stored body")
+    import_store.archive_lead(lead_id, "b2b_manufacturer")
+    r = env.post("/api/send", json={
+        "email": "jane@acme.com", "subject": "s", "body": "b", "company": "Acme Bank",
+        "website": "acme.com", "import_lead_id": lead_id, "acknowledge_warnings": True,
+    })
+    assert r.status_code == 409, r.text
+    assert "archived" in r.text
+    assert sender.calls == []
+    assert import_store.get_lead(lead_id)["status"] == "approved"
+
+
+# ---------------------------------------------------------------- auth
+
+@pytest.mark.parametrize("method,path,body", [
+    ("get", "/api/outreach/leads", None),
+    ("post", "/api/outreach/leads", {}),
+    ("post", "/api/outreach/leads/from-import", {"import_lead_ids": [1]}),
+    ("get", "/api/outreach/leads/1", None),
+    ("patch", "/api/outreach/leads/1", {}),
+    ("post", "/api/outreach/leads/1/archive", {"reason": "agriculture"}),
+    ("post", "/api/outreach/leads/1/unarchive", None),
+    ("post", "/api/outreach/leads/1/queue", None),
+    ("post", "/api/outreach/leads/1/unqueue", None),
+    ("get", "/api/outreach/leads/1/pdf", None),
+    ("post", "/api/outreach/archive-off-target", {"dry_run": True}),
+    ("get", "/api/outreach/meta", None),
+])
+def test_routes_require_api_key(env, method, path, body):
+    from fastapi.testclient import TestClient
+    anon = TestClient(app_module.app, raise_server_exceptions=False)
+    kwargs = {"json": body} if body is not None else {}
+    r = getattr(anon, method)(path, **kwargs)
+    assert r.status_code == 401, (path, r.status_code)

@@ -367,6 +367,10 @@ OUTREACH_SIGN_OFF = (os.getenv("OUTREACH_SIGN_OFF") or "Kshitij").strip()
 # reads on its own when this is off.
 OUTREACH_FOLLOWUP_ATTACH_PDF = os.getenv("OUTREACH_FOLLOWUP_ATTACH_PDF", "true").strip().lower() not in (
     "false", "0", "no")
+# A manual audit older than this many days cannot be queued (or sent): the
+# profile has moved on, so the observation and the numbers may no longer be
+# true. Re-audit the lead instead.
+OUTREACH_AUDIT_MAX_AGE_DAYS = _env_int("OUTREACH_AUDIT_MAX_AGE_DAYS", 14)
 
 # Probe a guessed contact address against its mail server before trusting it
 # (enrichment/decision_maker.py). When a name comes from LinkedIn but no

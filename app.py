@@ -57,6 +57,7 @@ from importer import audit_runner
 from importer import presend_gate
 from outreach import audits as outreach_audits
 from outreach import store as outreach_store
+from outreach import service as outreach_service
 from reporting import collect as reporting_collect
 from reporting import report as reporting_report
 from reporting import social_pdf as reporting_social_pdf
@@ -3422,6 +3423,180 @@ async def get_outreach_audit_screenshot(
     media = "image/png" if path.endswith(".png") else "image/jpeg"
     return FileResponse(path, media_type=media, headers={
         "X-Content-Type-Options": "nosniff", "Cache-Control": "private, max-age=300"})
+
+
+# --- Outreach leads (Task 7) ----------------------------------------------------
+# Add from Social / Full Audit / Import, edit, archive off target (preview then
+# confirm, D3: never deleted) and queue (render the copy and build the PDF).
+# The logic is in outreach/service.py; these routes are thin. Nothing here sends.
+
+OUTREACH_READ_RATE_LIMIT = rate_limit(120, 60)
+OUTREACH_WRITE_RATE_LIMIT = rate_limit(30, 60)
+OUTREACH_QUEUE_RATE_LIMIT = rate_limit(10, 60)
+
+
+async def _outreach_call(fn, *args):
+    """Run a blocking outreach service call off the event loop and map FlowError to HTTP."""
+    try:
+        return await asyncio.to_thread(fn, *args)
+    except outreach_service.FlowError as e:
+        raise HTTPException(status_code=e.status_code, detail=e.detail)
+
+
+def _outreach_today():
+    return datetime.now(outreach_audits.IST).date()
+
+
+def _outreach_summary(lead: dict) -> dict:
+    """A lead for the list: without the (large) automatic snapshot."""
+    return {k: v for k, v in lead.items() if k != "auto_snapshot_json"}
+
+
+class OutreachFromImportIn(BaseModel):
+    import_lead_ids: list[StrictInt] = Field(min_length=1, max_length=500)
+
+
+class OutreachArchiveIn(BaseModel):
+    reason: str = Field(min_length=1, max_length=40)
+
+
+class OutreachArchiveOffTargetIn(BaseModel):
+    dry_run: bool = True
+    items: list[dict] = Field(default_factory=list, max_length=5000)
+
+
+@app.get("/api/outreach/meta")
+async def outreach_meta(
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(OUTREACH_READ_RATE_LIMIT),
+):
+    return outreach_service.meta()
+
+
+@app.get("/api/outreach/leads")
+async def list_outreach_leads(
+    status: str | None = None,
+    geography: str | None = None,
+    include_archived: bool = False,
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(OUTREACH_READ_RATE_LIMIT),
+):
+    rows = await asyncio.to_thread(outreach_store.list_leads, status=status or None,
+                                   geography=geography or None, include_archived=include_archived)
+    return {"leads": [_outreach_summary(r) for r in rows]}
+
+
+@app.post("/api/outreach/leads")
+async def create_outreach_lead(
+    payload: dict = Body(...),
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(OUTREACH_WRITE_RATE_LIMIT),
+):
+    """Add a lead (the Social / Full Audit "Add to outreach" button, or by hand)."""
+    return {"lead": await _outreach_call(outreach_service.create_from_payload, payload)}
+
+
+@app.post("/api/outreach/leads/from-import")
+async def create_outreach_leads_from_import(
+    req: OutreachFromImportIn,
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(OUTREACH_WRITE_RATE_LIMIT),
+):
+    return await _outreach_call(outreach_service.create_from_import, req.import_lead_ids)
+
+
+@app.get("/api/outreach/leads/{lead_id}")
+async def get_outreach_lead(
+    lead_id: int = Path(ge=1),
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(OUTREACH_READ_RATE_LIMIT),
+):
+    """The lead and every reason it cannot be queued today (empty = it can)."""
+    lead = await _outreach_lead_or_404(lead_id)
+    blockers = await _outreach_call(outreach_service.queue_blockers, lead_id, _outreach_today())
+    return {"lead": lead, "blockers": blockers}
+
+
+@app.patch("/api/outreach/leads/{lead_id}")
+async def patch_outreach_lead(
+    payload: dict = Body(...),
+    lead_id: int = Path(ge=1),
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(OUTREACH_WRITE_RATE_LIMIT),
+):
+    """Edit a lead. A queued lead goes back to ready (rendered copy and PDF cleared)."""
+    return await _outreach_call(outreach_service.update_fields, lead_id, payload)
+
+
+@app.post("/api/outreach/leads/{lead_id}/archive")
+async def archive_outreach_lead(
+    req: OutreachArchiveIn,
+    lead_id: int = Path(ge=1),
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(OUTREACH_WRITE_RATE_LIMIT),
+):
+    return {"lead": await _outreach_call(outreach_service.archive, lead_id, req.reason)}
+
+
+@app.post("/api/outreach/leads/{lead_id}/unarchive")
+async def unarchive_outreach_lead(
+    lead_id: int = Path(ge=1),
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(OUTREACH_WRITE_RATE_LIMIT),
+):
+    return {"lead": await _outreach_call(outreach_service.unarchive, lead_id)}
+
+
+@app.post("/api/outreach/leads/{lead_id}/queue")
+async def queue_outreach_lead(
+    lead_id: int = Path(ge=1),
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(OUTREACH_QUEUE_RATE_LIMIT),
+):
+    """Run every gate, render the day 1 copy, build and store the client PDF,
+    set the lead queued. 409 with the list of blockers when it cannot be."""
+    try:
+        lead = await outreach_service.queue(lead_id, _outreach_today())
+    except outreach_service.FlowError as e:
+        raise HTTPException(status_code=e.status_code, detail=e.detail)
+    return {"lead": lead}
+
+
+@app.post("/api/outreach/leads/{lead_id}/unqueue")
+async def unqueue_outreach_lead(
+    lead_id: int = Path(ge=1),
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(OUTREACH_WRITE_RATE_LIMIT),
+):
+    return {"lead": await _outreach_call(outreach_service.unqueue, lead_id)}
+
+
+@app.get("/api/outreach/leads/{lead_id}/pdf")
+async def get_outreach_lead_pdf(
+    lead_id: int = Path(ge=1),
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(OUTREACH_READ_RATE_LIMIT),
+):
+    path = await asyncio.to_thread(outreach_service.pdf_file, lead_id)
+    if not path:
+        raise HTTPException(status_code=404, detail={
+            "message": "No stored audit PDF for this lead (queue it to build one).", "code": "pdf_not_found"})
+    return FileResponse(path, media_type="application/pdf", headers={
+        "X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-store"})
+
+
+@app.post("/api/outreach/archive-off-target")
+async def archive_off_target(
+    req: OutreachArchiveOffTargetIn,
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(OUTREACH_WRITE_RATE_LIMIT),
+):
+    """dry_run true: the import and outreach leads that look off target (with
+    the matched words); nothing is archived. dry_run false: archive exactly
+    the confirmed items ({kind, id, reason}). Nothing is ever deleted (D3)."""
+    if req.dry_run:
+        return await _outreach_call(outreach_service.off_target_preview)
+    return await _outreach_call(outreach_service.archive_many, req.items)
 
 
 def _is_outreach_shot_path(directory: str, path: str) -> bool:
