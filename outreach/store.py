@@ -1,0 +1,205 @@
+"""
+Persistence for outreach leads (schema v19, storage/db.py).
+
+Same conventions as storage/import_store.py: every function opens its own
+short lived connection against db.DB_PATH read at call time (so the test
+suite's temp DB monkeypatching works), rows come back as dicts with the JSON
+columns decoded in place by _decode. Nothing here deletes a lead: archiving
+sets archived_reason/archived_at and hides the row from default lists (D3).
+"""
+import json
+import sqlite3
+from datetime import datetime, timezone
+
+from outreach import leads
+from storage import db
+
+# Every column a caller may write. id, created_at and updated_at are managed here.
+_COLUMNS = (
+    "company", "contact_name", "contact_role", "email", "website", "instagram_handle",
+    "industry", "geography", "revenue_band", "sells_d2c", "brand_visible",
+    "source", "source_ref", "auto_snapshot_json", "score", "score_json",
+    "status", "archived_reason", "archived_at", "last_error",
+    "subject_1", "body_1", "variant_1", "pdf_path", "pdf_sha256", "queued_at",
+    "batch_id", "touch1_sent_at", "touch1_message_id", "touch1_history_id",
+    "touch2_due_at", "touch2_sent_at", "touch2_history_id", "replied_at", "inactive_reason",
+)
+_WRITABLE = frozenset(_COLUMNS)
+_JSON_FIELDS = {"auto_snapshot_json": dict, "score_json": dict}
+_BOOL_FIELDS = ("sells_d2c", "brand_visible")
+
+
+def now_sql() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _connect() -> sqlite3.Connection:
+    db.init_db()
+    conn = sqlite3.connect(db.DB_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _decode(row: sqlite3.Row) -> dict:
+    lead = dict(row)
+    for name, kind in _JSON_FIELDS.items():
+        try:
+            value = json.loads(lead[name]) if lead.get(name) else kind()
+        except (TypeError, ValueError):
+            value = kind()
+        lead[name] = value if isinstance(value, kind) else kind()
+    for name in _BOOL_FIELDS:
+        lead[name] = bool(lead.get(name))
+    return lead
+
+
+def _prepare(fields: dict) -> dict:
+    """Validate and encode caller fields for a write. Raises ValueError on an
+    unknown column or a value outside the fixed vocabularies."""
+    fields = dict(fields)
+    if "auto_snapshot" in fields:  # friendlier alias for the JSON column
+        fields["auto_snapshot_json"] = fields.pop("auto_snapshot")
+    bad = set(fields) - _WRITABLE
+    if bad:
+        raise ValueError(f"Not writable: {sorted(bad)}")
+    if "instagram_handle" in fields:
+        fields["instagram_handle"] = leads.normalise_handle(fields["instagram_handle"]) or None
+    if "email" in fields:
+        fields["email"] = (fields["email"] or "").strip().lower() or None
+    if "geography" in fields and fields["geography"] not in leads.GEOGRAPHIES:
+        raise ValueError(f"Unknown geography: {fields['geography']!r}")
+    if "revenue_band" in fields and fields["revenue_band"] not in leads.REVENUE_BANDS:
+        raise ValueError(f"Unknown revenue band: {fields['revenue_band']!r}")
+    if "status" in fields and fields["status"] not in leads.STATUSES:
+        raise ValueError(f"Unknown status: {fields['status']!r}")
+    if fields.get("archived_reason") is not None and fields["archived_reason"] not in leads.ARCHIVE_REASONS:
+        raise ValueError(f"Unknown archive reason: {fields['archived_reason']!r}")
+    if fields.get("source") is not None and fields["source"] not in leads.SOURCES:
+        raise ValueError(f"Unknown source: {fields['source']!r}")
+    for name in _BOOL_FIELDS:
+        if name in fields:
+            fields[name] = 1 if fields[name] else 0
+    for name, kind in _JSON_FIELDS.items():
+        if name in fields and not isinstance(fields[name], str):
+            fields[name] = json.dumps(fields[name] or kind())
+    return fields
+
+
+def create_lead(fields: dict) -> int:
+    """Insert a lead and return its id. `status` defaults to leads.base_status
+    (needs_research without a handle), `geography` to other. Industry is stored
+    as given: an unapproved industry is a queue blocker, not a store error."""
+    fields = _prepare(fields)
+    fields.setdefault("geography", "other")
+    fields.setdefault("revenue_band", "unknown")
+    fields.setdefault("status", leads.base_status(fields))
+    names = list(fields)
+    conn = _connect()
+    try:
+        # Column names come from the whitelist above, never from the caller's input.
+        cur = conn.execute(
+            f"INSERT INTO outreach_leads ({', '.join(names)}) VALUES ({', '.join('?' * len(names))})",
+            [fields[n] for n in names],
+        )
+        conn.commit()
+        return cur.lastrowid
+    finally:
+        conn.close()
+
+
+def get_lead(lead_id: int) -> dict | None:
+    conn = _connect()
+    try:
+        row = conn.execute("SELECT * FROM outreach_leads WHERE id = ?", (lead_id,)).fetchone()
+        return _decode(row) if row else None
+    finally:
+        conn.close()
+
+
+def list_leads(*, status: str | None = None, geography: str | None = None,
+               include_archived: bool = False) -> list[dict]:
+    """Leads newest first. Archived leads only with include_archived=True."""
+    where, params = [], []
+    if not include_archived:
+        where.append("archived_at IS NULL")
+    if status:
+        where.append("status = ?")
+        params.append(status)
+    if geography:
+        where.append("geography = ?")
+        params.append(geography)
+    clause = f"WHERE {' AND '.join(where)}" if where else ""
+    conn = _connect()
+    try:
+        rows = conn.execute(f"SELECT * FROM outreach_leads {clause} ORDER BY id DESC", params).fetchall()
+        return [_decode(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def update_lead(lead_id: int, *, only_if_status: tuple | None = None, **fields) -> bool:
+    """Update a lead and refresh updated_at. With only_if_status the write is a
+    compare and set: it applies only while the lead is still in one of those
+    statuses. Returns True if a row changed."""
+    fields = _prepare(fields)
+    if not fields:
+        return False
+    sets = ", ".join(f"{name} = ?" for name in fields)
+    sql = f"UPDATE outreach_leads SET {sets}, updated_at = ? WHERE id = ?"
+    params = [*fields.values(), now_sql(), lead_id]
+    if only_if_status:
+        sql += f" AND status IN ({', '.join('?' * len(only_if_status))})"
+        params.extend(only_if_status)
+    conn = _connect()
+    try:
+        changed = conn.execute(sql, params).rowcount > 0
+        conn.commit()
+        return changed
+    finally:
+        conn.close()
+
+
+def archive(lead_id: int, reason: str) -> None:
+    """Mark a lead archived (off target). Kept in the table, never deleted."""
+    if reason not in leads.ARCHIVE_REASONS:
+        raise ValueError(f"Unknown archive reason: {reason!r}")
+    update_lead(lead_id, archived_reason=reason, archived_at=now_sql())
+
+
+def unarchive(lead_id: int) -> None:
+    update_lead(lead_id, archived_reason=None, archived_at=None)
+
+
+def find_active_by_email(email: str) -> list[dict]:
+    """Non archived leads with this email (case insensitive), newest first."""
+    address = (email or "").strip().lower()
+    if not address:
+        return []
+    conn = _connect()
+    try:
+        rows = conn.execute(
+            "SELECT * FROM outreach_leads WHERE lower(trim(email)) = ? AND archived_at IS NULL "
+            "ORDER BY id DESC",
+            (address,),
+        ).fetchall()
+        return [_decode(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def find_by_handle(handle: str) -> dict | None:
+    """The lead with this Instagram handle (any accepted spelling of it): a non
+    archived one first, else the newest archived one. None when there is none."""
+    normalised = leads.normalise_handle(handle)
+    if not normalised:
+        return None
+    conn = _connect()
+    try:
+        row = conn.execute(
+            "SELECT * FROM outreach_leads WHERE instagram_handle = ? "
+            "ORDER BY (archived_at IS NOT NULL), id DESC LIMIT 1",
+            (normalised,),
+        ).fetchone()
+        return _decode(row) if row else None
+    finally:
+        conn.close()

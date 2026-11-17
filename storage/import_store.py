@@ -101,9 +101,14 @@ def get_lead(lead_id: int) -> dict | None:
 
 def list_leads(
     batch_id: int, *, status=None, skip_reason=None, industry=None, seniority=None,
-    state=None, q=None, audit_status=None, limit: int = 50, offset: int = 0,
+    state=None, q=None, audit_status=None, include_archived: bool = False,
+    limit: int = 50, offset: int = 0,
 ) -> dict:
+    """One page of a batch's leads. Archived (off target) leads are left out
+    unless include_archived=True (owner rule D3: archived, never deleted)."""
     where, params = ["batch_id = ?"], [batch_id]
+    if not include_archived:
+        where.append("archived_at IS NULL")
     for column, value in (
         ("status", status), ("skip_reason", skip_reason), ("industry", industry),
         ("person_seniority", seniority), ("state", state),
@@ -141,12 +146,13 @@ def batch_exists(batch_id: int) -> bool:
 
 
 def next_leads_to_audit(batch_id: int, limit: int) -> list[int]:
-    """Ids of the first `limit` leads of the batch that are ready and not yet audited, by id."""
+    """Ids of the first `limit` leads of the batch that are ready, not yet audited
+    and not archived, by id."""
     conn = _connect()
     try:
         rows = conn.execute(
             "SELECT id FROM import_leads WHERE batch_id = ? AND status = 'ready' "
-            "AND audit_status = 'none' ORDER BY id LIMIT ?",
+            "AND audit_status = 'none' AND archived_at IS NULL ORDER BY id LIMIT ?",
             (batch_id, limit),
         ).fetchall()
         return [r["id"] for r in rows]
@@ -222,6 +228,39 @@ def update_lead(lead_id: int, *, only_if_status: tuple | None = None,
         elif only_if_designed is False:
             sql += " AND (html_body IS NULL OR html_body = '')"
         changed = conn.execute(sql, params).rowcount > 0
+        conn.commit()
+        return changed
+    finally:
+        conn.close()
+
+
+def archive_lead(lead_id: int, reason: str) -> bool:
+    """Archive an import lead as off target (one of outreach.leads.ARCHIVE_REASONS).
+    The row and its data stay; it leaves default lists and sends. True if a row changed."""
+    from outreach.leads import ARCHIVE_REASONS
+
+    if reason not in ARCHIVE_REASONS:
+        raise ValueError(f"Unknown archive reason: {reason!r}")
+    conn = _connect()
+    try:
+        changed = conn.execute(
+            "UPDATE import_leads SET archived_reason = ?, archived_at = ? WHERE id = ?",
+            (reason, now_sql(), lead_id),
+        ).rowcount > 0
+        conn.commit()
+        return changed
+    finally:
+        conn.close()
+
+
+def unarchive_lead(lead_id: int) -> bool:
+    """Undo archive_lead. True if a row changed."""
+    conn = _connect()
+    try:
+        changed = conn.execute(
+            "UPDATE import_leads SET archived_reason = NULL, archived_at = NULL WHERE id = ?",
+            (lead_id,),
+        ).rowcount > 0
         conn.commit()
         return changed
     finally:

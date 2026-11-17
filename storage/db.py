@@ -350,6 +350,76 @@ def init_db():
         """)
         cursor.execute("PRAGMA user_version = 18")
 
+    # Schema v19 (2026-11-17): the outreach lead store (outreach/store.py). An
+    # outreach lead carries industry, geography, the 1 to 5 score and its own
+    # two touch sequence state; a batch is one same geography send run.
+    # import_leads gains archive columns: off target leads are archived, never
+    # deleted (owner rule D3), and archived rows leave default lists and sends.
+    if schema_version < 19:
+        cursor.execute("""
+        CREATE TABLE IF NOT EXISTS outreach_leads (
+            id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+            created_at         DATETIME DEFAULT CURRENT_TIMESTAMP,
+            updated_at         DATETIME DEFAULT CURRENT_TIMESTAMP,
+            company            TEXT,
+            contact_name       TEXT,
+            contact_role       TEXT,
+            email              TEXT,
+            website            TEXT,
+            instagram_handle   TEXT,
+            industry           TEXT,
+            geography          TEXT NOT NULL DEFAULT 'other',
+            revenue_band       TEXT NOT NULL DEFAULT 'unknown',
+            sells_d2c          INTEGER NOT NULL DEFAULT 0,
+            brand_visible      INTEGER NOT NULL DEFAULT 0,
+            source             TEXT,
+            source_ref         TEXT,
+            auto_snapshot_json TEXT,
+            score              INTEGER NOT NULL DEFAULT 0,
+            score_json         TEXT,
+            status             TEXT NOT NULL DEFAULT 'needs_research',
+            archived_reason    TEXT,
+            archived_at        DATETIME,
+            last_error         TEXT,
+            subject_1          TEXT,
+            body_1             TEXT,
+            variant_1          TEXT,
+            pdf_path           TEXT,
+            pdf_sha256         TEXT,
+            queued_at          DATETIME,
+            batch_id           INTEGER,
+            touch1_sent_at     DATETIME,
+            touch1_message_id  TEXT,
+            touch1_history_id  INTEGER,
+            touch2_due_at      DATETIME,
+            touch2_sent_at     DATETIME,
+            touch2_history_id  INTEGER,
+            replied_at         DATETIME,
+            inactive_reason    TEXT
+        )
+        """)
+        cursor.execute("""
+        CREATE TABLE IF NOT EXISTS outreach_batches (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            created_at    DATETIME DEFAULT CURRENT_TIMESTAMP,
+            geography     TEXT NOT NULL,
+            lead_ids_json TEXT NOT NULL DEFAULT '[]',
+            status        TEXT NOT NULL DEFAULT 'pending',
+            sent_count    INTEGER NOT NULL DEFAULT 0,
+            failed_count  INTEGER NOT NULL DEFAULT 0,
+            error         TEXT
+        )
+        """)
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_outreach_leads_status ON outreach_leads(status)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_outreach_leads_email ON outreach_leads(email)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_outreach_leads_handle ON outreach_leads(instagram_handle)")
+        # Same skip-if-present rule as v17, so an interrupted run finishes.
+        existing = {row[1] for row in cursor.execute("PRAGMA table_info(import_leads)")}
+        for name, kind in (("archived_reason", "TEXT"), ("archived_at", "DATETIME")):
+            if name not in existing:
+                cursor.execute(f"ALTER TABLE import_leads ADD COLUMN {name} {kind}")
+        cursor.execute("PRAGMA user_version = 19")
+
     conn.commit()
     conn.close()
 
