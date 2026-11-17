@@ -2,6 +2,8 @@
 
 > **MANDATORY**: Read this file in full before writing or modifying any code in this project.
 
+> **PRIMARY SPEC FOR OUTREACH: [`docs/outreach-brief.md`](docs/outreach-brief.md)** (the owner's Nov 2026 Fix & Rebuild Brief plus decisions D1 to D5). It is the main thing: where anything below conflicts with it on targeting, copy, sending, sequence, caps or replies, the brief wins. Implementation design: `docs/superpowers/specs/2026-11-17-outreach-rework-design.md`; plan: `docs/superpowers/plans/2026-11-17-outreach-rework.md`.
+
 ---
 
 ## 1. Project Overview
