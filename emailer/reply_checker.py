@@ -303,6 +303,32 @@ def _mark_replied_in_sheet(target_email: str, sentiment: str = "") -> None:
         print(f"[Replies] Could not mark {target_email} as replied in the sheet: {e}")
 
 
+def _mark_outreach_lead(target_email: str, *, bounce: bool, auto: bool) -> None:
+    """
+    Outreach leads (outreach/store.py) follow replies directly: a genuine
+    reply (including an opt out) stops every automated touch and tags the
+    lead "Replied - Manual"; a bounce marks it bounced. An auto reply changes
+    nothing (the follow-up still goes). Best effort: a failure here never
+    stops the scan, and the follow-up re-checks email_replies before sending.
+    """
+    if not target_email or auto:
+        return
+    try:
+        from outreach import store as outreach_store
+
+        if bounce:
+            changed = outreach_store.mark_bounced(target_email)
+            label = "bounced"
+        else:
+            now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+            changed = outreach_store.mark_replied(target_email, at=now)
+            label = "Replied - Manual"
+        if changed:
+            print(f"[Replies] {changed} outreach lead(s) for {target_email} marked {label}.")
+    except Exception as e:
+        print(f"[Replies] Could not update the outreach lead for {target_email}: {e}")
+
+
 def _handle_reply_unsubscribe(target_email: str) -> None:
     """
     An explicit stop-contact request found in a reply's own words — add the
@@ -598,5 +624,6 @@ def _handle_message(connection, number, sent_by_msgid: dict, sent_by_address: di
             is_bounce=bounce,
             sentiment=sentiment,
         )
+        _mark_outreach_lead(matched.get("target_email") or "", bounce=bounce, auto=auto)
     except Exception as e:
         print(f"[Replies] Skipped a message that could not be parsed: {e}")

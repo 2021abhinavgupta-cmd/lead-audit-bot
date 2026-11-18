@@ -381,6 +381,11 @@ OUTREACH_SEND_GAP_MAX_S = _env_int("OUTREACH_SEND_GAP_MAX_S", 240)
 # batch as live, refuses a new batch and leaves its leads alone until the
 # heartbeat is older than this many seconds.
 OUTREACH_BATCH_LEASE_S = _env_int("OUTREACH_BATCH_LEASE_S", 300)
+# The web app scans the reply mailboxes every this many minutes while the
+# outreach IMAP mailbox is configured (app.py _reply_poller), so a reply tags
+# its lead "Replied - Manual" within minutes. 0 turns the in-app poller off
+# (the scheduler's 08:55 scan and the scan before every follow-up still run).
+REPLY_POLL_MINUTES = _env_int("REPLY_POLL_MINUTES", 15)
 
 # Probe a guessed contact address against its mail server before trusting it
 # (enrichment/decision_maker.py). When a name comes from LinkedIn but no

@@ -280,7 +280,8 @@ def save_manual_audit(lead_id: int, clean: dict, *, auditor: str) -> dict:
         stamp = store.version_stamp()
         unqueued = conn.execute(
             "UPDATE outreach_leads SET status = 'ready', subject_1 = NULL, body_1 = NULL, variant_1 = NULL, "
-            "pdf_path = NULL, pdf_sha256 = NULL, queued_at = NULL, batch_id = NULL, updated_at = ? "
+            "pdf_path = NULL, pdf_sha256 = NULL, queued_at = NULL, batch_id = NULL, subject_2 = NULL, body_2 = NULL, "
+            "updated_at = ? "
             "WHERE id = ? AND status = 'queued'", (stamp, lead_id)).rowcount > 0
         conn.execute("UPDATE outreach_leads SET updated_at = ? WHERE id = ?", (stamp, lead_id))
         conn.commit()

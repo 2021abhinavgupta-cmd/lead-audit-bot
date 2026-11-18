@@ -23,7 +23,7 @@ _COLUMNS = (
     "subject_1", "body_1", "variant_1", "pdf_path", "pdf_sha256", "queued_at",
     "batch_id", "touch1_sent_at", "touch1_message_id", "touch1_history_id",
     "touch2_due_at", "touch2_sent_at", "touch2_history_id", "replied_at", "inactive_reason",
-    "reached_transport",
+    "reached_transport", "subject_2", "body_2",
 )
 _WRITABLE = frozenset(_COLUMNS)
 _JSON_FIELDS = {"auto_snapshot_json": dict, "score_json": dict}
@@ -252,3 +252,70 @@ def find_by_handle(handle: str) -> dict | None:
         return _decode(row) if row else None
     finally:
         conn.close()
+
+
+# ---------------------------------------------------------------- the follow-up (Task 9)
+
+# Statuses a reply moves to replied_manual: anything where the lead is (or was)
+# in its sequence and no stronger outcome is recorded. A lead mid send
+# (sending_1 / sending_2) is left to its sender; the reply checker's next scan
+# (or the sender's own pre send check) catches it. Unsubscribed and bounced
+# leads keep their status.
+REPLY_STOPS = ("queued", "sent_1", "inactive", "check_delivery", "failed")
+BOUNCE_STOPS = ("sent_1", "inactive", "check_delivery", "failed")
+
+
+def due_followups(now_utc: datetime) -> list[dict]:
+    """Non archived sent_1 leads whose touch2_due_at has passed, oldest due
+    first. Includes the ones past their window (the sequence marks those
+    inactive without sending)."""
+    if now_utc.tzinfo is not None:
+        now_utc = now_utc.astimezone(timezone.utc).replace(tzinfo=None)
+    conn = _connect()
+    try:
+        rows = conn.execute(
+            "SELECT * FROM outreach_leads WHERE status = 'sent_1' AND archived_at IS NULL "
+            "AND touch2_due_at IS NOT NULL AND touch2_due_at <= ? ORDER BY touch2_due_at, id",
+            (now_utc.strftime("%Y-%m-%d %H:%M:%S"),),
+        ).fetchall()
+        return [_decode(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def _set_status_by_email(email: str, status: str, allowed: tuple, extra: dict) -> int:
+    address = (email or "").strip().lower()
+    if not address:
+        return 0
+    conn = _connect()
+    try:
+        # Compared in Python (SQLite's lower() is ASCII only), like find_active_by_email's callers expect.
+        rows = conn.execute(
+            f"SELECT id, email FROM outreach_leads WHERE status IN ({', '.join('?' * len(allowed))})", allowed
+        ).fetchall()
+        ids = [r["id"] for r in rows if (r["email"] or "").strip().lower() == address]
+        changed = 0
+        for lead_id in ids:
+            sets = ", ".join(f"{k} = ?" for k in extra)
+            changed += conn.execute(
+                f"UPDATE outreach_leads SET status = ?, {sets + ', ' if sets else ''}updated_at = ? "
+                f"WHERE id = ? AND status IN ({', '.join('?' * len(allowed))})",
+                (status, *extra.values(), version_stamp(), lead_id, *allowed),
+            ).rowcount
+        conn.commit()
+        return changed
+    finally:
+        conn.close()
+
+
+def mark_replied(email: str, *, at: str) -> int:
+    """Any genuine reply stops every automated touch: every lead with this
+    address in REPLY_STOPS becomes replied_manual ("Replied - Manual") with
+    replied_at. Returns the number of leads changed."""
+    return _set_status_by_email(email, "replied_manual", REPLY_STOPS, {"replied_at": at})
+
+
+def mark_bounced(email: str) -> int:
+    """A bounce matched to a send to this address: its leads in BOUNCE_STOPS
+    become bounced. Returns the number of leads changed."""
+    return _set_status_by_email(email, "bounced", BOUNCE_STOPS, {})

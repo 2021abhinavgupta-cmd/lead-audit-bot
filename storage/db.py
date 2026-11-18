@@ -486,6 +486,18 @@ def init_db():
                 cursor.execute("UPDATE outreach_leads SET reached_transport = 1 WHERE id = ?", (lead_id,))
         cursor.execute("PRAGMA user_version = 23")
 
+    # Schema v24 (2026-11-18): the day 4 follow-up copy (outreach/sequence.py).
+    # outreach_leads.subject_2 / body_2 hold the day 4 subject and body
+    # rendered and copy checked at queue time, next to the PDF built then; the
+    # follow-up sends exactly this copy (checked again at send time), never a
+    # re-render from an audit that may have aged. Same skip-if-present rule as v17.
+    if schema_version < 24:
+        existing = {row[1] for row in cursor.execute("PRAGMA table_info(outreach_leads)")}
+        for name in ("subject_2", "body_2"):
+            if name not in existing:
+                cursor.execute(f"ALTER TABLE outreach_leads ADD COLUMN {name} TEXT")
+        cursor.execute("PRAGMA user_version = 24")
+
     conn.commit()
     conn.close()
 
@@ -677,6 +689,24 @@ def has_genuine_reply_from(email: str) -> bool:
             "SELECT 1 FROM email_replies WHERE (lower(trim(target_email)) = ? OR lower(trim(from_email)) = ?) "
             "AND COALESCE(is_auto, 0) = 0 AND COALESCE(is_bounce, 0) = 0 LIMIT 1",
             (address, address),
+        ).fetchone()
+    finally:
+        conn.close()
+    return row is not None
+
+
+def has_bounce_for(email: str) -> bool:
+    """True when a bounce notification was matched to a send to `email`
+    (email_replies.target_email is the address of the matched send)."""
+    address = (email or "").strip().lower()
+    if not address:
+        return False
+    init_db()
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM email_replies WHERE lower(trim(target_email)) = ? AND COALESCE(is_bounce, 0) = 1 LIMIT 1",
+            (address,),
         ).fetchone()
     finally:
         conn.close()

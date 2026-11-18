@@ -59,6 +59,7 @@ from outreach import audits as outreach_audits
 from outreach import store as outreach_store
 from outreach import service as outreach_service
 from outreach import runner as outreach_runner
+from outreach import sequence as outreach_sequence
 from reporting import collect as reporting_collect
 from reporting import report as reporting_report
 from reporting import social_pdf as reporting_social_pdf
@@ -95,7 +96,47 @@ async def _lifespan(_app: FastAPI):
         await asyncio.to_thread(outreach_audits.migrate_legacy_screenshots)
     except Exception as e:
         print(f"[Outreach] Could not move legacy audit screenshots: {e}")
-    yield
+    poller = asyncio.get_running_loop().create_task(_reply_poller())
+    try:
+        yield
+    finally:
+        poller.cancel()
+
+
+def _reply_poll_minutes() -> int:
+    try:
+        return max(0, int(getattr(config, "REPLY_POLL_MINUTES", 15) or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+async def _reply_poller(*, check=None, sleep=asyncio.sleep) -> None:
+    """Scan the reply mailboxes every REPLY_POLL_MINUTES while the outreach
+    IMAP mailbox is configured, so a reply tags its lead "Replied - Manual"
+    within minutes (0 or no outreach mailbox: returns at once). Waits first,
+    then scans, in a thread. Never raises except when cancelled (shutdown).
+    The follow-up does not rely on this: it scans right before every send."""
+    from emailer import reply_checker
+
+    minutes = _reply_poll_minutes()
+    try:
+        configured = "outreach" in reply_checker.mailbox_labels()
+    except Exception:
+        configured = False
+    if minutes <= 0 or not configured:
+        print("[Replies] In-app reply polling is off "
+              + ("(REPLY_POLL_MINUTES is 0)." if minutes <= 0 else "(the outreach mailbox is not configured)."))
+        return
+    run = check or reply_checker.check_replies
+    print(f"[Replies] In-app reply polling every {minutes} minutes.")
+    while True:
+        await sleep(minutes * 60)
+        try:
+            await asyncio.to_thread(run)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            print(f"[Replies] In-app reply poll failed (will retry): {e}")
 
 
 app = FastAPI(title="Lead Audit Bot Web App", lifespan=_lifespan)
@@ -3686,6 +3727,63 @@ async def retry_outreach_lead(
     except outreach_service.FlowError as e:
         raise HTTPException(status_code=e.status_code, detail=e.detail)
     return {"lead": lead}
+
+
+# --- Outreach day 4 follow-ups (Task 9) ------------------------------------------
+# outreach/sequence.py: the follow-up scans replies right before every send and
+# holds the shared outreach lease, so this app and the scheduler process never
+# send the same follow-up twice. The scheduler runs it Mon-Fri 10:30 IST; this
+# route runs it now, in the background, with the app's own sender.
+
+OUTREACH_FOLLOWUPS_RATE_LIMIT = rate_limit(120, 60)
+OUTREACH_FOLLOWUPS_RUN_RATE_LIMIT = rate_limit(2, 60)
+_followup_task: asyncio.Task | None = None
+
+
+@app.get("/api/outreach/followups")
+async def list_outreach_followups(
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(OUTREACH_FOLLOWUPS_RATE_LIMIT),
+):
+    """Leads waiting for their day 4 follow-up (due now and upcoming)."""
+    rows = await asyncio.to_thread(outreach_sequence.followup_queue)
+    return {"followups": rows, "running": outreach_sequence._route_running}
+
+
+async def _run_followups_in_background() -> None:
+    try:
+        await asyncio.to_thread(outreach_sequence.run_due_followups, sender=ses)
+    except Exception as e:
+        print(f"[Outreach] follow-up run from the app failed: {e}")
+    finally:
+        outreach_sequence._route_running = False
+
+
+@app.post("/api/outreach/followups/run", status_code=202)
+async def run_outreach_followups(
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(OUTREACH_FOLLOWUPS_RUN_RATE_LIMIT),
+):
+    """Send the due follow-ups now, in the background (GET .../last-run for
+    the result). 409 while a run started here is still going; a run in
+    another process is refused by the lease (skipped "busy")."""
+    global _followup_task
+    if outreach_sequence._route_running:
+        raise HTTPException(status_code=409, detail={"message": "Follow-ups are already being sent.",
+                                                     "code": "followups_running"})
+    outreach_sequence._route_running = True
+    _followup_task = asyncio.get_running_loop().create_task(_run_followups_in_background())
+    return {"started": True}
+
+
+@app.get("/api/outreach/followups/last-run")
+async def outreach_followups_last_run(
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(OUTREACH_FOLLOWUPS_RATE_LIMIT),
+):
+    """The last follow-up run's result (this app or the scheduler)."""
+    result = await asyncio.to_thread(outreach_sequence.last_run)
+    return {"running": outreach_sequence._route_running, "result": result}
 
 
 def _is_outreach_shot_path(directory: str, path: str) -> bool:

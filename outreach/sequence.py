@@ -1,0 +1,558 @@
+"""
+The day 4-5 follow-up (Task 9): touch 2 of the 2 touch sequence, then the
+lead is Inactive. Never a third email (owner brief, D2).
+
+Touch 2 replies to the day 1 email (In-Reply-To / References = the day 1
+Message-ID, subject "Re: <day 1 subject>") with the numbered breakdown from
+the manual audit, so the body stands on its own; the audit PDF built at queue
+time is attached when config.OUTREACH_FOLLOWUP_ATTACH_PDF is on (and the PDF
+line is dropped from the body when it is off).
+
+When: due at 10:00 IST on day 4 (lead.touch2_due_at, day 1 = the IST date of
+the day 1 send), weekdays only (a Saturday or Sunday run sends nothing, so a
+day 4 on a weekend goes on Monday). Not sent by the end of day 9 (pause,
+caps, weekends): the lead goes Inactive without it, never later.
+
+The copy is the day 4 subject and body rendered and copy checked at queue
+time (outreach_leads.subject_2 / body_2, schema v24), next to the PDF built
+then. It is never re-rendered from an audit that may since have aged; it is
+checked again against the copy rules (copy_problems, 100 words, numbered
+points, recorded numbers only) right before sending, and the PDF must still
+match its sha256. Only a lead queued before v24 (no stored copy) is rendered
+now, and only while its audit is not too old.
+
+Replies stop every touch: right before EACH send the reply mailboxes are
+scanned (check_replies) and the send goes only if that scan of the outreach
+mailbox succeeded and is fresh (reply_checker.outreach_replies_fresh); a lead
+whose day 1 went from the legacy mailbox also needs the legacy scan. Then
+the lead is checked as it is now: not archived, no genuine reply
+(-> replied_manual), no bounce (-> bounced), not suppressed
+(-> unsubscribed), no other History row to the address than its own day 1
+(-> inactive), still inside its window. Then the send guard (pause, outreach
+sender, weekly / daily cap): a refusal stops the run and the rest are
+deferred (they stay sent_1 for the next run). Only then is the lead claimed
+(compare and set sent_1 -> sending_2 on the row as checked, not archived),
+and only a claimed lead reaches the transport.
+
+Outcomes: sent (History row variant outreach-d4, followup_of = the day 1
+row; lead inactive with touch2_*); transport failure -> failed (never
+retried: a lead with a day 1 on record cannot be retried); delivery unknown
+-> a flagged History row, check_delivery, the run stops.
+
+One sender at a time across processes: a run holds a lease row in
+outreach_batches (geography "followup", the day 1 runner's lease: a live day
+1 batch blocks a follow-up run and the other way round), refreshed during
+gaps and after each send; a heartbeat that updates nothing means another
+process took the lease, and the run stops before the next send.
+"""
+import json
+import random
+import re
+import time
+from datetime import date, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+
+import config
+from emailer import reply_checker, send_guard
+from emailer.smtp_sender import DeliveryUnknownError, NotDeliveredError
+from outreach import runner, service, store
+from outreach import copy as outreach_copy
+from storage import db
+
+IST = ZoneInfo("Asia/Kolkata")
+_SQL_TIME = "%Y-%m-%d %H:%M:%S"
+# Day 1 is the IST date of the day 1 send; after day 9 there is no follow-up.
+LAST_DAY = 9
+# The outreach scan the follow-up relies on must be this recent (the run
+# scans right before each send, so a scan older than this did not happen).
+REPLY_FRESH_HOURS = 0.5
+LEASE_GEOGRAPHY = "followup"
+LAST_RUN_KEY = "outreach_followups_last_run"
+MAX_CONSECUTIVE_FAILURES = 2
+
+INACTIVE_DONE = "Day 1 and the day 4 follow-up were sent with no reply: the sequence is over."
+INACTIVE_WINDOW = ("The follow-up could not go out by day 9 (weekend, pause or caps), so it was not sent. "
+                   "It is never sent later.")
+INACTIVE_EMAILED = ("History has another email to this address besides this lead's day 1, so the follow-up "
+                    "was not sent (never more than two emails).")
+
+# Set while the app's POST /api/outreach/followups/run task is running.
+_route_running = False
+
+
+def _reset_for_tests() -> None:
+    global _route_running
+    _route_running = False
+
+
+def _utc(when: datetime | None) -> datetime:
+    when = when or datetime.now(timezone.utc)
+    return when if when.tzinfo else when.replace(tzinfo=timezone.utc)
+
+
+def _sql(when: datetime) -> str:
+    return when.astimezone(timezone.utc).strftime(_SQL_TIME)
+
+
+def _err(text) -> str:
+    return str(text or "")[:500]
+
+
+def _blank() -> dict:
+    return {"skipped": None, "stop": None, "reason": None, "sent": [], "stopped": [], "inactive": [],
+            "failed": [], "deferred": [], "check_delivery": [], "started_at": None, "finished_at": None}
+
+
+# ---------------------------------------------------------------- the window
+
+def _parse(value) -> datetime | None:
+    try:
+        return datetime.strptime(str(value or "")[:19], _SQL_TIME).replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def day1_date(lead: dict) -> date | None:
+    """The IST date of the day 1 send (from touch1_sent_at, else 3 days
+    before touch2_due_at)."""
+    sent = _parse(lead.get("touch1_sent_at"))
+    if sent is not None:
+        return sent.astimezone(IST).date()
+    due = _parse(lead.get("touch2_due_at"))
+    return due.astimezone(IST).date() - timedelta(days=3) if due else None
+
+
+def last_day(lead: dict) -> date | None:
+    """The last IST date the follow-up may go out (day 9)."""
+    first = day1_date(lead)
+    return first + timedelta(days=LAST_DAY - 1) if first else None
+
+
+def _past_window(lead: dict, now: datetime) -> bool:
+    last = last_day(lead)
+    return last is not None and now.astimezone(IST).date() > last
+
+
+# ---------------------------------------------------------------- lease
+
+def _acquire_lease() -> int | None:
+    """A lease row for this run, or None while another lease (a day 1 batch
+    or a follow-up run, in any process) is live."""
+    conn = store._connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        if runner._live_batch_ids(conn):
+            conn.rollback()
+            return None
+        cur = conn.execute("INSERT INTO outreach_batches (geography, lead_ids_json, status, heartbeat_at) "
+                           "VALUES (?, '[]', 'running', ?)", (LEASE_GEOGRAPHY, runner._stamp()))
+        conn.commit()
+        return cur.lastrowid
+    finally:
+        conn.close()
+
+
+def _release(batch_id: int, result: dict) -> None:
+    conn = store._connect()
+    try:
+        status = "stopped" if result.get("stop") else "done"
+        conn.execute("UPDATE outreach_batches SET status = ?, sent_count = ?, failed_count = ?, error = ?, "
+                     "lead_ids_json = ? WHERE id = ? AND status = 'running'",
+                     (status, len(result["sent"]), len(result["failed"]), result.get("stop"),
+                      json.dumps(result["sent"]), batch_id))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _gap(sleep, rng, batch_id: int) -> bool:
+    """One random gap between two sends, in slices so the lease stays fresh.
+    False when the lease was lost meanwhile."""
+    low, high = runner._gap_bounds()
+    remaining = min(max(float(rng(low, high)), low), high)
+    step = runner._heartbeat_every()
+    while remaining > 0:
+        chunk = min(step, remaining)
+        sleep(chunk)
+        remaining -= chunk
+        if runner._heartbeat(batch_id) == 0:
+            return False
+    return True
+
+
+# ---------------------------------------------------------------- reply scan
+
+def _scan(check) -> tuple[dict | None, str | None]:
+    """(summary, None) when the reply data may be relied on now, else
+    (None, why). Never raises."""
+    try:
+        summary = check() or {}
+    except Exception as e:
+        return None, _err(f"reply check failed: {e}")
+    boxes = summary.get("mailboxes") or {}
+    if (config.OUTREACH_FROM_EMAIL or "").strip():
+        if boxes.get("outreach") != "ok":
+            return None, _err(f"the outreach mailbox was not scanned ({boxes.get('outreach') or 'not configured'})")
+        try:
+            fresh = reply_checker.outreach_replies_fresh(max_age_hours=REPLY_FRESH_HOURS)
+        except Exception:
+            fresh = False
+        if not fresh:
+            return None, "the outreach mailbox scan is not fresh"
+    elif "ok" not in boxes.values():
+        return None, "no reply mailbox was scanned"
+    return summary, None
+
+
+def _needs_legacy(lead: dict) -> bool:
+    """True when the lead's day 1 went from another address than the outreach
+    sender (its replies then land in the legacy mailbox)."""
+    row = db.get_email_history_by_id(lead.get("touch1_history_id")) if lead.get("touch1_history_id") else None
+    sent_from = send_guard.domain_of((row or {}).get("sender_email") or "")
+    outreach = send_guard.domain_of(config.OUTREACH_FROM_EMAIL or "")
+    return bool(sent_from) and bool(outreach) and sent_from != outreach
+
+
+# ---------------------------------------------------------------- copy
+
+def _pdf_name(lead: dict) -> str:
+    brand = re.sub(r"[^A-Za-z0-9 ]+", "", outreach_copy.brand_name(lead) or "").strip() or "Instagram"
+    return f"{brand} Instagram audit.pdf"
+
+
+def _day4_copy(lead: dict, today: date, attach: bool) -> tuple[str, str, list[str]]:
+    """(subject, body, problems) of the follow-up as it would go out now."""
+    manual = service._manual_audit(lead["id"])
+    if manual is None:
+        return "", "", ["the lead has no manual audit any more"]
+    subject, body = lead.get("subject_2") or "", lead.get("body_2") or ""
+    if not subject.strip() or not body.strip():
+        # Queued before the copy was stored (schema v24): render it now, but
+        # only from an audit that is still fresh.
+        age = service.audit_age_problem(manual, today)
+        if age:
+            return "", "", [f"no stored day 4 copy and {age}"]
+        try:
+            subject, body = outreach_copy.render_day4(lead, manual, lead.get("subject_1") or "", attach_pdf=True)
+        except ValueError as e:
+            return "", "", [str(e)]
+    body = outreach_copy.day4_body_for(body, attach)
+    problems = []
+    if not subject.lower().startswith("re:"):
+        problems.append("the subject is not a reply to day 1")
+    allowed = outreach_copy.allowed_numbers_for(lead, manual, today)
+    problems += outreach_copy.copy_problems(subject, body, allowed=allowed, max_words=outreach_copy.MAX_WORDS,
+                                            numbered_points=True)
+    return subject, body, problems
+
+
+# ---------------------------------------------------------------- one lead
+
+def _log(lead: dict, sender, subject: str, body: str, message_id: str, delivery_status: str = "") -> int:
+    return db.log_email(
+        lead.get("company") or "", lead.get("website") or "", (lead.get("email") or "").strip().lower(),
+        sender.from_email, subject, body, message_id=message_id or "", variant=outreach_copy.DAY4_VARIANT,
+        followup_of=lead.get("touch1_history_id"), sector=lead.get("industry") or "",
+        delivery_status=delivery_status)
+
+
+def _log_with_retry(lead, sender, subject, body, message_id, delivery_status=""):
+    last_error = None
+    for _attempt in range(2):
+        try:
+            return _log(lead, sender, subject, body, message_id, delivery_status), None
+        except Exception as e:
+            last_error = e
+    return None, last_error
+
+
+def _stop(lead: dict, status: str, **fields) -> bool:
+    return store.update_lead(lead["id"], only_if_status=("sent_1",), only_if_updated_at=lead.get("updated_at"),
+                             status=status, **fields)
+
+
+def _followup_one(lead_id: int, sender, now: datetime, summary: dict) -> tuple[str, str, bool]:
+    """Re-check, claim, send and record one follow-up. Returns (kind, detail,
+    reached_transport); kind is sent / failed / stopped / inactive /
+    deferred / skipped / check_delivery."""
+    lead = store.get_lead(lead_id)
+    if lead is None:
+        return "skipped", "not_found", False
+    if lead.get("status") != "sent_1":
+        return "skipped", "not_sent_1", False
+    if lead.get("archived_at"):
+        return "skipped", "archived", False
+    email = (lead.get("email") or "").strip().lower()
+    today = now.astimezone(IST).date()
+
+    if email and db.has_genuine_reply_from(email):
+        _stop(lead, "replied_manual", replied_at=_sql(now), last_error=None)
+        print(f"[Outreach] lead {lead_id} replied; no follow-up (Replied - Manual)")
+        return "stopped", "replied", False
+    if email and db.has_bounce_for(email):
+        _stop(lead, "bounced", last_error="The day 1 email bounced, so no follow-up was sent.")
+        print(f"[Outreach] lead {lead_id} bounced; no follow-up")
+        return "stopped", "bounced", False
+    if email and db.is_suppressed(email):
+        _stop(lead, "unsubscribed", last_error="On the suppression list, so the follow-up was not sent.")
+        return "stopped", "suppressed", False
+    if _past_window(lead, now):
+        _stop(lead, "inactive", inactive_reason=INACTIVE_WINDOW)
+        return "inactive", "window", False
+    if not email or not lead.get("touch1_message_id") or not lead.get("touch1_history_id"):
+        store.update_lead(lead_id, only_if_status=("sent_1",), status="failed",
+                          last_error="No day 1 Message-ID or History row on record, so the follow-up cannot be "
+                                     "threaded and was not sent.")
+        return "failed", "no_day1", False
+    if db.has_been_emailed(email, exclude_history_ids=[lead["touch1_history_id"]]):
+        _stop(lead, "inactive", inactive_reason=INACTIVE_EMAILED)
+        print(f"[Outreach] lead {lead_id}: another email to {email} is in History; no follow-up")
+        return "inactive", "already_emailed", False
+    if _needs_legacy(lead) and (summary.get("mailboxes") or {}).get("legacy") != "ok":
+        store.update_lead(lead_id, only_if_status=("sent_1",),
+                          last_error="Day 1 went from the legacy mailbox, which was not scanned for replies; "
+                                     "the follow-up waits for a successful scan.")
+        return "deferred", "legacy_mailbox", False
+
+    attach = bool(getattr(config, "OUTREACH_FOLLOWUP_ATTACH_PDF", True))
+    subject, body, problems = _day4_copy(lead, today, attach)
+    if problems:
+        error = _err("Not sent. Day 4 copy: " + "; ".join(problems) + ".")
+        store.update_lead(lead_id, only_if_status=("sent_1",), only_if_updated_at=lead.get("updated_at"),
+                          status="failed", last_error=error)
+        print(f"[Outreach] follow-up to lead {lead_id} not sent: {error}")
+        return "failed", "copy", False
+    pdf_path = None
+    if attach:
+        pdf_path = service.pdf_file(lead_id)
+        if not pdf_path:
+            store.update_lead(lead_id, only_if_status=("sent_1",), only_if_updated_at=lead.get("updated_at"),
+                              status="failed",
+                              last_error="Not sent: the audit PDF is missing or changed since it was queued.")
+            print(f"[Outreach] follow-up to lead {lead_id} not sent: the PDF is missing or changed")
+            return "failed", "pdf", False
+
+    try:
+        send_guard.check(sender.from_email, email, kind="followup", reply_to=getattr(sender, "reply_to", None))
+    except send_guard.SendRefused as e:
+        print(f"[Outreach] follow-ups stopped before lead {lead_id}: {e.message}")
+        return "deferred", e.code, False
+
+    if not store.update_lead(lead_id, only_if_status=("sent_1",), only_if_updated_at=lead.get("updated_at"),
+                             only_if_active=True, status="sending_2"):
+        return "skipped", "changed", False
+
+    try:
+        message_id = sender.send_followup_message(email, subject, body, lead["touch1_message_id"],
+                                                  pdf_path=pdf_path, pdf_name=_pdf_name(lead) if pdf_path else None)
+    except send_guard.SendRefused as e:
+        store.update_lead(lead_id, only_if_status=("sending_2",), status="sent_1")
+        print(f"[Outreach] follow-ups stopped at lead {lead_id}: {e.message}")
+        return "deferred", e.code, False
+    except DeliveryUnknownError as e:
+        mid = getattr(e, "message_id", "") or ""
+        history_id, log_error = _log_with_retry(lead, sender, subject, body, mid, delivery_status="unknown")
+        if history_id is None:
+            print(f"[Outreach] WARNING: could not log the delivery unknown follow-up to lead {lead_id}: {log_error}")
+        store.update_lead(lead_id, only_if_status=("sending_2",) + runner._SETTLED_ELSEWHERE,
+                          status="check_delivery", touch2_history_id=history_id, last_error=_err(str(e)))
+        print(f"[Outreach] DELIVERY UNKNOWN for the follow-up to lead {lead_id} ({email}): {e}. "
+              "Check the Sent folder; it will not be sent again.")
+        return "check_delivery", "delivery_unknown", True
+    except NotDeliveredError as e:
+        error = _err(str(e) or type(e).__name__)
+        store.update_lead(lead_id, only_if_status=("sending_2",), status="failed", last_error=error)
+        print(f"[Outreach] follow-up to lead {lead_id} not delivered: {error}")
+        return "failed", error, True
+    except Exception as e:
+        error = _err(str(e) or type(e).__name__)
+        store.update_lead(lead_id, only_if_status=("sending_2",), status="failed", last_error=error)
+        print(f"[Outreach] follow-up to lead {lead_id} failed: {error}")
+        return "failed", error, True
+    if not message_id:
+        store.update_lead(lead_id, only_if_status=("sending_2",), status="unsubscribed",
+                          last_error="On the suppression list, so the follow-up was not sent.")
+        return "stopped", "suppressed", False
+
+    sent_at = datetime.now(timezone.utc)
+    history_id, log_error = _log_with_retry(lead, sender, subject, body, message_id)
+    if history_id is None:
+        store.update_lead(lead_id, only_if_status=("sending_2",) + runner._SETTLED_ELSEWHERE,
+                          status="check_delivery", touch2_sent_at=_sql(sent_at),
+                          last_error=_err(f"Follow-up sent (Message-ID {message_id}) but the History row could "
+                                          f"not be written ({log_error}). Do not resend; add it to History by hand."))
+        print(f"[Outreach] WARNING: follow-up to lead {lead_id} sent but History could not be written: {log_error}")
+        return "check_delivery", "history_failed", True
+    if not store.update_lead(lead_id, only_if_status=("sending_2",) + runner._SETTLED_ELSEWHERE, status="inactive",
+                             touch2_sent_at=_sql(sent_at), touch2_history_id=history_id,
+                             inactive_reason=INACTIVE_DONE, last_error=None):
+        print(f"[Outreach] WARNING: follow-up to lead {lead_id} sent (History {history_id}) but the lead changed")
+    print(f"[Outreach] day 4 follow-up sent to {email} from {sender.from_email} (lead {lead_id}"
+          f"{', PDF attached' if pdf_path else ''})")
+    return "sent", "", True
+
+
+# ---------------------------------------------------------------- the run
+
+def run_due_followups(*, now: datetime | None = None, sender=None, check_replies_fn=None,
+                      sleep=time.sleep, rng=random.uniform) -> dict:
+    """Send every due follow-up (blocking; the scheduler calls it directly,
+    the app through a thread). Returns {"skipped": "paused" | "weekend" |
+    "reply_check_failed" | "busy" | None, "stop": why the run stopped early,
+    "sent", "stopped" (a reply, bounce or opt out ended the sequence),
+    "inactive", "failed", "deferred" (left for the next run),
+    "check_delivery": lead ids}. Never raises for one lead's failure."""
+    now = _utc(now)
+    result = _blank()
+    result["started_at"] = datetime.now(timezone.utc).isoformat()
+    try:
+        if send_guard.is_paused():
+            result["skipped"] = "paused"
+        elif now.astimezone(IST).weekday() >= 5:
+            result["skipped"] = "weekend"
+        else:
+            _run(result, now, sender, check_replies_fn or reply_checker.check_replies, sleep, rng)
+    except Exception as e:
+        result["stop"] = result["stop"] or "error"
+        result["reason"] = _err(f"{type(e).__name__}: {e}")
+        print(f"[Outreach] follow-up run stopped by an error: {result['reason']}")
+    finally:
+        result["finished_at"] = datetime.now(timezone.utc).isoformat()
+        _save_last_run(result)
+    print(f"[Outreach] follow-up run: skipped={result['skipped']} stop={result['stop']} "
+          f"sent={len(result['sent'])} stopped={len(result['stopped'])} inactive={len(result['inactive'])} "
+          f"failed={len(result['failed'])} deferred={len(result['deferred'])}")
+    return result
+
+
+def _run(result: dict, now: datetime, sender, check, sleep, rng) -> None:
+    try:
+        runner.reset_interrupted()
+    except Exception as e:
+        print(f"[Outreach] could not settle interrupted sends: {e}")
+    due = store.due_followups(now)
+    to_send = []
+    for lead in due:
+        if _past_window(lead, now):
+            if _stop(lead, "inactive", inactive_reason=INACTIVE_WINDOW):
+                result["inactive"].append(lead["id"])
+                print(f"[Outreach] lead {lead['id']} passed day {LAST_DAY} without its follow-up; inactive")
+        else:
+            to_send.append(lead["id"])
+    if not to_send:
+        return
+
+    batch_id = _acquire_lease()
+    if batch_id is None:
+        result["skipped"] = "busy"
+        result["reason"] = "A day 1 batch or another follow-up run is sending; nothing was sent."
+        result["deferred"] = list(to_send)
+        return
+    try:
+        if sender is None:
+            from emailer import get_sender
+            sender = get_sender()
+        attempted = False
+        gap_due = False
+        consecutive = 0
+        for index, lead_id in enumerate(to_send):
+            rest = to_send[index:]
+            if gap_due:
+                if not _gap(sleep, rng, batch_id):
+                    result["stop"], result["deferred"] = "lease_lost", result["deferred"] + rest
+                    break
+                gap_due = False
+            if not runner.lease_held(batch_id):
+                result["stop"], result["deferred"] = "lease_lost", result["deferred"] + rest
+                break
+            # Replies, immediately before this send.
+            summary, why = _scan(check)
+            if summary is None:
+                if not result["sent"] and not attempted:
+                    result["skipped"] = "reply_check_failed"
+                result["stop"], result["reason"] = "reply_check_failed", why
+                result["deferred"] += rest
+                print(f"[Outreach] follow-ups not sent: {why}")
+                break
+            kind, detail, reached = _followup_one(lead_id, sender, now, summary)
+            attempted = attempted or reached
+            try:
+                if runner._heartbeat(batch_id) == 0:
+                    result["stop"] = "lease_lost"
+            except Exception as e:
+                print(f"[Outreach] follow-up lease heartbeat failed: {e}")
+            if kind == "sent":
+                result["sent"].append(lead_id)
+                consecutive = 0
+            elif kind == "failed":
+                result["failed"].append(lead_id)
+                consecutive = consecutive + 1 if reached else consecutive
+            elif kind == "stopped":
+                result["stopped"].append(lead_id)
+            elif kind == "inactive":
+                result["inactive"].append(lead_id)
+            elif kind == "check_delivery":
+                result["check_delivery"].append(lead_id)
+                result["stop"] = detail
+                result["deferred"] += to_send[index + 1:]
+                break
+            elif kind == "deferred":
+                if detail == "legacy_mailbox":
+                    result["deferred"].append(lead_id)
+                else:  # a guard refusal: pause, sender or a cap
+                    result["stop"] = detail
+                    result["deferred"] += rest
+                    break
+            gap_due = gap_due or reached
+            if result["stop"] == "lease_lost":
+                result["deferred"] += to_send[index + 1:]
+                break
+            if consecutive >= MAX_CONSECUTIVE_FAILURES:
+                result["stop"] = "repeated_failures"
+                result["deferred"] += to_send[index + 1:]
+                break
+    finally:
+        try:
+            _release(batch_id, result)
+        except Exception as e:
+            print(f"[Outreach] could not release the follow-up lease: {e}")
+
+
+# ---------------------------------------------------------------- views
+
+def _save_last_run(result: dict) -> None:
+    try:
+        db.set_setting(LAST_RUN_KEY, json.dumps(result))
+    except Exception as e:
+        print(f"[Outreach] could not record the follow-up run: {e}")
+
+
+def last_run() -> dict | None:
+    """The last follow-up run's result (from any process), or None."""
+    try:
+        raw = db.get_setting(LAST_RUN_KEY)
+        return json.loads(raw) if raw else None
+    except Exception:
+        return None
+
+
+def followup_queue(now: datetime | None = None) -> list[dict]:
+    """Leads waiting for their follow-up (sent_1, not archived) and any being
+    sent, soonest due first, for the UI: due now, the last day it may go out,
+    and whether that day has passed."""
+    now = _utc(now)
+    rows = []
+    for lead in store.list_leads(status="sent_1") + store.list_leads(status="sending_2"):
+        due_at = _parse(lead.get("touch2_due_at"))
+        last = last_day(lead)
+        rows.append({
+            "id": lead["id"], "company": lead.get("company"), "email": lead.get("email"),
+            "instagram_handle": lead.get("instagram_handle"), "geography": lead.get("geography"),
+            "status": lead.get("status"), "status_label": service.STATUS_LABELS.get(lead.get("status")),
+            "touch1_sent_at": lead.get("touch1_sent_at"), "touch2_due_at": lead.get("touch2_due_at"),
+            "due": bool(due_at and due_at <= now), "abandon_after": last.isoformat() if last else None,
+            "past_window": _past_window(lead, now), "last_error": lead.get("last_error"),
+            "attach_pdf": bool(getattr(config, "OUTREACH_FOLLOWUP_ATTACH_PDF", True)),
+        })
+    rows.sort(key=lambda r: (r["touch2_due_at"] or "", r["id"]))
+    return rows

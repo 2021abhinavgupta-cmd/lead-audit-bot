@@ -467,6 +467,27 @@ def _settle_interrupted(lead: dict) -> bool:
                              status="failed", last_error=INTERRUPTED_ERROR)
 
 
+INTERRUPTED_FOLLOWUP_ERROR = ("Interrupted while sending the day 4 follow-up. It is never sent again "
+                              "automatically; check the outreach mailbox's Sent folder.")
+INTERRUPTED_FOLLOWUP_SENT_ERROR = ("Interrupted while sending the day 4 follow-up, and History already has a "
+                                   "follow-up to this address, so it may have been delivered. It is never sent "
+                                   "again automatically.")
+
+
+def _settle_interrupted_followup(lead: dict) -> bool:
+    """A lead left in sending_2 by a gone process: check_delivery when History
+    shows a send to the address other than its own day 1 (the follow-up may
+    have gone out), else failed. Never sent again either way (a failed lead
+    with a day 1 on record cannot be retried)."""
+    email = (lead.get("email") or "").strip().lower()
+    maybe_sent = bool(lead.get("touch2_history_id") or (
+        email and db.has_been_emailed(email, exclude_history_ids=[lead.get("touch1_history_id")])))
+    status, error = (("check_delivery", INTERRUPTED_FOLLOWUP_SENT_ERROR) if maybe_sent
+                     else ("failed", INTERRUPTED_FOLLOWUP_ERROR))
+    return store.update_lead(lead["id"], only_if_status=("sending_2",), only_if_updated_at=lead.get("updated_at"),
+                             status=status, last_error=error)
+
+
 def reset_interrupted() -> int:
     """Settle what a gone process left behind (run at app start and on every
     batch start and progress call). A lead in sending_1 is settled only when
@@ -495,6 +516,15 @@ def reset_interrupted() -> int:
         if _settle_interrupted(lead):
             changed += 1
             print(f"[Outreach] lead {lead['id']} was interrupted while sending; check History before retrying")
+    # A follow-up (touch 2) left mid send. The follow-up run holds a lease
+    # row of its own, so while any lease is live nothing is settled.
+    if not live:
+        for lead in store.list_leads(status="sending_2", include_archived=True):
+            if str(lead.get("updated_at") or "") > cutoff:
+                continue
+            if _settle_interrupted_followup(lead):
+                changed += 1
+                print(f"[Outreach] lead {lead['id']} was interrupted while sending its follow-up; never resent")
     stale_batches = [b for b in stale_batches if b != own]
     if stale_batches:
         conn = store._connect()

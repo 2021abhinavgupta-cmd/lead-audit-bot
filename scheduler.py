@@ -1,12 +1,18 @@
 """
-Scheduler — runs the lead ingestion and email batch processes automatically.
+Scheduler: runs lead ingestion, the reply check and the outreach follow-up
+automatically.
+
+The old Sheets drip (main.run_followups) and the Sheets batch sender
+(main.run_batch) are no longer scheduled (outreach rework, spec section 8):
+cold first touches start only from the Outreach tab's batch, and the only
+automated email is the outreach day 4 follow-up (outreach/sequence.py). The
+functions stay in main.py for manual use.
 """
 
 import asyncio
 from apscheduler.schedulers.blocking import BlockingScheduler
 from apscheduler.triggers.cron import CronTrigger
 
-from main import run_batch, run_followups
 from scrapers.google_maps import GoogleMapsScraper
 from scrapers.shopify_dork import ShopifyDorkScraper
 from scrapers.startup_dork import StartupDorkScraper
@@ -32,6 +38,22 @@ def _safe_check_replies():
         print(f"[Replies] Daily check: {summary}")
     except Exception as e:
         print(f"[Replies] Daily check failed (non-fatal): {e}")
+
+
+def _safe_outreach_followups():
+    """
+    The outreach day 4 follow-up run (outreach/sequence.run_due_followups).
+    It scans the reply mailboxes itself right before every send and holds
+    the shared outreach lease, so a web app process running follow-ups or a
+    day 1 batch at the same moment never sends the same follow-up twice.
+    Never raises: one bad run must not take the scheduler down.
+    """
+    try:
+        from outreach import sequence
+        summary = sequence.run_due_followups()
+        print(f"[Outreach] Scheduled follow-up run: {summary}")
+    except Exception as e:
+        print(f"[Outreach] Scheduled follow-up run failed (non-fatal): {e}")
 
 
 async def ingest_leads():
@@ -134,22 +156,12 @@ def start_scheduler():
     _enforce_send_readiness()
     scheduler = BlockingScheduler(timezone="Asia/Kolkata")
     
-    # 1) Send emails Mon-Fri at 10:00 AM IST
-    scheduler.add_job(
-        lambda: asyncio.run(run_batch()),
-        CronTrigger(day_of_week="mon-fri", hour=10, minute=0),
-        name="run_batch_weekdays"
-    )
-    
-    # 1b) Check for replies Mon-Fri at 8:55 AM IST, just before follow-ups
-    # run. run_followups() has no way to know a lead already replied unless
-    # this has run first — check_replies() is the only thing that marks a
-    # lead's Sheet row "replied" (see emailer/reply_checker.py), and without
-    # it a follow-up sequence would happily mail someone who already said
-    # yes or no. Gated on IMAP actually being configured so this doesn't
-    # fire (and log a failure every single day) on a deployment that never
-    # set it up — matches the WARMUP_ENABLED gating pattern just below.
-    # Either the outreach mailbox (OUTREACH_IMAP_*) or the legacy IMAP_* one.
+    # 1) Check for replies Mon-Fri at 8:55 AM IST. The outreach follow-up
+    # scans again right before every send (it never relies on this one), so
+    # this is the daily refresh of the Replies data. Gated on a mailbox
+    # actually being configured so it doesn't fire (and log a failure every
+    # single day) on a deployment that never set one up: either the outreach
+    # mailbox (OUTREACH_IMAP_*) or the legacy IMAP_* one.
     legacy_imap = config.IMAP_HOST and config.IMAP_USER and config.IMAP_PASSWORD
     if legacy_imap or "outreach" in mailbox_labels():
         scheduler.add_job(
@@ -157,26 +169,28 @@ def start_scheduler():
             CronTrigger(day_of_week="mon-fri", hour=8, minute=55),
             name="check_replies_weekdays",
         )
-        print("Reply checking enabled: daily at 08:55 IST, before follow-ups.")
+        print("Reply checking enabled: daily at 08:55 IST.")
     else:
-        print("Reply checking NOT configured (OUTREACH_IMAP_* or IMAP_HOST/IMAP_USER/IMAP_PASSWORD) — "
-              "follow-ups cannot detect replies automatically until this is set.")
+        print("Reply checking NOT configured (OUTREACH_IMAP_* or IMAP_HOST/IMAP_USER/IMAP_PASSWORD): "
+              "the outreach follow-up will not send until the outreach mailbox can be scanned.")
 
-    # 2) Send follow-ups Mon-Fri at 9:00 AM IST
+    # 2) Outreach day 4 follow-ups Mon-Fri at 10:30 AM IST (due from 10:00 IST
+    # on day 4). The run refuses while paused, on weekends, when the reply
+    # scan fails, and while another process holds the outreach lease.
     scheduler.add_job(
-        lambda: asyncio.run(run_followups()),
-        CronTrigger(day_of_week="mon-fri", hour=9, minute=0),
-        name="run_followups_weekdays"
+        _safe_outreach_followups,
+        CronTrigger(day_of_week="mon-fri", hour=10, minute=30),
+        name="outreach_followups_weekdays",
     )
-    
-    # 2) Ingest new leads every Sunday at 8:00 PM IST
+
+    # 3) Ingest new leads every Sunday at 8:00 PM IST
     scheduler.add_job(
         lambda: asyncio.run(ingest_leads()),
         CronTrigger(day_of_week="sun", hour=20, minute=0),
         name="ingest_leads_sunday"
     )
 
-    # 3) Reputation warm-up send, once daily — opt-in via WARMUP_ENABLED so
+    # 4) Reputation warm-up send, once daily — opt-in via WARMUP_ENABLED so
     # deploying this scheduler doesn't silently start sending warm-up mail.
     # This replaces a local Task Scheduler entry that only fired while that
     # machine happened to be on (see CLAUDE.md §13, 2026-08-06 entry) — this

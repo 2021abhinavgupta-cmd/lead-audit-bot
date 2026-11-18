@@ -254,9 +254,12 @@ def test_scheduler_checks_replies_before_sending_followups():
 
     import scheduler
 
+    # The Sheets drip (run_followups_weekdays) was removed on purpose by the
+    # outreach rework (spec section 8); the outreach follow-up replaced it and
+    # also scans replies itself right before every send.
     source = inspect.getsource(scheduler.start_scheduler)
     check_pos = source.index("check_replies_weekdays")
-    followup_pos = source.index("run_followups_weekdays")
+    followup_pos = source.index("outreach_followups_weekdays")
     assert check_pos < followup_pos, "replies must be checked BEFORE follow-ups are sent"
 
 

@@ -51,7 +51,7 @@ LOCKED_STATUSES = ("sending_1", "sent_1", "sending_2", "check_delivery")
 # Statuses whose value follows the handle (needs_research <-> ready).
 _PRE_SEND = ("needs_research", "ready", "queued")
 _RENDERED_CLEARED = {"subject_1": None, "body_1": None, "variant_1": None, "pdf_path": None,
-                     "pdf_sha256": None, "queued_at": None, "batch_id": None}
+                     "pdf_sha256": None, "queued_at": None, "batch_id": None, "subject_2": None, "body_2": None}
 _EMAIL_RE = re.compile(r'^[^@\s,;<>"()\[\]\\]+@[^@\s,;<>"()\[\]\\]+\.[^@\s,;<>"()\[\]\\]+$')
 
 STATUS_LABELS = {
@@ -536,7 +536,10 @@ def _check(lead: dict, manual: dict | None, today: date) -> tuple[list[str], lis
                 outreach_copy.copy_problems(subject, body, allowed=allowed, max_words=outreach_copy.MAX_WORDS)]
     day4_subject = day4_body = ""
     try:
-        day4_subject, day4_body = outreach_copy.render_day4(lead, manual, subject)
+        # Rendered with the PDF line: this is the copy stored for the day 4
+        # follow-up; the sequence drops the line at send time when the PDF is
+        # not attached (outreach_copy.day4_body_for).
+        day4_subject, day4_body = outreach_copy.render_day4(lead, manual, subject, attach_pdf=True)
     except ValueError as e:
         problems.append(f"Day 4 copy: {e}.")
     else:
@@ -628,6 +631,7 @@ def _commit(prepared: dict, pdf: bytes) -> dict:
             lead_id, only_if_status=(lead["status"],), only_if_updated_at=lead.get("updated_at"),
             only_if_active=True, status="queued", subject_1=r["subject"],
             body_1=r["body"], variant_1=r["variant"], pdf_path=path, pdf_sha256=sha,
+            subject_2=r["day4_subject"], body_2=r["day4_body"],
             queued_at=store.now_sql(), last_error=None)
     except ValueError as e:
         changed = False

@@ -393,6 +393,17 @@ def render_day4(lead: dict, audit: dict, original_subject: str, *,
     return subject, body
 
 
+def day4_body_for(body: str, attach_pdf: bool) -> str:
+    """The stored day 4 body (rendered with the PDF line at queue time) as it
+    goes out: the PDF line paragraph is removed when the PDF is not attached.
+    Removing a whole paragraph never adds words or breaks a sentence."""
+    body = body or ""
+    if attach_pdf:
+        return body
+    paragraphs = body.split("\n\n")
+    return "\n\n".join(p for p in paragraphs if p.strip() != DAY4_PDF_LINE)
+
+
 # ---------------------------------------------------------------- checks
 
 def copy_problems(subject: str, body: str, *, allowed: set[str], max_words: int | None = MAX_WORDS,

@@ -767,10 +767,16 @@ class BaseSender:
         return msg
 
     def _build_followup_message(
-        self, to_email: str, subject: str, body: str, in_reply_to: str = ""
+        self, to_email: str, subject: str, body: str, in_reply_to: str = "", *,
+        pdf_path: str | None = None, pdf_name: str | None = None, message_id: str | None = None,
     ) -> MIMEMultipart:
+        """The follow-up: multipart/alternative (text + HTML), threaded to
+        `in_reply_to`. With `pdf_path` it becomes multipart/mixed holding that
+        alternative plus the PDF as an application/pdf attachment (the file
+        must exist: a follow-up whose body mentions the PDF never goes without
+        it). Without a PDF the structure is exactly as before."""
         body = self._with_footer(body, to_email)
-        message_id = make_msgid(domain=self._msgid_domain())
+        message_id = message_id or make_msgid(domain=self._msgid_domain())
         html_body = html_escape(body, quote=False).replace("\n", "<br>")
         pixel = pixel_html(tracking_id_for(message_id))
         html_template = f"""
@@ -780,7 +786,19 @@ class BaseSender:
                 </div>
                 """
 
-        msg = MIMEMultipart("alternative")
+        alt = MIMEMultipart("alternative")
+        alt.attach(MIMEText(body, "plain", "utf-8"))
+        alt.attach(MIMEText(html_template, "html", "utf-8"))
+        if pdf_path:
+            with open(pdf_path, "rb") as f:
+                pdf = MIMEApplication(f.read(), _subtype="pdf")
+            pdf.add_header("Content-Disposition", "attachment", filename=pdf_name or os.path.basename(pdf_path))
+            msg = MIMEMultipart("mixed")
+            msg.attach(alt)
+            msg.attach(pdf)
+        else:
+            msg = alt
+
         msg["Subject"] = subject
         msg["From"] = self._from_header()
         # Same reasoning as the unsubscribe mailto: omit the header rather
@@ -795,9 +813,6 @@ class BaseSender:
             msg["References"] = in_reply_to
         for header, value in self._unsubscribe_headers(to_email).items():
             msg[header] = value
-
-        msg.attach(MIMEText(body, "plain", "utf-8"))
-        msg.attach(MIMEText(html_template, "html", "utf-8"))
         return msg
 
     # --- sending --------------------------------------------------------
@@ -914,6 +929,36 @@ class BaseSender:
             lambda message_id: self._build_designed_message(
                 to_email, subject, text_body, html_body, images, message_id),
             send_kind=send_kind,
+        )
+
+    def send_followup_message(self, to_email: str, subject: str, body: str, in_reply_to: str, *,
+                              pdf_path: str | None = None, pdf_name: str | None = None):
+        """
+        Send the outreach day 4 follow-up exactly as given (the subject is
+        used as is, already "Re: ..."), threaded to `in_reply_to` (the day 1
+        Message-ID), with the PDF attached when `pdf_path` is given.
+
+        Unlike send_followup this raises, like send_email: the caller records
+        every outcome. Returns the Message-ID, or False when the recipient is
+        on the suppression list (nothing sent).
+
+        Raises:
+            send_guard.SendRefused: paused, wrong sender or a cap (kind
+            "followup"), checked first and again before a retry.
+            Exception: the transport's error (smtp_sender's
+            DeliveryUnknownError / NotDeliveredError pass through), with the
+            Message-ID it carried on e.message_id.
+        """
+        send_guard.check(self.from_email, to_email, kind="followup", reply_to=self.reply_to)
+        if db.is_suppressed(to_email):
+            print(f"Skipping follow-up to {to_email}: on the unsubscribe/suppression list")
+            return False
+        return self._send_with_retry(
+            to_email,
+            lambda message_id: self._build_followup_message(
+                to_email, subject, body, in_reply_to, pdf_path=pdf_path, pdf_name=pdf_name,
+                message_id=message_id),
+            send_kind="followup",
         )
 
     def _followup_allowed(self, to_email: str) -> bool:
