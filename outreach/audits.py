@@ -270,19 +270,24 @@ def save_manual_audit(lead_id: int, clean: dict, *, auditor: str) -> dict:
         if shots != row["screenshots"]:
             conn.execute("UPDATE outreach_audits SET screenshots_json = ? WHERE id = ?",
                          (json.dumps(shots), row["id"]))
-        # Bump the lead's version in the same transaction, whatever its status:
-        # a queue commit (service._commit) that read the lead before this save
-        # then fails its updated_at compare and set instead of queueing copy
-        # rendered from the old audit.
-        conn.execute("UPDATE outreach_leads SET updated_at = ? WHERE id = ?", (store.version_stamp(), lead_id))
+        # In the same transaction as the audit: a queued lead goes back to
+        # ready with its rendered copy and PDF cleared (compare and set on
+        # 'queued', so a lead already sending or sent is left alone), and the
+        # lead's version is bumped whatever its status, so a queue commit
+        # (service._commit) that read the lead before this save fails its
+        # updated_at compare and set. No moment exists where the new audit
+        # sits next to the old queued copy.
+        stamp = store.version_stamp()
+        unqueued = conn.execute(
+            "UPDATE outreach_leads SET status = 'ready', subject_1 = NULL, body_1 = NULL, variant_1 = NULL, "
+            "pdf_path = NULL, pdf_sha256 = NULL, queued_at = NULL, batch_id = NULL, updated_at = ? "
+            "WHERE id = ? AND status = 'queued'", (stamp, lead_id)).rowcount > 0
+        conn.execute("UPDATE outreach_leads SET updated_at = ? WHERE id = ?", (stamp, lead_id))
         conn.commit()
         saved = _row(conn, lead_id, "manual")
     finally:
         conn.close()
 
-    unqueued = store.update_lead(
-        lead_id, only_if_status=("queued",), status="ready", subject_1=None, body_1=None,
-        variant_1=None, pdf_path=None, pdf_sha256=None, queued_at=None, batch_id=None)
     if unqueued and lead.get("pdf_path"):
         from outreach import service  # lazy: service imports this module
         service.remove_stale_pdf(lead_id, lead["pdf_path"])

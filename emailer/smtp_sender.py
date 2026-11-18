@@ -27,7 +27,14 @@ class DeliveryUnknownError(Exception):
     have been delivered. Permanent on purpose: a retry could send it twice."""
 
 
-class RecipientRefusedError(Exception):
+class NotDeliveredError(Exception):
+    """A permanent failure that certainly delivered nothing to the recipient:
+    the login, TLS or configuration failed, or the server gave an explicit 5xx
+    refusal before the message data. Safe to retry by hand without checking
+    the Sent folder (outreach/runner.py relies on this)."""
+
+
+class RecipientRefusedError(NotDeliveredError):
     """The server accepted the message for other envelope recipients but
     refused the primary recipient. Permanent: nothing reached the lead."""
 
@@ -98,7 +105,7 @@ class SMTPSender(BaseSender):
         only logged.
         """
         if not (self.host and self.user and self._password):
-            raise Exception(
+            raise NotDeliveredError(
                 "SMTP transport is not configured: set OUTREACH_SMTP_HOST, "
                 "OUTREACH_SMTP_USER and OUTREACH_SMTP_PASSWORD"
             )
@@ -152,23 +159,23 @@ class SMTPSender(BaseSender):
         temporary one (4xx, dropped connection, timeout) is safe to retry."""
         if isinstance(e, smtplib.SMTPAuthenticationError):
             # Retrying a bad credential just delays the same failure.
-            return Exception(
+            return NotDeliveredError(
                 f"{self.host} rejected the login for {self.user}: {e}. Check "
                 "OUTREACH_SMTP_PASSWORD (for Google Workspace, an App Password with "
                 "2-Step Verification on, not the account password)."
             )
         if isinstance(e, smtplib.SMTPNotSupportedError):
-            return Exception(
+            return NotDeliveredError(
                 f"{self.host}:{self.port} does not support STARTTLS ({e}); use the provider's "
                 "submission port (587 with STARTTLS, or 465 for implicit TLS)."
             )
         if isinstance(e, ssl.SSLError):
             # Includes a certificate that does not verify: never worth retrying.
-            return Exception(f"TLS with {self.host}:{self.port} failed: {e}")
+            return NotDeliveredError(f"TLS with {self.host}:{self.port} failed: {e}")
         if isinstance(e, smtplib.SMTPSenderRefused):
             if 400 <= e.smtp_code < 500:
                 return TransientSendError(f"SMTP temporary refusal of the sender {e.smtp_code}: {e.smtp_error}")
-            return Exception(
+            return NotDeliveredError(
                 f"{self.host} refused the sender address {self.from_email}: {e}. It must be "
                 "the authenticated mailbox or an alias it is allowed to send as."
             )
@@ -176,11 +183,12 @@ class SMTPSender(BaseSender):
             codes = [code for code, _ in (e.recipients or {}).values()]
             if codes and all(400 <= c < 500 for c in codes):
                 return TransientSendError(f"SMTP temporary refusal of the recipients: {e.recipients}")
-            return Exception(f"{self.host} refused the recipient {to_email}: {e.recipients}")
+            return NotDeliveredError(f"{self.host} refused the recipient {to_email}: {e.recipients}")
         if isinstance(e, smtplib.SMTPResponseException):
             if 400 <= e.smtp_code < 500:
                 return TransientSendError(f"SMTP temporary error {e.smtp_code}: {e.smtp_error}")
-            return Exception(f"SMTP error {e.smtp_code}: {e.smtp_error}")
+            # An explicit 5xx reply before the message data: nothing was taken.
+            return NotDeliveredError(f"SMTP error {e.smtp_code}: {e.smtp_error}")
         if isinstance(e, (smtplib.SMTPServerDisconnected, socket.timeout, OSError)):
             return TransientSendError(f"SMTP connection problem ({self.host}:{self.port}): {e}")
         return Exception(f"SMTP error ({self.host}): {e}")

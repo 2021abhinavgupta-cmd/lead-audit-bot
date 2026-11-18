@@ -15,7 +15,7 @@
 ## Global Constraints
 
 - Branch `feat/outreach-rework`. One commit per task. Never commit to `main`. Commit bodies plain ASCII.
-- **Schema versions:** current max is **v17** (`storage/db.py:330-338`). This plan adds **v18** (`app_settings`, Task 1), **v19** (`outreach_leads`, `outreach_batches`, `import_leads.archived_reason/archived_at`, Task 4), **v20** (`outreach_audits`, Task 5), **v21** (`email_history.delivery_status`, Task 8: taken during Task 8 for the delivery unknown flag), **v22** (`email_replies` reply inbox columns, Task 10). Re-read the max version before each migration; if another branch already took a number, take the next free one and update this plan. Every `ALTER TABLE ADD COLUMN` skips a column that already exists (the v17 pattern).
+- **Schema versions:** current max is **v17** (`storage/db.py:330-338`). This plan adds **v18** (`app_settings`, Task 1), **v19** (`outreach_leads`, `outreach_batches`, `import_leads.archived_reason/archived_at`, Task 4), **v20** (`outreach_audits`, Task 5), **v21** (`email_history.delivery_status`, Task 8: taken during Task 8 for the delivery unknown flag), **v22** (`outreach_batches.heartbeat_at`, `outreach_leads.reached_transport`, Task 8 review fixes), **v23** (`email_replies` reply inbox columns, Task 10). Re-read the max version before each migration; if another branch already took a number, take the next free one and update this plan. Every `ALTER TABLE ADD COLUMN` skips a column that already exists (the v17 pattern).
 - **Defaults:** sending paused when the `app_settings` row `sending_paused` is missing; `MAIN_SENDING_DOMAINS="mmga.agency"`; `OUTREACH_REQUIRED=true`; `OUTREACH_PROVIDER="smtp"`; `OUTREACH_SMTP_HOST="smtp.gmail.com"`, `OUTREACH_SMTP_PORT=587`, `OUTREACH_IMAP_HOST="imap.gmail.com"`; `WEEKLY_SEND_CAP=30`; `WEEKLY_SEND_WARN=25`; week starts Monday 00:00 `Asia/Kolkata`; `DAILY_EMAIL_LIMIT` unchanged (50); `LEGACY_COLD_SENDS=false`; `OUTREACH_PROOF_LINE=""`; `REPLY_POLL_MINUTES=15`; `OUTREACH_SEND_GAP_MIN_S=60`, `OUTREACH_SEND_GAP_MAX_S=240`; follow-up due 10:00 IST on day 4 (day 1 = send date + 3 days), weekdays only, abandoned after day 9; `MIN_SEND_SCORE=4`; followers sweet spot 5,000 to 500,000; "posts regularly" = `posts_last_30_days >= 4`; day 1 body at most 100 words; `brand_observation` at most 35 words; follow-up points 3 to 5; manual findings 1 to 8; screenshot upload at most 5 MB decoded, PNG or JPEG.
 - **HTTP codes:** paused `423 {"code":"sending_paused"}`; sender problems `409 {"code":"main_domain_sender"|"outreach_sender_missing"|"outreach_not_ready"}`; caps `429 {"code":"weekly_cap"|"daily_cap"}`; legacy cold `409 {"code":"legacy_cold_disabled"}`; mixed geography `409 {"code":"mixed_geography"}`; missing variables `409 {"code":"missing_variables","missing":[...]}`. Every `detail` is a dict with `message` and `code`, except the existing daily cap message strings in `/api/send` and `/api/send-followup`, which stay word for word (`ImportView.jsx:333` matches them).
 - **Guard access:** always `from emailer import send_guard` then `send_guard.check(...)`. Never `from emailer.send_guard import check` (the conftest fixture patches the module attribute).
@@ -31,7 +31,7 @@
 2. Are the caps counted from `email_history` for every path, and is every send path logging a row with the real sender address?
 3. Does any reply (genuine, matched by thread or address) stop the day 4 touch, including a reply that arrives between the reply check and the send?
 4. Do hand written audits and rendered copy obey the copy rules, and can a number reach an email that the auditor did not record?
-5. Do migrations v18 to v22 run cleanly on a copy of the real database (including a rerun) and does `log_reply` preserve tags and seen flags on a rescan?
+5. Do migrations v18 to v23 run cleanly on a copy of the real database (including a rerun) and does `log_reply` preserve tags and seen flags on a rescan?
 
 ---
 
@@ -404,16 +404,16 @@
 
 ---
 
-### Task 10: Replies inbox backend (tags, snippet, unsubscribe) and weekly analytics (schema v22)
+### Task 10: Replies inbox backend (tags, snippet, unsubscribe) and weekly analytics (schema v23)
 
 **Files:**
 - Create: `outreach/analytics.py`, `test_outreach_replies.py`
-- Modify: `storage/db.py` (v22, `log_reply` upsert, reply inbox queries), `emailer/reply_checker.py` (from name, snippet, mailbox label, lead id), `app.py` (routes)
+- Modify: `storage/db.py` (v23, `log_reply` upsert, reply inbox queries), `emailer/reply_checker.py` (from name, snippet, mailbox label, lead id), `app.py` (routes)
 
 **Interfaces:**
 - Consumes: `email_replies`, `email_history`, `email_opens` (`db.get_open_summary`), `outreach_leads`, `db.add_suppression`, `db.get_co_recipients`.
 - Produces:
-  - v22 columns on `email_replies`: `from_name TEXT`, `snippet TEXT`, `tag TEXT DEFAULT ''`, `tagged_at DATETIME`, `seen_at DATETIME`, `outreach_lead_id INTEGER`, `mailbox TEXT`.
+  - v23 columns on `email_replies`: `from_name TEXT`, `snippet TEXT`, `tag TEXT DEFAULT ''`, `tagged_at DATETIME`, `seen_at DATETIME`, `outreach_lead_id INTEGER`, `mailbox TEXT`.
   - `db.log_reply(..., from_name: str = "", snippet: str = "", mailbox: str = "", outreach_lead_id: int | None = None)` using `INSERT ... ON CONFLICT(reply_message_id) DO UPDATE SET` the scan fields only (never `tag`, `tagged_at`, `seen_at`).
   - `REPLY_TAGS = ("hot", "follow_up", "not_now", "unsubscribe", "meeting_booked")`; `db.list_reply_inbox(filter: str = "all") -> list[dict]` (genuine replies only; joins company from history / outreach lead), `db.set_reply_tag(reply_id: str, tag: str) -> dict`, `db.mark_replies_seen(ids: list[str]) -> int`, `db.unread_reply_count() -> int`.
   - `reply_checker._snippet(body_text: str) -> str` (de-quoted, whitespace collapsed, 280 chars).
@@ -421,7 +421,7 @@
   - Routes: `GET /api/outreach/replies?filter=`, `POST /api/outreach/replies/tag {"id", "tag"}` (tag `""` clears), `POST /api/outreach/replies/seen {"ids"}`, `GET /api/outreach/replies/unread-count` (600/60s), `GET /api/outreach/analytics/weekly`.
 
 - [ ] **Step 1: Write the failing tests:**
-  - `test_v22_migration_rerunnable`.
+  - `test_v23_migration_rerunnable`.
   - `test_rescan_keeps_tag_and_seen` (log, tag, mark seen, log the same reply again -> tag and seen kept).
   - `test_snippet_is_dequoted_and_capped`.
   - `test_inbox_excludes_auto_replies_and_bounces_and_shows_company`.
@@ -439,7 +439,7 @@
 
 - [ ] **Step 4: Run** `pytest test_outreach_replies.py test_reply_detection.py test_open_tracking.py -v`, then `pytest -q`.
 
-- [ ] **Step 5: Commit** `git commit -m "feat(outreach): replies inbox with tags and snippets, unsubscribe tag suppresses, weekly analytics (schema v22)"`
+- [ ] **Step 5: Commit** `git commit -m "feat(outreach): replies inbox with tags and snippets, unsubscribe tag suppresses, weekly analytics (schema v23)"`
 
 ---
 
@@ -496,7 +496,7 @@
 ### Task 13: Documentation, changelog, env template, trial gate
 
 **Files:**
-- Modify: `CLAUDE.md` (new section 5.16 "Outreach rework", rows in section 4 for every new env var, section 9 tables v18 to v22, section 10 Outreach tab and banner, section 12 scheduler job change, section 13 changelog row dated 2026-11-17), `.env.example` (all `OUTREACH_*`, `MAIN_SENDING_DOMAINS`, `WEEKLY_SEND_*`, `LEGACY_COLD_SENDS`, `OUTREACH_PROOF_LINE`, `REPLY_POLL_MINUTES`), `test_docs_outreach.py`
+- Modify: `CLAUDE.md` (new section 5.16 "Outreach rework", rows in section 4 for every new env var, section 9 tables v18 to v23, section 10 Outreach tab and banner, section 12 scheduler job change, section 13 changelog row dated 2026-11-17), `.env.example` (all `OUTREACH_*`, `MAIN_SENDING_DOMAINS`, `WEEKLY_SEND_*`, `LEGACY_COLD_SENDS`, `OUTREACH_PROOF_LINE`, `REPLY_POLL_MINUTES`), `test_docs_outreach.py`
 
 **Interfaces:** none (docs). `test_docs_outreach.py`: every new `config.py` name added by this plan appears in `CLAUDE.md` section 4 and in `.env.example`; `CLAUDE.md` states "current schema version is **21**" (or the real max if renumbered).
 
@@ -504,7 +504,7 @@
 - [ ] **Step 2: Run** it — fails.
 - [ ] **Step 3: Write the docs.** Section 5.16 covers: the pause and what it covers (and how to resume), the outreach sender and readiness, the caps, the legacy cold guard, the Outreach tab and lead model, D5 assisted audit intake (endpoint shapes so a controller session can post audits, the copy rules a manual audit must pass), copy formula, sequence and statuses, replies inbox and poller, analytics, the user's out of app checklist (spec section 12), and the **trial gate (pending, needs user)** from spec section 13: seed inbox sends, reply stop check, a day 4 with PDF to a seed inbox, then the first 10 to 15 real sends in batches of at most 5 with the user reading each email, then one week of watching bounces and replies before using the full cap; scale only after a reply rate above 10%.
 - [ ] **Step 4: Run** `pytest -q` (full suite green).
-- [ ] **Step 5: Commit** `git commit -m "docs: CLAUDE.md outreach rework section, env vars, schema v18 to v22, changelog, trial gate"`
+- [ ] **Step 5: Commit** `git commit -m "docs: CLAUDE.md outreach rework section, env vars, schema v18 to v23, changelog, trial gate"`
 
 ---
 

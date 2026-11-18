@@ -441,6 +441,30 @@ def test_an_audit_save_racing_the_queue_commit_fails_its_compare_and_set(env, mo
     assert store.get_lead(lead_id)["status"] == "ready"
 
 
+def test_an_audit_save_unqueues_in_the_same_transaction_as_the_audit(env, monkeypatch):
+    """The un-queue is not a second write after the audit commit: with
+    store.update_lead failing the save still leaves the lead ready, copy
+    cleared, version bumped (never the new audit next to the old copy)."""
+    lead_id = _queueable(env)
+    assert env.post(f"/api/outreach/leads/{lead_id}/queue").status_code == 200
+    before = store.get_lead(lead_id)
+
+    def refuse(*a, **k):
+        raise RuntimeError("a second write would fail here")
+
+    clean, problems = audits.validate_manual_audit(
+        _audit(brand_observation="A different observation about the grid."), lead=before)
+    assert not problems
+    with monkeypatch.context() as m:
+        m.setattr(store, "update_lead", refuse)
+        saved = audits.save_manual_audit(lead_id, clean, auditor="Claude")
+    lead = store.get_lead(lead_id)
+    assert saved["unqueued"] is True
+    assert lead["status"] == "ready" and not lead["subject_1"] and not lead["body_1"]
+    assert not lead["pdf_path"] and not lead["queued_at"]
+    assert lead["updated_at"] != before["updated_at"]
+
+
 def test_patch_on_queued_lead_unqueues_and_removes_rendered_copy(env):
     lead_id = _queueable(env)
     assert env.post(f"/api/outreach/leads/{lead_id}/queue").status_code == 200

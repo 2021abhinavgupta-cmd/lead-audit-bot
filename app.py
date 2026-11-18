@@ -3653,6 +3653,11 @@ async def outreach_batch_progress(
     _auth: None = Depends(require_api_key),
     _rl: None = Depends(OUTREACH_BATCH_PROGRESS_RATE_LIMIT),
 ):
+    # Settle sends a gone process left behind (stale lease only).
+    try:
+        await asyncio.to_thread(outreach_runner.reset_interrupted)
+    except Exception as e:
+        print(f"[Outreach] Could not settle interrupted sends: {e}")
     return outreach_runner.progress()
 
 

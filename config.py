@@ -376,6 +376,11 @@ OUTREACH_AUDIT_MAX_AGE_DAYS = _env_int("OUTREACH_AUDIT_MAX_AGE_DAYS", 14)
 # blast.
 OUTREACH_SEND_GAP_MIN_S = _env_int("OUTREACH_SEND_GAP_MIN_S", 60)
 OUTREACH_SEND_GAP_MAX_S = _env_int("OUTREACH_SEND_GAP_MAX_S", 240)
+# A running batch's lease: its process refreshes outreach_batches.heartbeat_at
+# every few seconds. Another process (a second app or a restart) treats the
+# batch as live, refuses a new batch and leaves its leads alone until the
+# heartbeat is older than this many seconds.
+OUTREACH_BATCH_LEASE_S = _env_int("OUTREACH_BATCH_LEASE_S", 300)
 
 # Probe a guessed contact address against its mail server before trusting it
 # (enrichment/decision_maker.py). When a name comes from LinkedIn but no

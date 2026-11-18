@@ -332,6 +332,40 @@ def test_a_refused_primary_recipient_is_a_permanent_error(ready, fake_smtp):
     assert len(fake_smtp.instances) == 1, "never retried"
 
 
+@pytest.mark.parametrize("phase,exc", [
+    ("login", smtplib.SMTPAuthenticationError(535, b"bad credentials")),
+    ("starttls", ssl.SSLCertVerificationError("certificate verify failed")),
+    ("starttls", smtplib.SMTPNotSupportedError("STARTTLS extension not supported")),
+    ("before_data", smtplib.SMTPSenderRefused(553, b"not allowed", OUTREACH)),
+    ("before_data", smtplib.SMTPRecipientsRefused({"lead@shop-example.com": (550, b"no such user")})),
+    ("before_data", smtplib.SMTPResponseException(554, b"policy")),
+])
+def test_definite_non_deliveries_are_not_delivered_errors(ready, fake_smtp, phase, exc):
+    from emailer.smtp_sender import NotDeliveredError
+    fake_smtp.script = {phase: exc}
+    with pytest.raises(NotDeliveredError):
+        get_sender().send_email("lead@shop-example.com", "Subj", "Body")
+
+
+@pytest.mark.parametrize("phase,exc", [
+    ("data", smtplib.SMTPDataError(554, b"rejected")),        # a reply to DATA: not on the definite list
+    ("after_data", socket.timeout("timed out")),               # delivery unknown
+])
+def test_failures_once_data_started_are_not_marked_not_delivered(ready, fake_smtp, phase, exc):
+    from emailer.smtp_sender import NotDeliveredError
+    fake_smtp.script = {phase: exc}
+    with pytest.raises(Exception) as raised:
+        get_sender().send_email("lead@shop-example.com", "Subj", "Body")
+    assert not isinstance(raised.value, NotDeliveredError)
+
+
+def test_a_refused_primary_recipient_is_a_not_delivered_error(ready, fake_smtp):
+    from emailer.smtp_sender import NotDeliveredError
+    fake_smtp.script = {"refused": {"lead@shop-example.com": (550, b"no such user")}}
+    with pytest.raises(NotDeliveredError):
+        get_sender().send_email("lead@shop-example.com", "Subj", "Body")
+
+
 def test_a_delivery_unknown_error_carries_the_message_id_it_was_sent_with(ready, fake_smtp):
     fake_smtp.script = {"after_data": socket.timeout("timed out")}
     with pytest.raises(Exception) as raised:

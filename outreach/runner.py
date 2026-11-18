@@ -4,18 +4,26 @@ Day 1 batch sender (Task 8): the only place a cold first touch goes out.
 One batch at a time, one geography per batch (owner brief: never mix
 geographies), at most the weekly and daily remaining, paced with a random
 OUTREACH_SEND_GAP_MIN_S to OUTREACH_SEND_GAP_MAX_S gap between two sends
-(none after the last). The importer/audit_runner.py pattern: one module level
-asyncio.Task, progress in a module dict, cancel stops before the next send.
+(none after the last; the minimum never goes below 30 s). The
+importer/audit_runner.py pattern: one module level asyncio.Task, progress in a
+module dict, cancel stops before the next send.
+
+One batch at a time across processes too: the running batch holds a lease in
+its outreach_batches row (heartbeat_at, refreshed every few seconds while it
+runs and after each send). Another process refuses to start a batch while a
+lease is fresher than OUTREACH_BATCH_LEASE_S, and never settles a live
+batch's leads.
 
 Right before EVERY send, _send_one runs every gate again on the lead as it is
-now (not as it was when the batch started): still queued and not archived, no
-genuine reply on record (-> replied_manual), not suppressed (-> unsubscribed),
-every queue blocker of outreach.service (audit age, already emailed, duplicate
-active lead, score, industry, geography, mailbox), the copy rules on the exact
-stored subject and body that will go out, the variant and the stored PDF.
-Then the send guard (pause, outreach sender, caps). Only then is the lead
-claimed (compare and set queued -> sending_1), and only a claimed lead reaches
-the transport, so it can never be sent twice.
+now (not as it was when the batch started): still queued, not archived and
+still in the batch's geography, no genuine reply on record
+(-> replied_manual), not suppressed (-> unsubscribed), every queue blocker of
+outreach.service (audit age, already emailed, duplicate active lead, score,
+industry, geography, mailbox), the copy rules on the exact stored subject and
+body that will go out, the variant and the stored PDF. Then the send guard
+(pause, outreach sender, caps). Only then is the lead claimed (compare and set
+queued -> sending_1 on the row as checked, same geography), and only a claimed
+lead reaches the transport, so it can never be sent twice.
 
 Outcomes of one send:
 - sent: email_history row (variant, real Message-ID, the real sender
@@ -24,6 +32,10 @@ Outcomes of one send:
   batch stops, the rest stay queued.
 - transport error: lead failed with the error. Retrying is the owner's call
   (retry_failed re-runs every check and queues it again; never automatic).
+  Unless the error is a known definite non delivery (smtp_sender's
+  NotDeliveredError: refused recipient, login, TLS, an explicit 5xx before
+  the data), the lead keeps reached_transport and a retry needs the owner to
+  confirm the Sent folder has nothing.
 - delivery unknown (the SMTP connection dropped during or after DATA): never
   retried. A History row flagged delivery_status "unknown" is written so the
   caps and reply matching see it, the lead goes to check_delivery (manual
@@ -39,14 +51,17 @@ from zoneinfo import ZoneInfo
 
 import config
 from emailer import send_guard
-from emailer.smtp_sender import DeliveryUnknownError
+from emailer.smtp_sender import DeliveryUnknownError, NotDeliveredError
 from outreach import leads, service, store
 from outreach import copy as outreach_copy
 from storage import db
 
 IST = ZoneInfo("Asia/Kolkata")
 _SQL_TIME = "%Y-%m-%d %H:%M:%S"
+_STAMP = "%Y-%m-%d %H:%M:%S.%f"
 _ERROR_MAX = 500
+# The gap can be configured, but never turned off.
+MIN_GAP_FLOOR_S = 30
 
 INTERRUPTED_ERROR = "Interrupted while sending. Check History before retrying."
 INTERRUPTED_SENT_ERROR = (
@@ -57,8 +72,9 @@ INTERRUPTED_SENT_ERROR = (
 # Plain transport failures in a row before the batch stops (a bad password
 # would otherwise fail every lead of the batch one by one).
 MAX_CONSECUTIVE_FAILURES = 2
-# Stops that leave the lead they happened on still queued.
-_DELIVERY_STOPS = ("delivery_unknown", "history_failed", "error")
+# Stops where the lead they happened on was sent or may have been: it left
+# the queue for check_delivery.
+_CHECK_DELIVERY_STOPS = ("delivery_unknown", "history_failed")
 
 _task: asyncio.Task | None = None
 _running = False
@@ -91,10 +107,19 @@ def _today() -> date:
     return _now().astimezone(IST).date()
 
 
-def _sql(when: datetime) -> str:
+def _utc_naive(when: datetime) -> datetime:
     if when.tzinfo is not None:
         when = when.astimezone(timezone.utc).replace(tzinfo=None)
-    return when.strftime(_SQL_TIME)
+    return when
+
+
+def _sql(when: datetime) -> str:
+    return _utc_naive(when).strftime(_SQL_TIME)
+
+
+def _stamp(when: datetime | None = None) -> str:
+    """UTC with microseconds, the same form as outreach_leads.updated_at."""
+    return _utc_naive(when or _now()).strftime(_STAMP)
 
 
 def _err(text) -> str:
@@ -115,9 +140,54 @@ def touch2_due_at(sent_at: datetime) -> str:
 
 
 def _gap_bounds() -> tuple[float, float]:
-    low = max(0, int(getattr(config, "OUTREACH_SEND_GAP_MIN_S", 60) or 0))
-    high = max(0, int(getattr(config, "OUTREACH_SEND_GAP_MAX_S", 240) or 0))
-    return (high, low) if high < low else (low, high)
+    low = max(MIN_GAP_FLOOR_S, int(getattr(config, "OUTREACH_SEND_GAP_MIN_S", 60) or 0))
+    high = max(low, int(getattr(config, "OUTREACH_SEND_GAP_MAX_S", 240) or 0))
+    return low, high
+
+
+# ---------------------------------------------------------------- lease
+
+def _lease_s() -> int:
+    return max(60, int(getattr(config, "OUTREACH_BATCH_LEASE_S", 300) or 300))
+
+
+def _heartbeat_every() -> float:
+    return max(1.0, min(30.0, _lease_s() / 3))
+
+
+def _lease_cutoff() -> str:
+    """A heartbeat or claim older than this is stale (its process is gone)."""
+    return _stamp(_now() - timedelta(seconds=_lease_s()))
+
+
+def _live_batch_ids(conn) -> set[int]:
+    rows = conn.execute("SELECT id FROM outreach_batches WHERE status = 'running' AND heartbeat_at IS NOT NULL "
+                        "AND heartbeat_at > ?", (_lease_cutoff(),)).fetchall()
+    return {r[0] for r in rows}
+
+
+def _heartbeat(batch_id: int) -> None:
+    conn = store._connect()
+    try:
+        conn.execute("UPDATE outreach_batches SET heartbeat_at = ? WHERE id = ? AND status = 'running'",
+                     (_stamp(), batch_id))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+async def _beat(batch_id: int) -> None:
+    """Keep this batch's lease fresh while it runs (gaps last up to minutes)."""
+    while True:
+        await asyncio.sleep(_heartbeat_every())
+        try:
+            await asyncio.to_thread(_heartbeat, batch_id)
+        except Exception as e:
+            print(f"[Outreach] batch {batch_id} heartbeat failed: {e}")
+
+
+def _batch_running_error() -> service.FlowError:
+    return _fail(409, "A batch is already sending. Wait for it to finish or cancel it.", "batch_running")
 
 
 # ---------------------------------------------------------------- send time gates
@@ -158,10 +228,24 @@ def _log(lead: dict, sender, subject: str, body: str, message_id: str, delivery_
         sector=lead.get("industry") or "", delivery_status=delivery_status)
 
 
-def _send_one(lead_id: int, batch_id: int, sender) -> str:
+def _log_with_retry(lead: dict, sender, subject: str, body: str, message_id: str,
+                    delivery_status: str = "") -> tuple[int | None, Exception | None]:
+    """(history id, None), or (None, the last error) after two failed writes."""
+    last_error = None
+    for _attempt in range(2):
+        try:
+            return _log(lead, sender, subject, body, message_id, delivery_status), None
+        except Exception as e:
+            last_error = e
+    return None, last_error
+
+
+def _send_one(lead_id: int, batch_id: int, sender, geography: str | None = None) -> str:
     """Re-check, claim, send and record one lead. Returns "sent",
     "skipped:<reason>", "failed:<error>" or "stopped:<code>" (the batch must
-    stop). Blocking: the runner calls it through asyncio.to_thread."""
+    stop). `geography` is the batch's: a lead moved to another geography
+    since the batch started is skipped. Blocking: the runner calls it through
+    asyncio.to_thread."""
     lead = store.get_lead(lead_id)
     if lead is None:
         return "skipped:not_found"
@@ -169,6 +253,12 @@ def _send_one(lead_id: int, batch_id: int, sender) -> str:
         return "skipped:not_queued"
     if lead.get("archived_at"):
         return "skipped:archived"
+    if geography is not None and lead.get("geography") != geography:
+        store.update_lead(lead_id, only_if_status=("queued",),
+                          last_error=f"Not sent in batch {batch_id}: the lead is no longer in its geography "
+                                     f"({geography}). Send it in a batch of its own geography.")
+        print(f"[Outreach] lead {lead_id} moved out of the batch geography {geography}; not sent")
+        return "skipped:geography"
     email = (lead.get("email") or "").strip().lower()
 
     if email and db.has_genuine_reply_from(email):
@@ -195,9 +285,13 @@ def _send_one(lead_id: int, batch_id: int, sender) -> str:
         print(f"[Outreach] batch {batch_id} stopped before lead {lead_id}: {e.message}")
         return f"stopped:{e.code}"
 
-    # Claim: only the row exactly as checked above, still queued and active.
+    # Claim: only the row exactly as checked above (same updated_at), still
+    # queued, active and in the checked geography. reached_transport is set
+    # here, right before the transport call, and cleared only when it is
+    # certain that nothing was delivered.
     if not store.update_lead(lead_id, only_if_status=("queued",), only_if_updated_at=lead.get("updated_at"),
-                             only_if_active=True, status="sending_1", batch_id=batch_id):
+                             only_if_active=True, only_if_geography=lead.get("geography"),
+                             status="sending_1", batch_id=batch_id, reached_transport=True):
         return "skipped:changed"
 
     subject, body = lead["subject_1"], lead["body_1"]
@@ -206,19 +300,27 @@ def _send_one(lead_id: int, batch_id: int, sender) -> str:
     except send_guard.SendRefused as e:
         # Raised before the transport (or before a retry of a transient
         # failure that delivered nothing): put the lead back.
-        store.update_lead(lead_id, only_if_status=("sending_1",), status="queued")
+        store.update_lead(lead_id, only_if_status=("sending_1",), status="queued", reached_transport=False)
         print(f"[Outreach] batch {batch_id} stopped at lead {lead_id}: {e.message}")
         return f"stopped:{e.code}"
     except DeliveryUnknownError as e:
         return _delivery_unknown(lead, sender, subject, body, e)
+    except NotDeliveredError as e:
+        error = _err(str(e) or type(e).__name__)
+        store.update_lead(lead_id, only_if_status=("sending_1",), status="failed", last_error=error,
+                          reached_transport=False)
+        print(f"[Outreach] day 1 to lead {lead_id} not delivered: {error}")
+        return f"failed:{error}"
     except Exception as e:
+        # Not known to be a non delivery (an SES or provider error after the
+        # hand over): reached_transport stays, a retry needs confirmation.
         error = _err(str(e) or type(e).__name__)
         store.update_lead(lead_id, only_if_status=("sending_1",), status="failed", last_error=error)
         print(f"[Outreach] day 1 to lead {lead_id} failed: {error}")
         return f"failed:{error}"
     if not message_id:
         # BaseSender's last moment suppression check: nothing was sent.
-        store.update_lead(lead_id, only_if_status=("sending_1",), status="unsubscribed",
+        store.update_lead(lead_id, only_if_status=("sending_1",), status="unsubscribed", reached_transport=False,
                           last_error="On the suppression list, so day 1 was not sent.")
         return "skipped:suppressed"
     return _record_sent(lead, batch_id, sender, subject, body, message_id)
@@ -229,10 +331,8 @@ def _delivery_unknown(lead: dict, sender, subject: str, body: str, e: Exception)
     batch stopped. Never retried: a retry could deliver it twice."""
     lead_id = lead["id"]
     message_id = getattr(e, "message_id", "") or ""
-    history_id = None
-    try:
-        history_id = _log(lead, sender, subject, body, message_id, delivery_status="unknown")
-    except Exception as log_error:
+    history_id, log_error = _log_with_retry(lead, sender, subject, body, message_id, delivery_status="unknown")
+    if history_id is None:
         print(f"[Outreach] WARNING: could not log the delivery unknown send to lead {lead_id}: {log_error}")
     store.update_lead(lead_id, only_if_status=("sending_1",), status="check_delivery",
                       touch1_message_id=message_id or None, touch1_history_id=history_id,
@@ -245,13 +345,7 @@ def _delivery_unknown(lead: dict, sender, subject: str, body: str, e: Exception)
 def _record_sent(lead: dict, batch_id: int, sender, subject: str, body: str, message_id: str) -> str:
     lead_id = lead["id"]
     sent_at = _now()
-    history_id, log_error = None, None
-    for _attempt in range(2):
-        try:
-            history_id = _log(lead, sender, subject, body, message_id)
-            break
-        except Exception as e:
-            log_error = e
+    history_id, log_error = _log_with_retry(lead, sender, subject, body, message_id)
     if history_id is None:
         # It was sent, but neither the caps nor the "never twice" check can
         # see it: park it for the owner and stop the batch.
@@ -275,49 +369,78 @@ def _record_sent(lead: dict, batch_id: int, sender, subject: str, body: str, mes
 # ---------------------------------------------------------------- interrupted sends
 
 def _settle_interrupted(lead: dict) -> bool:
-    """A lead left in sending_1 (crash or an unexpected error mid send). If
-    anything says the send may have happened (a History row to the address,
-    a recorded Message-ID) it goes to check_delivery and is never resent;
-    otherwise failed with INTERRUPTED_ERROR (a retry then needs the owner to
-    confirm the Sent folder has nothing)."""
+    """A lead left in sending_1 by a process that is gone (or an unexpected
+    error mid send). If anything says the send may have happened (a History
+    row to the address, a recorded Message-ID) it goes to check_delivery and
+    is never resent; otherwise failed with INTERRUPTED_ERROR (a retry then
+    needs the owner to confirm the Sent folder has nothing). Compare and set
+    on the row as read, so a lead a live process just touched is left alone."""
     email = (lead.get("email") or "").strip().lower()
     maybe_sent = bool(lead.get("touch1_message_id") or lead.get("touch1_history_id")
                       or (email and db.has_been_emailed(email)))
     if maybe_sent:
-        return store.update_lead(lead["id"], only_if_status=("sending_1",), status="check_delivery",
-                                 last_error=INTERRUPTED_SENT_ERROR)
-    return store.update_lead(lead["id"], only_if_status=("sending_1",), status="failed",
-                             last_error=INTERRUPTED_ERROR)
+        return store.update_lead(lead["id"], only_if_status=("sending_1",), only_if_updated_at=lead.get("updated_at"),
+                                 status="check_delivery", last_error=INTERRUPTED_SENT_ERROR)
+    return store.update_lead(lead["id"], only_if_status=("sending_1",), only_if_updated_at=lead.get("updated_at"),
+                             status="failed", last_error=INTERRUPTED_ERROR)
 
 
 def reset_interrupted() -> int:
-    """At app start: leads a crashed process left in sending_1 are settled
-    (_settle_interrupted) and batches left running are marked interrupted.
-    Returns the number of leads changed. Never re-queues anything."""
-    if _running:
-        return 0
+    """Settle what a gone process left behind (run at app start and on every
+    batch start and progress call). A lead in sending_1 is settled only when
+    its claim is older than the lease AND its batch holds no live lease; a
+    running batch whose heartbeat is stale is marked interrupted. A live
+    batch (this process's or another's) is never touched. Never re-queues
+    anything. Returns the number of leads settled."""
+    own = _progress.get("batch_id") if _running else None
+    conn = store._connect()
+    try:
+        live = _live_batch_ids(conn)
+        cutoff = _lease_cutoff()
+        stale_batches = [r[0] for r in conn.execute(
+            "SELECT id FROM outreach_batches WHERE status = 'running' AND (heartbeat_at IS NULL OR heartbeat_at <= ?)",
+            (cutoff,)).fetchall()]
+    finally:
+        conn.close()
+    if own is not None:
+        live.add(own)
     changed = 0
     for lead in store.list_leads(status="sending_1", include_archived=True):
+        if lead.get("batch_id") in live:
+            continue
+        if str(lead.get("updated_at") or "") > cutoff:
+            continue  # claimed moments ago: its sender may still be at work
         if _settle_interrupted(lead):
             changed += 1
             print(f"[Outreach] lead {lead['id']} was interrupted while sending; check History before retrying")
-    conn = store._connect()
-    try:
-        conn.execute("UPDATE outreach_batches SET status = 'interrupted', error = ? WHERE status = 'running'",
-                     ("The app stopped while this batch was sending.",))
-        conn.commit()
-    finally:
-        conn.close()
+    stale_batches = [b for b in stale_batches if b != own]
+    if stale_batches:
+        conn = store._connect()
+        try:
+            conn.execute(
+                f"UPDATE outreach_batches SET status = 'interrupted', error = ? WHERE status = 'running' "
+                f"AND (heartbeat_at IS NULL OR heartbeat_at <= ?) AND id IN ({', '.join('?' * len(stale_batches))})",
+                ("The app stopped while this batch was sending.", cutoff, *stale_batches))
+            conn.commit()
+        finally:
+            conn.close()
     return changed
 
 
 # ---------------------------------------------------------------- batches
 
 def _create_batch(geography: str, ids: list[int]) -> int:
+    """Insert the batch row holding a fresh lease, unless another live lease
+    exists (checked in the same write transaction: two processes starting at
+    once cannot both win)."""
     conn = store._connect()
     try:
-        cur = conn.execute("INSERT INTO outreach_batches (geography, lead_ids_json, status) VALUES (?, ?, 'running')",
-                           (geography, json.dumps(ids)))
+        conn.execute("BEGIN IMMEDIATE")
+        if _live_batch_ids(conn):
+            conn.rollback()
+            raise _batch_running_error()
+        cur = conn.execute("INSERT INTO outreach_batches (geography, lead_ids_json, status, heartbeat_at) "
+                           "VALUES (?, ?, 'running', ?)", (geography, json.dumps(ids), _stamp()))
         conn.commit()
         return cur.lastrowid
     finally:
@@ -327,14 +450,22 @@ def _create_batch(geography: str, ids: list[int]) -> int:
 def _finish_batch(batch_id: int, status: str, error: str | None) -> None:
     conn = store._connect()
     try:
-        conn.execute("UPDATE outreach_batches SET status = ?, sent_count = ?, failed_count = ?, error = ? "
-                     "WHERE id = ?", (status, _progress["sent"], _progress["failed"], error, batch_id))
+        conn.execute("UPDATE outreach_batches SET status = ?, sent_count = ?, failed_count = ?, error = ?, "
+                     "heartbeat_at = ? WHERE id = ?",
+                     (status, _progress["sent"], _progress["failed"], error, _stamp(), batch_id))
         conn.commit()
     finally:
         conn.close()
 
 
 def _validate(lead_ids, sender) -> tuple[list[int], str]:
+    reset_interrupted()
+    conn = store._connect()
+    try:
+        if _live_batch_ids(conn):
+            raise _batch_running_error()
+    finally:
+        conn.close()
     ids: list[int] = []
     for raw in lead_ids or []:
         if isinstance(raw, bool) or not isinstance(raw, int):
@@ -373,14 +504,14 @@ def _validate(lead_ids, sender) -> tuple[list[int], str]:
 
 
 async def start_batch(lead_ids: list[int], *, sender=None, sleep=asyncio.sleep, rng=random.uniform) -> dict:
-    """Check the batch (all queued and active, one geography, within the
-    weekly and daily remaining, the guard allows sending) and start the one
-    background run. Raises FlowError: 409 batch_running / not_queued /
-    mixed_geography, 429 weekly_cap / daily_cap, the guard's 423 / 409.
-    Call from the event loop."""
+    """Check the batch (no other live batch in any process, all queued and
+    active, one geography, within the weekly and daily remaining, the guard
+    allows sending) and start the one background run. Raises FlowError: 409
+    batch_running / not_queued / mixed_geography, 429 weekly_cap / daily_cap,
+    the guard's 423 / 409. Call from the event loop."""
     global _task, _running, _cancel
     if _running:
-        raise _fail(409, "A batch is already sending. Wait for it to finish or cancel it.", "batch_running")
+        raise _batch_running_error()
     _running = True  # reserved before the first await, so a second start is refused
     try:
         if sender is None:
@@ -395,7 +526,7 @@ async def start_batch(lead_ids: list[int], *, sender=None, sleep=asyncio.sleep, 
     _progress.clear()
     _progress.update(_blank_progress(), batch_id=batch_id, geography=geography, total=len(ids), pending=len(ids))
     print(f"[Outreach] batch {batch_id} started: {len(ids)} {geography} leads from {sender.from_email}")
-    _task = asyncio.get_running_loop().create_task(_run(batch_id, ids, sender, sleep, rng))
+    _task = asyncio.get_running_loop().create_task(_run(batch_id, geography, ids, sender, sleep, rng))
     return {"started": True, "batch_id": batch_id}
 
 
@@ -420,48 +551,70 @@ async def _gap(sleep, rng) -> bool:
     return not _cancel
 
 
-async def _run(batch_id: int, ids: list[int], sender, sleep, rng) -> None:
+async def _after_crash(lead_id: int) -> str | None:
+    """The lead's status after an unexpected error in _send_one: a lead left
+    in sending_1 is settled (it may have reached the transport)."""
+    fresh = await asyncio.to_thread(store.get_lead, lead_id)
+    if fresh and fresh.get("status") == "sending_1":
+        await asyncio.to_thread(_settle_interrupted, fresh)
+        fresh = await asyncio.to_thread(store.get_lead, lead_id)
+    return (fresh or {}).get("status")
+
+
+async def _run(batch_id: int, geography: str, ids: list[int], sender, sleep, rng) -> None:
     global _running
     status, error = "done", None
     consecutive_failures = 0
     gap_due = False
+    beat = asyncio.get_running_loop().create_task(_beat(batch_id))
     try:
         for lead_id in ids:
             if _cancel:
                 status = "cancelled"
                 break
-            if gap_due and not await _gap(sleep, rng):
-                status = "cancelled"
-                break
+            if gap_due:
+                if not await _gap(sleep, rng):
+                    status = "cancelled"
+                    break
+                gap_due = False  # due again only after the next transport attempt
             lead = await asyncio.to_thread(store.get_lead, lead_id) or {}
             _progress["current"] = lead.get("company") or lead.get("email")
             if _cancel:  # pressed while the lead was being read
                 status = "cancelled"
                 break
+            after = None
             try:
-                outcome = await asyncio.to_thread(_send_one, lead_id, batch_id, sender)
+                outcome = await asyncio.to_thread(_send_one, lead_id, batch_id, sender, geography)
             except Exception as e:
                 print(f"[Outreach] batch {batch_id}: lead {lead_id} crashed the sender: {type(e).__name__}: {e}")
-                fresh = await asyncio.to_thread(store.get_lead, lead_id)
-                if fresh and fresh.get("status") == "sending_1":
-                    await asyncio.to_thread(_settle_interrupted, fresh)
+                after = await _after_crash(lead_id)
                 outcome = "stopped:error"
+            try:
+                await asyncio.to_thread(_heartbeat, batch_id)
+            except Exception as e:
+                print(f"[Outreach] batch {batch_id} heartbeat failed: {e}")
             kind, _, detail = outcome.partition(":")
             _progress["results"].append({"lead_id": lead_id, "outcome": outcome})
-            if kind != "stopped" or detail in _DELIVERY_STOPS:
-                _progress["pending"] -= 1
             if kind == "sent":
                 _progress["sent"] += 1
+                _progress["pending"] -= 1
                 consecutive_failures, gap_due = 0, True
             elif kind == "failed":
                 _progress["failed"] += 1
+                _progress["pending"] -= 1
                 consecutive_failures, gap_due = consecutive_failures + 1, True
             elif kind == "skipped":
                 _progress["skipped"] += 1
+                _progress["pending"] -= 1
+            elif detail in _CHECK_DELIVERY_STOPS or after == "check_delivery":
+                _progress["check_delivery"].append(lead_id)
+                _progress["pending"] -= 1
+            elif after == "failed":
+                _progress["failed"] += 1
+                _progress["pending"] -= 1
+            # else: a stop before the claim, the lead is still queued (pending)
             if kind == "stopped":
                 status, error = "stopped", detail
-                if detail in _DELIVERY_STOPS:
-                    _progress["check_delivery"].append(lead_id)
                 break
             if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
                 status, error = "stopped", "repeated_failures"
@@ -473,6 +626,7 @@ async def _run(batch_id: int, ids: list[int], sender, sleep, rng) -> None:
         status, error = "stopped", _err(f"{type(e).__name__}: {e}")
         print(f"[Outreach] batch {batch_id} stopped by an error: {error}")
     finally:
+        beat.cancel()
         _progress["current"] = None
         _progress["next_send_at"] = None
         _progress["stopped"] = "cancelled" if status == "cancelled" else error
@@ -495,6 +649,7 @@ _STOP_MESSAGES = {
                         "folder. The batch stopped; the leads not sent yet are still queued.",
     "history_failed": "A lead was sent but History could not be written. The batch stopped.",
     "repeated_failures": "Sends kept failing, so the batch stopped. Check the error on the failed leads.",
+    "error": "An unexpected error stopped the batch. The leads not sent yet are still queued.",
 }
 
 
@@ -524,9 +679,10 @@ def _retry_prepare(lead_id: int, today: date, confirm_not_sent: bool) -> None:
                     "not_failed")
     if lead.get("touch1_message_id") or lead.get("touch1_history_id"):
         raise _fail(409, "This lead has a recorded day 1 send, so it is never sent again.", "may_have_been_sent")
-    if lead.get("last_error") == INTERRUPTED_ERROR and not confirm_not_sent:
-        raise _fail(409, "This send was interrupted. Check History and the outreach mailbox's Sent folder, "
-                         "then confirm it was not sent.", "confirm_not_sent")
+    if (lead.get("reached_transport") or lead.get("last_error") == INTERRUPTED_ERROR) and not confirm_not_sent:
+        raise _fail(409, "This send reached the mail server and it is not certain that nothing was delivered. "
+                         "Check History and the outreach mailbox's Sent folder, then confirm it was not sent.",
+                    "confirm_not_sent")
     manual = service._manual_audit(lead_id)
     blockers, missing, _rendered = service._check(dict(lead, status="ready"), manual, today)
     if blockers:
@@ -535,15 +691,18 @@ def _retry_prepare(lead_id: int, today: date, confirm_not_sent: bool) -> None:
                         missing=missing, blockers=blockers)
         raise _fail(409, "This lead cannot be queued again yet.", "queue_blocked", blockers=blockers)
     if not store.update_lead(lead_id, only_if_status=("failed",), only_if_updated_at=lead.get("updated_at"),
-                             status=leads.base_status(lead), **service._RENDERED_CLEARED):
+                             status=leads.base_status(lead), reached_transport=False, **service._RENDERED_CLEARED):
         raise _fail(409, "The lead changed meanwhile; reload it.", "lead_changed")
     service.remove_stale_pdf(lead_id, lead.get("pdf_path"))
-    print(f"[Outreach] lead {lead_id} retry requested by the owner; queueing it again")
+    print(f"[Outreach] lead {lead_id} retry requested by the owner"
+          + (" (confirmed not sent)" if confirm_not_sent else "") + "; queueing it again")
 
 
 async def retry_failed(lead_id: int, today: date, *, confirm_not_sent: bool = False) -> dict:
     """Owner triggered, never automatic: a failed lead with no send on record
     is checked again (every queue gate) and queued again (fresh copy and PDF).
-    It is sent only by a later batch, which checks everything once more."""
+    One that reached the transport without a known non delivery needs
+    confirm_not_sent. It is sent only by a later batch, which checks
+    everything once more."""
     await asyncio.to_thread(_retry_prepare, lead_id, today, confirm_not_sent)
     return await service.queue(lead_id, today)

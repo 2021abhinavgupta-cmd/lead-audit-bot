@@ -456,6 +456,21 @@ def init_db():
             cursor.execute("ALTER TABLE email_history ADD COLUMN delivery_status TEXT")
         cursor.execute("PRAGMA user_version = 21")
 
+    # Schema v22 (2026-11-18): the day 1 sender's safety columns.
+    # outreach_batches.heartbeat_at: the running batch's lease, refreshed by
+    # the process sending it, so another process never takes over or settles
+    # a live batch (outreach/runner.py). outreach_leads.reached_transport: 1
+    # once a send was handed to the transport and it is not known for sure
+    # that nothing was delivered; retrying such a lead needs the owner's
+    # confirmation. Same skip-if-present rule as v17.
+    if schema_version < 22:
+        for table, name, kind in (("outreach_batches", "heartbeat_at", "TEXT"),
+                                  ("outreach_leads", "reached_transport", "INTEGER NOT NULL DEFAULT 0")):
+            existing = {row[1] for row in cursor.execute(f"PRAGMA table_info({table})")}
+            if name not in existing:
+                cursor.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
+        cursor.execute("PRAGMA user_version = 22")
+
     conn.commit()
     conn.close()
 
@@ -584,27 +599,23 @@ def has_been_emailed(email: str, *, exclude_history_ids=()) -> bool:
     if not address:
         return False
     excluded = sorted({int(i) for i in (exclude_history_ids or ()) if i is not None})
-    not_in = f" AND id NOT IN ({', '.join('?' * len(excluded))})" if excluded else ""
+    not_in = f" WHERE id NOT IN ({', '.join('?' * len(excluded))})" if excluded else ""
     init_db()
     conn = sqlite3.connect(DB_PATH)
     try:
-        row = conn.execute(
-            f"SELECT 1 FROM email_history WHERE lower(trim(target_email)) = ?{not_in} LIMIT 1",
-            (address, *excluded),
-        ).fetchone()
-        if row is not None:
-            return True
-        # instr, not LIKE: an address may hold "_" or "%". Candidates are then
-        # decoded and compared exactly, so a longer address containing this one
-        # is not a match.
-        candidates = conn.execute(
-            f"SELECT extra_emails FROM email_history WHERE extra_emails IS NOT NULL "
-            f"AND instr(lower(extra_emails), ?) > 0{not_in}",
-            (address, *excluded),
+        # Compared in Python: SQLite's lower() folds ASCII only, so a non ASCII
+        # address typed in another case would slip past an SQL comparison.
+        rows = conn.execute(
+            f"SELECT target_email, extra_emails FROM email_history{not_in}", excluded
         ).fetchall()
     finally:
         conn.close()
-    return any(address in {a.strip().lower() for a in _decode_email_list(raw)} for (raw,) in candidates)
+    for target, extras in rows:
+        if (target or "").strip().lower() == address:
+            return True
+        if extras and address in {a.strip().lower() for a in _decode_email_list(extras)}:
+            return True
+    return False
 
 
 def has_genuine_reply_from(email: str) -> bool:

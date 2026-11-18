@@ -23,10 +23,11 @@ _COLUMNS = (
     "subject_1", "body_1", "variant_1", "pdf_path", "pdf_sha256", "queued_at",
     "batch_id", "touch1_sent_at", "touch1_message_id", "touch1_history_id",
     "touch2_due_at", "touch2_sent_at", "touch2_history_id", "replied_at", "inactive_reason",
+    "reached_transport",
 )
 _WRITABLE = frozenset(_COLUMNS)
 _JSON_FIELDS = {"auto_snapshot_json": dict, "score_json": dict}
-_BOOL_FIELDS = ("sells_d2c", "brand_visible")
+_BOOL_FIELDS = ("sells_d2c", "brand_visible", "reached_transport")
 # Statuses a lead may only hold while it has an Instagram handle.
 _NEEDS_HANDLE = ("ready", "queued")
 
@@ -149,14 +150,14 @@ def list_leads(*, status: str | None = None, geography: str | None = None,
 
 
 def update_lead(lead_id: int, *, only_if_status: tuple | None = None, only_if_updated_at: str | None = None,
-                only_if_active: bool = False, **fields) -> bool:
+                only_if_active: bool = False, only_if_geography: str | None = None, **fields) -> bool:
     """Update a lead and refresh updated_at. With only_if_status the write is a
     compare and set: it applies only while the lead is still in one of those
     statuses (a bare string is one status; an empty set matches nothing, so
     nothing is written). only_if_updated_at applies it only while updated_at
     still holds that value (nothing else wrote the row since it was read);
-    only_if_active only while the lead is not archived. Returns True if a row
-    changed.
+    only_if_active only while the lead is not archived; only_if_geography only
+    while the lead is still in that geography. Returns True if a row changed.
 
     A lead is ready or queued only while it has an Instagram handle: setting
     either status on a lead whose resulting handle is empty raises ValueError,
@@ -191,6 +192,9 @@ def update_lead(lead_id: int, *, only_if_status: tuple | None = None, only_if_up
         params.append(only_if_updated_at)
     if only_if_active:
         sql += " AND archived_at IS NULL"
+    if only_if_geography is not None:
+        sql += " AND geography = ?"
+        params.append(only_if_geography)
     conn = _connect()
     try:
         if target in _NEEDS_HANDLE and "instagram_handle" not in fields:
