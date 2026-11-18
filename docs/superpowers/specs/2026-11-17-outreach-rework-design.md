@@ -239,8 +239,8 @@ Drip: `scheduler.py:147` runs `main.run_followups` (stage 1 and 2 of a Sheets ba
 **Day 4-5 follow-up (Task 9).** `touch2_due_at` = 10:00 IST on day 4 (day 1 is the send date). `outreach/sequence.run_due_followups()`:
 1. Paused -> do nothing.
 2. Run the reply check; if the **outreach** mailbox scan failed, send nothing (fail closed: a reply might be unseen).
-3. Only on IST weekdays **[JC]**: a day 4 that falls on Saturday or Sunday goes out on Monday (day 5 or 6).
-4. For each due `sent_1` lead: a genuine reply since touch 1 -> `replied_manual`; a bounce -> `bounced`; suppressed -> `unsubscribed`; more than 9 days after touch 1 -> `inactive` with `inactive_reason="follow-up window missed"` **[JC]**; otherwise claim `sent_1 -> sending_2`, check the PDF file still matches its sha256 (else `failed`, "PDF missing, re-queue"), send the day 4 copy with the PDF attached and threaded to the day 1 Message-ID, log `email_history` (variant `outreach-d4`, `followup_of` = touch 1 history id), set `touch2_*` and **`status='inactive'`** **[JC: Inactive immediately after touch 2, since nothing automated follows; a later reply still flips it to Replied - Manual]**.
+3. Only on IST weekdays, 09:00 to 19:00 IST, through the end of day 5 (`OUTREACH_FOLLOWUP_LAST_DAY=5`, owner decision 2026-11-18; was day 9): a day 4 on a Sunday goes out on Monday (day 5); a day 4 on a Saturday (day 5 a Sunday) gets no follow-up, the lead goes inactive.
+4. For each due `sent_1` lead: a genuine reply since touch 1 -> `replied_manual`; a bounce -> `bounced`; suppressed -> `unsubscribed`; past day 5 (`OUTREACH_FOLLOWUP_LAST_DAY`) -> `inactive` with `inactive_reason="follow-up window missed"` **[JC]**; otherwise claim `sent_1 -> sending_2`, check the PDF file still matches its sha256 (else `failed`, "PDF missing, re-queue"), send the day 4 copy with the PDF attached and threaded to the day 1 Message-ID, log `email_history` (variant `outreach-d4`, `followup_of` = touch 1 history id), set `touch2_*` and **`status='inactive'`** **[JC: Inactive immediately after touch 2, since nothing automated follows; a later reply still flips it to Replied - Manual]**.
 5. Weekly or daily cap reached -> stop, the rest stay due.
 
 New `BaseSender.send_followup_message(to, subject, body, in_reply_to, *, pdf_path=None, pdf_name=None)` returns the Message-ID (or False when suppressed) and supports one PDF attachment; the old `send_followup` keeps its bool contract (pinned by `test_gmail_sender.py`).
@@ -327,7 +327,7 @@ Before any batch beyond the first: (a) send day 1 to two seed inboxes the user o
 17. Screenshot upload as base64 JSON (no new dependency).
 18. Pricing, benchmark and emoji words blocked in outreach copy; the "2-minute" micro-ask variant not used.
 19. Day 1 gap 60 to 240 s, sent by a server side runner.
-20. Day 4 at 10:00 IST, weekdays only, skipped and marked inactive after day 9; Inactive immediately after touch 2.
+20. Day 4 at 10:00 IST, weekdays only, skipped and marked inactive after day 5 (`OUTREACH_FOLLOWUP_LAST_DAY=5`, owner decision 2026-11-18; was day 9); Inactive immediately after touch 2.
 21. In-process reply poller every 15 minutes in the web app.
 22. Reply snippet (280 chars) is now stored.
 23. Removing the Unsubscribe tag does not unsuppress.

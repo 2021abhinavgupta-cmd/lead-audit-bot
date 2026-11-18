@@ -381,6 +381,13 @@ OUTREACH_SEND_GAP_MAX_S = _env_int("OUTREACH_SEND_GAP_MAX_S", 240)
 # batch as live, refuses a new batch and leaves its leads alone until the
 # heartbeat is older than this many seconds.
 OUTREACH_BATCH_LEASE_S = _env_int("OUTREACH_BATCH_LEASE_S", 300)
+# The day 4 follow-up (outreach/sequence.py) is due at 10:00 IST on day 4
+# (day 1 = the IST date of the day 1 send) and may go out through the end of
+# this day (owner decision 2026-11-18: day 5), weekdays 09:00 to 19:00 IST
+# only. After it the lead goes Inactive without the follow-up. So a day 4 on a
+# Saturday with day 5 on a Sunday means no follow-up at all (owner's choice).
+# Never below 4.
+OUTREACH_FOLLOWUP_LAST_DAY = max(4, _env_int("OUTREACH_FOLLOWUP_LAST_DAY", 5) or 5)
 # The web app scans the reply mailboxes every this many minutes while the
 # outreach IMAP mailbox is configured (app.py _reply_poller), so a reply tags
 # its lead "Replied - Manual" within minutes. 0 turns the in-app poller off

@@ -9,9 +9,11 @@ time is attached when config.OUTREACH_FOLLOWUP_ATTACH_PDF is on (and the PDF
 line is dropped from the body when it is off).
 
 When: due at 10:00 IST on day 4 (lead.touch2_due_at, day 1 = the IST date of
-the day 1 send), weekdays only (a Saturday or Sunday run sends nothing, so a
-day 4 on a weekend goes on Monday). Not sent by the end of day 9 (pause,
-caps, weekends): the lead goes Inactive without it, never later.
+the day 1 send), weekdays 09:00 to 19:00 IST only, through the end of day 5
+(config.OUTREACH_FOLLOWUP_LAST_DAY, owner decision 2026-11-18). Not sent by
+then (pause, caps, a weekend): the lead goes Inactive without it, never
+later. A day 4 on a Saturday with day 5 on a Sunday therefore gets no
+follow-up; a day 4 on a Sunday goes on Monday (day 5).
 
 The copy is the day 4 subject and body rendered and copy checked at queue
 time (outreach_leads.subject_2 / body_2, schema v24), next to the PDF built
@@ -62,8 +64,6 @@ from storage import db
 
 IST = ZoneInfo("Asia/Kolkata")
 _SQL_TIME = "%Y-%m-%d %H:%M:%S"
-# Day 1 is the IST date of the day 1 send; after day 9 there is no follow-up.
-LAST_DAY = 9
 # The outreach scan the follow-up relies on must be this recent (the run
 # scans right before each send, so a scan older than this did not happen).
 REPLY_FRESH_HOURS = 0.5
@@ -75,8 +75,18 @@ MAX_CONSECUTIVE_FAILURES = 2
 SEND_HOURS_IST = (9, 19)
 
 INACTIVE_DONE = "Day 1 and the day 4 follow-up were sent with no reply: the sequence is over."
-INACTIVE_WINDOW = ("The follow-up could not go out by day 9 (weekend, pause or caps), so it was not sent. "
-                   "It is never sent later.")
+def last_day_number() -> int:
+    """The last day (day 1 = the IST date of the day 1 send) the follow-up
+    may go out: config.OUTREACH_FOLLOWUP_LAST_DAY, default 5, never below 4."""
+    try:
+        return max(4, int(getattr(config, "OUTREACH_FOLLOWUP_LAST_DAY", 5) or 5))
+    except (TypeError, ValueError):
+        return 5
+
+
+def _inactive_window() -> str:
+    return (f"The follow-up could not go out by day {last_day_number()} (weekend, pause or caps), so it was "
+            "not sent. It is never sent later.")
 INACTIVE_EMAILED = ("History has another email to this address besides this lead's day 1, so the follow-up "
                     "was not sent (never more than two emails).")
 
@@ -127,9 +137,9 @@ def day1_date(lead: dict) -> date | None:
 
 
 def last_day(lead: dict) -> date | None:
-    """The last IST date the follow-up may go out (day 9)."""
+    """The last IST date the follow-up may go out (day OUTREACH_FOLLOWUP_LAST_DAY)."""
     first = day1_date(lead)
-    return first + timedelta(days=LAST_DAY - 1) if first else None
+    return first + timedelta(days=last_day_number() - 1) if first else None
 
 
 def in_sending_hours(when: datetime) -> bool:
@@ -141,7 +151,7 @@ def in_sending_hours(when: datetime) -> bool:
 class _Clock:
     """The run's notion of now: the start time plus the real time elapsed
     plus every second slept through the (injectable) sleep, so the hours and
-    the day 9 window are checked as of each send, also in tests."""
+    the last day window are checked as of each send, also in tests."""
 
     def __init__(self, start: datetime, sleep):
         self.start = start
@@ -358,7 +368,7 @@ def _followup_one(lead_id: int, sender, now: datetime, summary: dict) -> tuple[s
         _stop(lead, "unsubscribed", last_error="On the suppression list, so the follow-up was not sent.")
         return "stopped", "suppressed", False
     if _past_window(lead, now):
-        _stop(lead, "inactive", inactive_reason=INACTIVE_WINDOW)
+        _stop(lead, "inactive", inactive_reason=_inactive_window())
         return "inactive", "window", False
     if not email or not lead.get("touch1_message_id") or not lead.get("touch1_history_id"):
         store.update_lead(lead_id, only_if_status=("sent_1",), status="failed",
@@ -513,9 +523,10 @@ def _run(result: dict, clock: "_Clock", sender, check, rng) -> None:
     to_send = []
     for lead in due:
         if _past_window(lead, now):
-            if _stop(lead, "inactive", inactive_reason=INACTIVE_WINDOW):
+            if _stop(lead, "inactive", inactive_reason=_inactive_window()):
                 result["inactive"].append(lead["id"])
-                print(f"[Outreach] lead {lead['id']} passed day {LAST_DAY} without its follow-up; inactive")
+                print(f"[Outreach] lead {lead['id']} passed day {last_day_number()} without its follow-up; "
+                      "inactive")
         else:
             to_send.append(lead["id"])
     if not to_send:

@@ -33,8 +33,8 @@ TOUCH1_AT = datetime(2026, 11, 16, 4, 30, tzinfo=timezone.utc)
 DUE_NOW = datetime(2026, 11, 19, 5, 0, tzinfo=timezone.utc)        # Thu 10:30 IST
 BEFORE_DUE = datetime(2026, 11, 19, 4, 0, tzinfo=timezone.utc)     # Thu 09:30 IST
 SATURDAY = datetime(2026, 11, 21, 5, 0, tzinfo=timezone.utc)
-DAY_10 = datetime(2026, 11, 25, 5, 0, tzinfo=timezone.utc)         # Wed, day 10
-DAY_9 = datetime(2026, 11, 24, 5, 0, tzinfo=timezone.utc)          # Tue, day 9
+DAY_5_LATE = datetime(2026, 11, 20, 13, 0, tzinfo=timezone.utc)    # Fri 18:30 IST, day 5
+DAY_8 = datetime(2026, 11, 23, 5, 0, tzinfo=timezone.utc)          # Mon 10:30 IST, day 8
 
 
 class MimeSender(BaseSender):
@@ -487,20 +487,51 @@ async def test_pdf_changed_on_disk_marks_failed_without_sending(env):
     assert after["status"] == "failed" and "PDF" in after["last_error"]
 
 
-async def test_more_than_9_days_after_touch1_marks_inactive_without_sending(env):
+async def test_after_day_5_marks_inactive_without_sending(env):
+    """Owner decision 2026-11-18: the window ends on day 5 (was day 9)."""
+    assert config.OUTREACH_FOLLOWUP_LAST_DAY == 5
     lead = await _sent_1()
     sender = MimeSender()
-    result = _run(sender, now=DAY_10)
+    result = _run(sender, now=DAY_8)  # Monday: day 6 and 7 were the weekend
     assert sender.sent == [] and lead["id"] in result["inactive"]
     after = store.get_lead(lead["id"])
-    assert after["status"] == "inactive" and after["inactive_reason"]
+    assert after["status"] == "inactive" and "day 5" in after["inactive_reason"]
     assert after["touch2_sent_at"] is None
 
 
-async def test_day_9_still_sends(env):
+async def test_day_5_still_sends_until_19_ist(env):
     lead = await _sent_1()
     sender = MimeSender()
-    assert _run(sender, now=DAY_9)["sent"] == [lead["id"]]
+    assert _run(sender, now=DAY_5_LATE)["sent"] == [lead["id"]]
+
+
+async def test_the_last_day_is_configurable(env, monkeypatch):
+    monkeypatch.setattr(config, "OUTREACH_FOLLOWUP_LAST_DAY", 9)
+    lead = await _sent_1()
+    sender = MimeSender()
+    assert _run(sender, now=DAY_8)["sent"] == [lead["id"]]
+
+
+async def test_day_4_on_saturday_and_day_5_on_sunday_is_skipped(env):
+    # day 1 Wednesday 18 Nov: day 4 Saturday, day 5 Sunday, so no weekday in the window
+    lead = await _sent_1(sent_at=datetime(2026, 11, 18, 4, 30, tzinfo=timezone.utc))
+    sender = MimeSender()
+    result = _run(sender, now=DAY_8)
+    assert sender.sent == [] and lead["id"] in result["inactive"]
+    assert store.get_lead(lead["id"])["status"] == "inactive"
+
+
+async def test_day_4_on_sunday_goes_on_monday_day_5(env):
+    # day 1 Thursday 19 Nov: day 4 Sunday 22, day 5 Monday 23
+    lead = await _sent_1(sent_at=datetime(2026, 11, 19, 4, 30, tzinfo=timezone.utc))
+    sender = MimeSender()
+    assert _run(sender, now=DAY_8)["sent"] == [lead["id"]]
+
+
+async def test_followup_queue_shows_day_5_as_the_last_day(env):
+    lead = await _sent_1()
+    [row] = sequence.followup_queue(now=DUE_NOW)
+    assert row["id"] == lead["id"] and row["abandon_after"] == "2026-11-20"
 
 
 @pytest.mark.real_send_guard
