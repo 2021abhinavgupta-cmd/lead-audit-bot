@@ -51,6 +51,10 @@ FOLLOWUP_RUN_TIMES_IST = ((10, 30), (15, 30))
 FOLLOWUP_RETRY_MINUTES = 15
 FOLLOWUP_RETRY_UNTIL_IST = (18, 0)
 _IST = ZoneInfo("Asia/Kolkata")
+# A job that could not start on time (the process was busy or restarting)
+# still runs if it is at most this late, instead of being silently skipped
+# (APScheduler's default grace is one second).
+MISFIRE_GRACE_S = 300
 
 
 def _now_ist() -> datetime:
@@ -89,6 +93,7 @@ def _safe_outreach_followups(scheduler=None, now=_now_ist):
             functools.partial(_safe_outreach_followups, scheduler, now),
             DateTrigger(run_date=retry_at),
             name="outreach_followups_retry",
+            misfire_grace_time=MISFIRE_GRACE_S,
         )
         print(f"[Outreach] Follow-ups were busy; retrying at {local.strftime('%H:%M')} IST.")
     except Exception as e:
@@ -207,6 +212,7 @@ def start_scheduler():
             _safe_check_replies,
             CronTrigger(day_of_week="mon-fri", hour=8, minute=55),
             name="check_replies_weekdays",
+            misfire_grace_time=MISFIRE_GRACE_S,
         )
         print("Reply checking enabled: daily at 08:55 IST.")
     else:
@@ -222,13 +228,15 @@ def start_scheduler():
             functools.partial(_safe_outreach_followups, scheduler),
             CronTrigger(day_of_week="mon-fri", hour=hour, minute=minute),
             name=f"outreach_followups_weekdays_{hour:02d}{minute:02d}",
+            misfire_grace_time=MISFIRE_GRACE_S,
         )
 
     # 3) Ingest new leads every Sunday at 8:00 PM IST
     scheduler.add_job(
         lambda: asyncio.run(ingest_leads()),
         CronTrigger(day_of_week="sun", hour=20, minute=0),
-        name="ingest_leads_sunday"
+        name="ingest_leads_sunday",
+        misfire_grace_time=MISFIRE_GRACE_S,
     )
 
     # 4) Reputation warm-up send, once daily — opt-in via WARMUP_ENABLED so
@@ -243,6 +251,7 @@ def start_scheduler():
             run_warmup,
             CronTrigger(hour=config.WARMUP_HOUR, minute=0),
             name="warmup_send_daily",
+            misfire_grace_time=MISFIRE_GRACE_S,
         )
         print(f"Warm-up sending enabled: daily at {config.WARMUP_HOUR:02d}:00 IST.")
 

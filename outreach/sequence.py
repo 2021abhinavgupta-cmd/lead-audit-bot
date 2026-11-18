@@ -148,19 +148,28 @@ def in_sending_hours(when: datetime) -> bool:
     return local.weekday() < 5 and SEND_HOURS_IST[0] <= local.hour < SEND_HOURS_IST[1]
 
 
+def _monotonic() -> float:
+    """time.monotonic, behind a module name tests can replace."""
+    return time.monotonic()
+
+
 class _Clock:
-    """The run's notion of now: the start time plus the real time elapsed
-    plus every second slept through the (injectable) sleep, so the hours and
-    the last day window are checked as of each send, also in tests."""
+    """The run's notion of now: the start time plus the real (monotonic) time
+    elapsed, so the hours and the last day window are checked as of each
+    send. A real time.sleep is already inside the monotonic elapsed time and
+    is not added again; only an injected test sleep (which does not pass
+    real time) is added on top, so tests can move the clock."""
 
     def __init__(self, start: datetime, sleep):
         self.start = start
-        self.t0 = time.monotonic()
+        self.t0 = _monotonic()
         self.slept = 0.0
         self._sleep = sleep
+        self._fake_sleep = sleep is not time.sleep
 
     def now(self) -> datetime:
-        return self.start + timedelta(seconds=(time.monotonic() - self.t0) + self.slept)
+        extra = self.slept if self._fake_sleep else 0.0
+        return self.start + timedelta(seconds=(_monotonic() - self.t0) + extra)
 
     def sleep(self, seconds: float) -> None:
         self._sleep(seconds)
@@ -342,10 +351,11 @@ def _stop(lead: dict, status: str, **fields) -> bool:
                              status=status, **fields)
 
 
-def _followup_one(lead_id: int, sender, now: datetime, summary: dict) -> tuple[str, str, bool]:
+def _followup_one(lead_id: int, sender, now: datetime, summary: dict, clock=None) -> tuple[str, str, bool]:
     """Re-check, claim, send and record one follow-up. Returns (kind, detail,
     reached_transport); kind is sent / failed / stopped / inactive /
-    deferred / skipped / check_delivery."""
+    deferred / skipped / check_delivery. With `clock`, the sending hours and
+    the last day window are checked again as of right before the claim."""
     lead = store.get_lead(lead_id)
     if lead is None:
         return "skipped", "not_found", False
@@ -408,6 +418,16 @@ def _followup_one(lead_id: int, sender, now: datetime, summary: dict) -> tuple[s
     except send_guard.SendRefused as e:
         print(f"[Outreach] follow-ups stopped before lead {lead_id}: {e.message}")
         return "deferred", e.code, False
+
+    # The reply scan and the checks above take time: the hours and the
+    # window are checked again as of now, right before the claim.
+    at = clock.now() if clock is not None else now
+    if not in_sending_hours(at):
+        print(f"[Outreach] follow-ups stopped before lead {lead_id}: outside 09:00 to 19:00 IST on a weekday")
+        return "deferred", "outside_hours", False
+    if _past_window(lead, at):
+        _stop(lead, "inactive", inactive_reason=_inactive_window())
+        return "inactive", "window", False
 
     if not store.update_lead(lead_id, only_if_status=("sent_1",), only_if_updated_at=lead.get("updated_at"),
                              only_if_active=True, status="sending_2"):
@@ -485,8 +505,12 @@ def run_due_followups(*, now: datetime | None = None, sender=None, check_replies
             result["skipped"] = "outside_hours"
         else:
             # The pre send scan is incremental: from each mailbox's last
-            # successful scan minus a day (the full lookback the first time).
-            check = check_replies_fn or (lambda: reply_checker.check_replies(incremental=True))
+            # successful scan minus a day (the full lookback the first time),
+            # but never starting later than a day before the earliest due
+            # lead's day 1 send, so no reply to a due lead is outside it.
+            earliest = _earliest_day1(now)
+            check = check_replies_fn or (
+                lambda: reply_checker.check_replies(incremental=True, since_at_most=earliest))
             _run(result, _Clock(now, sleep), sender, check, rng)
     except Exception as e:
         result["stop"] = result["stop"] or "error"
@@ -499,6 +523,20 @@ def run_due_followups(*, now: datetime | None = None, sender=None, check_replies
           f"sent={len(result['sent'])} stopped={len(result['stopped'])} inactive={len(result['inactive'])} "
           f"failed={len(result['failed'])} deferred={len(result['deferred'])}")
     return result
+
+
+def _earliest_day1(now: datetime) -> datetime | None:
+    """The earliest touch1_sent_at (aware UTC) among the leads due now, or
+    None."""
+    times = []
+    try:
+        for lead in store.due_followups(now):
+            sent = _parse(lead.get("touch1_sent_at"))
+            if sent is not None:
+                times.append(sent)
+    except Exception as e:
+        print(f"[Outreach] could not read the due leads' day 1 times: {e}")
+    return min(times) if times else None
 
 
 def _settle_crash(lead_id: int, error: Exception) -> None:
@@ -573,7 +611,7 @@ def _run(result: dict, clock: "_Clock", sender, check, rng) -> None:
                 print(f"[Outreach] follow-ups not sent: {why}")
                 break
             try:
-                kind, detail, reached = _followup_one(lead_id, sender, clock.now(), summary)
+                kind, detail, reached = _followup_one(lead_id, sender, clock.now(), summary, clock=clock)
             except Exception as e:
                 print(f"[Outreach] follow-up to lead {lead_id} crashed: {type(e).__name__}: {e}")
                 _settle_crash(lead_id, e)

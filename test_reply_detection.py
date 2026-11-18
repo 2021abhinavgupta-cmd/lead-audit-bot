@@ -59,7 +59,7 @@ class FakeIMAP:
     def fetch(self, number, command):
         self.fetch_commands.append(command)
         raw = FakeIMAP.messages[int(number) - 1]
-        return ("OK", [(b"1 (BODY[HEADER]", raw), b")"])
+        return ("OK", [(f"{int(number)} (BODY[HEADER]".encode(), raw), b")"])
 
     def logout(self):
         self.logged_out = True

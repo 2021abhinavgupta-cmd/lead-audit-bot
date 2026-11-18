@@ -190,8 +190,8 @@ class BodyIMAP(FakeIMAP):
     def fetch(self, number, command):
         self.fetch_commands.append(command)
         if "TEXT" in command:
-            return ("OK", [(b"1 (BODY[TEXT]", BodyIMAP.bodies[int(number) - 1]), b")"])
-        return ("OK", [(b"1 (BODY[HEADER]", BodyIMAP.messages[int(number) - 1]), b")"])
+            return ("OK", [(f"{int(number)} (BODY[TEXT]".encode(), BodyIMAP.bodies[int(number) - 1]), b")"])
+        return ("OK", [(f"{int(number)} (BODY[HEADER]".encode(), BodyIMAP.messages[int(number) - 1]), b")"])
 
 
 def test_check_replies_stores_name_snippet_mailbox_and_lead(env, monkeypatch):

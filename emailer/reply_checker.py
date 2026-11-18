@@ -83,6 +83,8 @@ FREE_MAIL_DOMAINS = frozenset({
     "live.in", "live.co.uk", "msn.com", "icloud.com", "me.com", "mac.com", "proton.me", "protonmail.com",
     "pm.me", "rediffmail.com", "rediff.com", "aol.com", "zoho.com", "zohomail.com", "zohomail.in",
     "mail.com", "gmx.com", "gmx.net", "yandex.com", "yandex.ru", "fastmail.com", "tutanota.com", "hey.com",
+    # Regional providers common among Indian and UAE small businesses.
+    "protonmail.ch", "indiatimes.com", "sify.com", "vsnl.net", "emirates.net.ae", "eim.ae",
 })
 
 
@@ -189,6 +191,13 @@ def parse_dsn(text: str, headers: dict) -> dict:
     Message-IDs and To addresses of the embedded original message, and
     whether it is a hard bounce (True: Action failed or a 5.x.x status;
     False: delayed / a 4.x.x status; None: cannot tell).
+
+    `is_dsn` is False when nothing marks the message as a delivery report:
+    no Action / Status / failed recipient in it, a sender that is not a mail
+    system (mailer-daemon, postmaster) and a content type that is not
+    multipart/report. The subject fallback ("delay", "warning") applies only
+    to a real report; anything else is a normal message (a help desk's
+    noreply@ "sorry for the delay" answer is a reply, not a delayed bounce).
     """
     text = text or ""
     recipients: list[str] = []
@@ -213,14 +222,22 @@ def parse_dsn(text: str, headers: dict) -> dict:
                 to_addresses.append(addr)
     actions = {a.lower() for a in _DSN_ACTION_RE.findall(text)}
     statuses = set(_DSN_STATUS_RE.findall(text))
+    sender = (headers.get("from") or "").lower()
+    mail_system = "mailer-daemon" in sender or "postmaster" in sender
+    report = "multipart/report" in (headers.get("content-type") or "").lower()
+    is_dsn = True
     if "failed" in actions or "5" in statuses:
         hard = True
     elif actions & {"delayed", "relayed", "delivered", "expanded"} or "4" in statuses or "2" in statuses:
         hard = False
-    else:
+    elif mail_system or report:
         subject = (headers.get("subject") or "").lower()
         hard = False if ("delay" in subject or "warning" in subject) else None
-    return {"recipients": recipients, "message_ids": message_ids, "to_addresses": to_addresses, "hard": hard}
+    else:
+        hard = None
+        is_dsn = bool(recipients)
+    return {"recipients": recipients, "message_ids": message_ids, "to_addresses": to_addresses, "hard": hard,
+            "is_dsn": is_dsn}
 
 
 def _match_dsn(dsn: dict, sent_by_msgid: dict, sent_by_address: dict) -> dict | None:
@@ -235,16 +252,56 @@ def _match_dsn(dsn: dict, sent_by_msgid: dict, sent_by_address: dict) -> dict | 
     return None
 
 
-def _match_by_lead_domain(sender: str) -> dict | None:
+def _message_date(headers: dict) -> datetime | None:
+    """The Date header as an aware UTC datetime, or None when missing or
+    unreadable."""
+    try:
+        at = email.utils.parsedate_to_datetime(headers.get("date") or "")
+    except (TypeError, ValueError, IndexError):
+        return None
+    if at is None:
+        return None
+    return (at if at.tzinfo else at.replace(tzinfo=timezone.utc)).astimezone(timezone.utc)
+
+
+def _sent_before(lead: dict, at: datetime | None) -> bool:
+    """True when the lead's day 1 went out at or before `at` (always True
+    when either time is unknown: a reply that cannot be dated still stops
+    the touches)."""
+    if at is None:
+        return True
+    try:
+        sent = datetime.strptime(str(lead.get("touch1_sent_at") or "")[:19], "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return True
+    return sent.replace(tzinfo=timezone.utc) <= at
+
+
+def _bounce_subject(matched: dict, dsn: dict) -> dict:
+    """The send a bounce is recorded against. When the DSN names its failed
+    recipients and the matched send's address is not one of them (a BCC or
+    archive copy bounced), the bounce is about that other address: it is
+    recorded for the first failed recipient and the send's lead is not
+    marked bounced."""
+    failed = dsn.get("recipients") or []
+    target = (matched.get("target_email") or "").strip().lower()
+    if not failed or target in failed:
+        return matched
+    return {"message_id": matched.get("message_id") or "", "target_email": failed[0]}
+
+
+def _match_by_lead_domain(sender: str, at: datetime | None = None) -> dict | None:
     """An unthreaded reply from an outreach lead's company domain (never a
     free mail domain): the newest lead of that domain in its sequence, as a
-    matched send. None when there is none."""
+    matched send. Only leads whose day 1 went out at or before the message's
+    Date `at` count (mail written before day 1 is not a reply to it). None
+    when there is none."""
     domain = sender.rsplit("@", 1)[-1].strip().lower() if "@" in sender else ""
     if not domain or is_free_mail_domain(domain):
         return None
     from outreach import store as outreach_store
 
-    leads = outreach_store.find_sequence_leads_by_domain(domain)
+    leads = [lead for lead in outreach_store.find_sequence_leads_by_domain(domain) if _sent_before(lead, at)]
     if not leads:
         return None
     lead = leads[0]
@@ -624,20 +681,27 @@ def mailbox_labels() -> list[str]:
         return []
 
 
-def _since(label: str, days: int, incremental: bool) -> str:
+def _since(label: str, days: int, incremental: bool, since_at_most: datetime | None = None) -> str:
     """The IMAP SINCE date for one mailbox: the full lookback, or with
     `incremental` the mailbox's last successful scan minus
-    INCREMENTAL_MARGIN_DAYS (never further back than the full lookback)."""
+    INCREMENTAL_MARGIN_DAYS (never further back than the full lookback).
+    `since_at_most` (the follow-up passes its earliest due lead's day 1 send)
+    caps it: the scan then starts no later than that time minus
+    INCREMENTAL_MARGIN_DAYS, even if that is beyond the full lookback."""
     now = datetime.now(timezone.utc)
     start = now - timedelta(days=days)
     if incremental:
         last = last_scan_at(label)
         if last is not None:
             start = max(start, last - timedelta(days=INCREMENTAL_MARGIN_DAYS))
+    if since_at_most is not None:
+        bound = since_at_most if since_at_most.tzinfo else since_at_most.replace(tzinfo=timezone.utc)
+        start = min(start, bound.astimezone(timezone.utc) - timedelta(days=INCREMENTAL_MARGIN_DAYS))
     return start.strftime("%d-%b-%Y")
 
 
-def check_replies(lookback_days: int | None = None, *, incremental: bool = False) -> dict:
+def check_replies(lookback_days: int | None = None, *, incremental: bool = False,
+                  since_at_most: datetime | None = None) -> dict:
     """
     Scan every reply mailbox (see _mailboxes) and record anything matching a
     sent email.
@@ -646,6 +710,7 @@ def check_replies(lookback_days: int | None = None, *, incremental: bool = False
     One mailbox failing does not stop the others; only when every mailbox
     failed does this raise. Safe to call repeatedly, since replies are stored
     keyed on their own Message-ID and re-recording one is a no-op.
+    `since_at_most` bounds each mailbox's SINCE date (see _since).
     """
     boxes = _mailboxes()
     if not boxes:
@@ -693,7 +758,7 @@ def check_replies(lookback_days: int | None = None, *, incremental: bool = False
     errors = []
     for box in boxes:
         try:
-            box_since = _since(box["label"], days, incremental)
+            box_since = _since(box["label"], days, incremental, since_at_most)
             _scan_mailbox(box, box_since, sent_by_msgid, sent_by_address, own_addresses, summary, seen_ids)
             summary["mailboxes"][box["label"]] = "ok"
             _record_scan_ok(box["label"])
@@ -772,18 +837,26 @@ def _scan_mailbox(box: dict, since: str, sent_by_msgid: dict, sent_by_address: d
         message_numbers = data[0].split()
         summary["scanned"] += len(message_numbers)
 
-        failed = 0
+        failed: list[str] = []
         for number in message_numbers:
             try:
                 _handle_message(connection, number, sent_by_msgid, sent_by_address, own_addresses, summary,
                                 seen_ids, mailbox=box.get("label") or "")
             except Exception as e:
-                failed += 1
-                print(f"[Replies] A message in the {box.get('label')} mailbox could not be read or recorded: {e}")
+                # Named by its sequence number and Message-ID, so a message
+                # that fails on every scan (and keeps the mailbox not ok) can
+                # be found in the mailbox.
+                number_text = number.decode() if isinstance(number, bytes) else str(number)
+                name = f"#{number_text}" + (f" {e.message_id}" if getattr(e, "message_id", "") else "")
+                failed.append(name)
+                print(f"[Replies] Message {name} in the {box.get('label')} mailbox could not be read or "
+                      f"recorded: {e}")
         if failed:
             # Not an ok scan: a reply that was never recorded must not let a
             # follow-up go out (the scan time is not recorded either).
-            raise Exception(f"{failed} message{'s' if failed != 1 else ''} failed to be read or recorded")
+            names = ", ".join(failed[:5]) + (f" and {len(failed) - 5} more" if len(failed) > 5 else "")
+            raise Exception(f"{len(failed)} message{'s' if len(failed) != 1 else ''} failed to be read or "
+                            f"recorded: {names}")
     finally:
         try:
             connection.logout()
@@ -791,13 +864,38 @@ def _scan_mailbox(box: dict, since: str, sent_by_msgid: dict, sent_by_address: d
             pass
 
 
+def _pick_fetch(fetched, number):
+    """The literal of the FETCH response for message `number` in an imaplib
+    fetch result, or None. Unsolicited untagged responses for other messages
+    (a FLAGS change, another FETCH) can sit in the same list and are skipped:
+    only a tuple whose prefix starts with the requested number counts."""
+    wanted = number.decode() if isinstance(number, bytes) else str(number)
+    wanted = wanted.strip()
+    for item in fetched or ():
+        if not isinstance(item, tuple) or len(item) < 2:
+            continue
+        prefix = item[0].decode("ascii", errors="replace") if isinstance(item[0], bytes) else str(item[0])
+        if prefix.strip().split(" ", 1)[0] == wanted:
+            return item[1]
+    return None
+
+
+class _MessageFailed(Exception):
+    """A message that could not be read or recorded, with its Message-ID
+    when the headers were read."""
+
+    def __init__(self, message_id: str, cause: Exception):
+        super().__init__(str(cause))
+        self.message_id = message_id
+
+
 def _fetch_text(connection, number) -> str:
     """The message body text (BODY.PEEK: nothing is marked read), "" when it
     cannot be read. Used for bounces (DSN parsing) and genuine replies."""
     try:
         status, fetched = connection.fetch(number, "(BODY.PEEK[TEXT])")
-        if status == "OK" and fetched and isinstance(fetched[0], tuple):
-            raw = fetched[0][1]
+        raw = _pick_fetch(fetched, number) if status == "OK" else None
+        if raw is not None:
             return raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
     except Exception as e:
         print(f"[Replies] Could not read a message body (non-fatal): {e}")
@@ -812,13 +910,25 @@ def _handle_message(connection, number, sent_by_msgid: dict, sent_by_address: di
     then not ok. A Message-ID already handled in this scan (the same reply in
     a second mailbox) is skipped; it is marked handled only once recorded."""
     status, fetched = connection.fetch(number, f"(BODY.PEEK[HEADER.FIELDS ({_HEADER_FIELDS})])")
-    if status != "OK" or not fetched or not isinstance(fetched[0], tuple):
+    raw = _pick_fetch(fetched, number) if status == "OK" else None
+    if raw is None:
         raise Exception(f"could not fetch message {number!r} ({status})")
 
-    headers = _headers_from_raw(fetched[0][1])
+    headers = _headers_from_raw(raw)
     reply_message_id = (headers.get("message-id") or "").strip()
     if reply_message_id and seen_ids is not None and reply_message_id in seen_ids:
         return
+    try:
+        _classify_and_record(connection, number, headers, reply_message_id, sent_by_msgid, sent_by_address,
+                             own_addresses, summary, seen_ids, mailbox)
+    except Exception as e:
+        raise _MessageFailed(reply_message_id, e) from e
+
+
+def _classify_and_record(connection, number, headers: dict, reply_message_id: str, sent_by_msgid: dict,
+                         sent_by_address: dict, own_addresses: set, summary: dict, seen_ids: set | None,
+                         mailbox: str) -> None:
+    """The rest of _handle_message, once the headers are read."""
     sender = parseaddr(headers.get("from", ""))[1].lower()
 
     # Our own mail is never a reply. BCC_EMAIL copies of every send
@@ -838,12 +948,20 @@ def _handle_message(connection, number, sent_by_msgid: dict, sent_by_address: di
         # A DSN rarely carries threading headers: the failed recipient and the
         # original Message-ID are in its body.
         dsn = parse_dsn(_fetch_text(connection, number), headers)
-        if not matched:
-            matched = _match_dsn(dsn, sent_by_msgid, sent_by_address)
-        hard = dsn["hard"] is not False
-    elif not auto and not matched:
+        if not dsn["is_dsn"]:
+            # Looked like a bounce (a noreply@ sender, a subject word) but
+            # nothing in it is a delivery report: a normal message.
+            bounce = False
+            auto = is_auto_reply(headers)
+        else:
+            if not matched:
+                matched = _match_dsn(dsn, sent_by_msgid, sent_by_address)
+            hard = dsn["hard"] is not False
+            if matched:
+                matched = _bounce_subject(matched, dsn)
+    if not bounce and not auto and not matched:
         # No thread and an unknown address: someone else at the lead's company.
-        matched = _match_by_lead_domain(sender)
+        matched = _match_by_lead_domain(sender, _message_date(headers))
     if not matched:
         summary["unmatched"] += 1
         return
@@ -864,8 +982,9 @@ def _handle_message(connection, number, sent_by_msgid: dict, sent_by_address: di
         # 280 character snippet; the rest of it is never stored.
         try:
             body_status, body_fetched = connection.fetch(number, "(BODY.PEEK[TEXT])")
-            if body_status == "OK" and body_fetched and isinstance(body_fetched[0], tuple):
-                message = _message_from_text(headers, body_fetched[0][1])
+            body_raw = _pick_fetch(body_fetched, number) if body_status == "OK" else None
+            if body_raw is not None:
+                message = _message_from_text(headers, body_raw)
                 body_text = _plain_text_body(message)
                 sentiment = classify_sentiment(body_text)
                 snippet = _snippet(body_text)

@@ -153,8 +153,8 @@ class _FakeIMAP:
         n = int(number)
         if "TEXT" in command:
             body = _FakeIMAP.bodies.get(n, b"")
-            return ("OK", [(b"1 (BODY[TEXT]", body), b")"])
-        return ("OK", [(b"1 (BODY[HEADER]", _FakeIMAP.messages[n - 1]), b")"])
+            return ("OK", [(f"{int(number)} (BODY[TEXT]".encode(), body), b")"])
+        return ("OK", [(f"{int(number)} (BODY[HEADER]".encode(), _FakeIMAP.messages[n - 1]), b")"])
 
     def logout(self):
         pass

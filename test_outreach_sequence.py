@@ -1103,8 +1103,8 @@ class DsnIMAP(FakeIMAP):
     def fetch(self, number, command):
         self.fetch_commands.append(command)
         if "TEXT" in command:
-            return ("OK", [(b"1 (BODY[TEXT]", DsnIMAP.bodies[int(number) - 1]), b")"])
-        return ("OK", [(b"1 (BODY[HEADER]", DsnIMAP.messages[int(number) - 1]), b")"])
+            return ("OK", [(f"{int(number)} (BODY[TEXT]".encode(), DsnIMAP.bodies[int(number) - 1]), b")"])
+        return ("OK", [(f"{int(number)} (BODY[HEADER]".encode(), DsnIMAP.messages[int(number) - 1]), b")"])
 
 
 def _dsn_body(recipient, original_msgid, action="failed", status="5.1.1") -> bytes:

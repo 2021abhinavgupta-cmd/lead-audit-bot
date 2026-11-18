@@ -596,8 +596,8 @@ class _Mailbox:
         item = self.messages[int(number) - 1]
         headers, body = item if isinstance(item, tuple) else (item, b"")
         if "TEXT" in command:
-            return ("OK", [(b"1 (BODY[TEXT]", body), b")"])
-        return ("OK", [(b"1 (BODY[HEADER]", headers), b")"])
+            return ("OK", [(f"{int(number)} (BODY[TEXT]".encode(), body), b")"])
+        return ("OK", [(f"{int(number)} (BODY[HEADER]".encode(), headers), b")"])
 
     def logout(self):
         pass
