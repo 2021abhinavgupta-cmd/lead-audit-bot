@@ -313,7 +313,7 @@ def _auto_from_snapshot(lead: dict, snapshot: dict) -> dict:
                              "why": "", "fix": ""})
     numbers = leads.effective_numbers(dict(lead, auto_snapshot=snapshot), None)
     numbers.pop("sources", None)
-    return {"source": "auto", "auditor": "auto", "audited_on": date.today().isoformat(),
+    return {"source": "auto", "auditor": "auto", "audited_on": datetime.now(IST).date().isoformat(),
             "brand_observation": "", "stat_choice": "", "numbers": numbers,
             "findings": findings, "screenshots": []}
 

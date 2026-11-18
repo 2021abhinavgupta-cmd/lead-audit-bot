@@ -5,7 +5,7 @@ import hashlib
 import json
 import os
 import sqlite3
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 import pytest
 
@@ -15,7 +15,7 @@ from outreach import audits, service, store
 from reporting import report as reporting_report
 from storage import db, import_store
 
-TODAY = date.today()
+TODAY = datetime.now(audits.IST).date()
 LAST_POST = TODAY - timedelta(days=35)
 REPLY_TO = "kshitij@outreach-mmga.example"
 FAKE_PDF = b"%PDF-1.4 fake"
@@ -26,6 +26,9 @@ def env(monkeypatch, tmp_path):
     use_temp_db(monkeypatch, tmp_path)
     monkeypatch.setattr(service, "PDF_DIR", str(tmp_path / "outreach_pdfs"))
     monkeypatch.setattr(audits, "SHOTS_DIR", str(tmp_path / "outreach_shots"))
+    # Pin "today" to the module's TODAY, so a run that crosses midnight IST
+    # does not age every audit by a day half way through.
+    monkeypatch.setattr(app_module, "_outreach_today", lambda: TODAY)
     make_outreach_ready(monkeypatch, REPLY_TO)
     rendered = []
 

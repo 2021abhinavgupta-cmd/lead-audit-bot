@@ -112,11 +112,21 @@ async def test_the_followup_scan_reaches_back_to_the_earliest_day1(env, monkeypa
 
 async def test_an_unthreaded_domain_reply_dated_before_day1_does_not_count(env, monkeypatch):
     lead = await _sent_1()
+    # More than 24 hours before day 1 (16 Nov 04:30 UTC).
     _outreach_imap(monkeypatch, [_raw(**{"Message-ID": "<old@glowco.in>", "From": "Ops <ops@glowco.in>",
-                                         "Subject": "invoice", "Date": "Sun, 15 Nov 2026 10:00:00 +0000"})])
+                                         "Subject": "invoice", "Date": "Sat, 14 Nov 2026 10:00:00 +0000"})])
     summary = reply_checker.check_replies()
     assert summary["replies"] == 0
     assert store.get_lead(lead["id"])["status"] == "sent_1"
+
+
+async def test_a_domain_reply_dated_within_24_hours_before_day1_counts(env, monkeypatch):
+    """A sender's clock or time zone can be off: a day of grace."""
+    lead = await _sent_1()
+    _outreach_imap(monkeypatch, [_raw(**{"Message-ID": "<skew@glowco.in>", "From": "Ops <ops@glowco.in>",
+                                         "Subject": "your email", "Date": "Sun, 15 Nov 2026 10:00:00 +0000"})])
+    assert reply_checker.check_replies()["replies"] == 1
+    assert store.get_lead(lead["id"])["status"] == "replied_manual"
 
 
 async def test_an_unthreaded_domain_reply_dated_after_day1_counts(env, monkeypatch):

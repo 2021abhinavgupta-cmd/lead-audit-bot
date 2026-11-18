@@ -50,11 +50,12 @@ def _set_timestamp(table: str, row_id, ts: str, key: str = "id") -> None:
         conn.close()
 
 
-def _day1(company: str, email: str, ts: str, *, variant="outreach-d1-india", extra=None, lead=True) -> dict:
+def _day1(company: str, email: str, ts: str, *, variant="outreach-d1-india", extra=None, lead=True,
+          open_tracked=False) -> dict:
     """A day 1 History row sent at `ts` (UTC) and, with `lead`, its outreach lead in sent_1."""
     msgid = f"<d1-{email}@outreach-mmga.example>"
     history_id = db.log_email(company, f"{company.lower().replace(' ', '')}.in", email, FROM, "Hi", "Body",
-                              message_id=msgid, variant=variant, extra_emails=extra)
+                              message_id=msgid, variant=variant, extra_emails=extra, open_tracked=open_tracked)
     _set_timestamp("email_history", history_id, ts)
     lead_id = None
     if lead:
@@ -357,8 +358,9 @@ def test_weekly_table_cohorts_replies_to_day1_week(env):
     assert (week_a["sent"], week_a["replies"], week_a["reply_rate"]) == (1, 1, 1.0)
     assert (week_b["sent"], week_b["replies"], week_b["reply_rate"]) == (1, 0, 0.0)
     assert _week(rows, "2026-11-23") == {
-        "week_start_ist": "2026-11-23", "sent": 0, "opened": None, "open_rate": None, "replies": 0,
-        "positive_replies": 0, "meetings_booked": 0, "reply_rate": None,
+        "week_start_ist": "2026-11-23", "sent": 0, "tracked_sends": 0, "opened": None, "open_rate": None,
+        "replies": 0, "positive_replies": 0, "meetings_booked": 0, "reply_rate": None,
+        "positive_reply_rate": None,
     }
 
 
@@ -393,18 +395,75 @@ def test_positive_and_meetings_counts(env):
 
 
 def test_open_rate_none_when_tracking_off(env, monkeypatch):
-    sent = _day1("Glow Co", "founder@glowco.in", "2026-11-16 04:30:00")
+    """A week whose sends carried no pixel has no open rate, even if tracking
+    is switched on now and an open row exists."""
+    monkeypatch.setattr(config, "EMAIL_OPEN_TRACKING", True, raising=False)
+    monkeypatch.setattr(config, "APP_BASE_URL", "https://app.example", raising=False)
+    sent = _day1("Glow Co", "founder@glowco.in", "2026-11-16 04:30:00", open_tracked=False)
     db.log_email_open(tracking_id_for(sent["message_id"]), "Mozilla/5.0", "h")
     week = _week(analytics.weekly_table(weeks=2, now=NOW), "2026-11-16")
-    assert week["open_rate"] is None and week["opened"] is None
+    assert week["open_rate"] is None and week["opened"] is None and week["tracked_sends"] == 0
+
+
+def test_open_rate_counts_only_sends_that_carried_the_pixel(env, monkeypatch):
+    monkeypatch.setattr(config, "EMAIL_OPEN_TRACKING", False, raising=False)   # off now: irrelevant
+    _day1("Glow Co", "founder@glowco.in", "2026-11-16 04:30:00", open_tracked=False)
+    opened = _day1("Bloom", "hello@bloom.in", "2026-11-16 04:30:00", open_tracked=True)
+    scanned = _day1("Fern", "hi@fern.in", "2026-11-16 04:30:00", open_tracked=True)
+    db.log_email_open(tracking_id_for(opened["message_id"]), "Mozilla/5.0", "h")
+    db.log_email_open(tracking_id_for(scanned["message_id"]), "curl/8", "h", is_automated=True)
+    week = _week(analytics.weekly_table(weeks=2, now=NOW), "2026-11-16")
+    assert week["sent"] == 3 and week["tracked_sends"] == 2
+    assert week["opened"] == 1 and week["open_rate"] == 0.5
+
+
+def test_log_email_records_whether_the_pixel_was_embedded(env, monkeypatch):
+    from emailer import tracking
+    from test_outreach_sequence import MimeSender
 
     monkeypatch.setattr(config, "EMAIL_OPEN_TRACKING", True, raising=False)
     monkeypatch.setattr(config, "APP_BASE_URL", "https://app.example", raising=False)
-    _day1("Bloom", "hello@bloom.in", "2026-11-16 04:30:00")
-    other = _day1("Fern", "hi@fern.in", "2026-11-16 04:30:00")
-    db.log_email_open(tracking_id_for(other["message_id"]), "curl/8", "h", is_automated=True)
+    sender = MimeSender()
+    with_pixel = sender.send_followup_message("lead@acme.in", "Re: hi", "Body", "<d1@x>")
+    assert tracking.was_embedded(with_pixel)
+    monkeypatch.setattr(config, "EMAIL_OPEN_TRACKING", False, raising=False)
+    without = sender.send_followup_message("lead2@acme.in", "Re: hi", "Body", "<d1b@x>")
+    assert not tracking.was_embedded(without)
+    a = db.log_email("Acme", "acme.in", "lead@acme.in", FROM, "Re: hi", "Body", message_id=with_pixel)
+    b = db.log_email("Acme", "acme.in", "lead2@acme.in", FROM, "Re: hi", "Body", message_id=without)
+    assert db.get_email_history_by_id(a)["open_tracked"] == 1
+    assert db.get_email_history_by_id(b)["open_tracked"] == 0
+
+
+def test_v26_adds_open_tracked_and_is_rerunnable(env):
+    assert "open_tracked" in _columns("email_history")
+    assert _user_version() >= 26
+    conn = sqlite3.connect(db.DB_PATH)
+    conn.execute("PRAGMA user_version = 25")
+    conn.commit()
+    conn.close()
+    db.init_db()
+    assert "open_tracked" in _columns("email_history") and _user_version() >= 26
+
+
+def test_positive_reply_rate(env):
+    leads = [_day1(f"Brand {i}", f"b{i}@brand{i}.in", "2026-11-16 04:30:00") for i in range(4)]
+    _reply("<hot@x>", leads[0], tag="hot")
+    _reply("<nn@x>", leads[1], tag="not_now")
     week = _week(analytics.weekly_table(weeks=2, now=NOW), "2026-11-16")
-    assert week["opened"] == 1 and week["open_rate"] == round(1 / 3, 4)
+    assert week["positive_reply_rate"] == 0.25 and week["reply_rate"] == 0.5
+
+
+def test_address_fallback_needs_the_reply_after_day1(env):
+    sent = _day1("Glow Co", "founder@glowco.in", "2026-11-16 04:30:00", lead=False)
+    db.log_reply("<early@x>", "", sent["email"], sent["email"], "hello")
+    _set_timestamp("email_replies", "<early@x>", "2026-11-15 10:00:00", key="reply_message_id")
+    week = _week(analytics.weekly_table(weeks=2, now=NOW), "2026-11-16")
+    assert week["replies"] == 0
+    db.log_reply("<late@x>", "", sent["email"], sent["email"], "Re: Hi")
+    _set_timestamp("email_replies", "<late@x>", "2026-11-17 10:00:00", key="reply_message_id")
+    week = _week(analytics.weekly_table(weeks=2, now=NOW), "2026-11-16")
+    assert week["replies"] == 1
 
 
 def test_weekly_table_only_counts_outreach_variants(env):
@@ -428,3 +487,124 @@ def test_weekly_route(env, client):
     body = r.json()
     assert len(body["weeks"]) == 3 and body["open_tracking"] is False
     assert client.get("/api/outreach/analytics/weekly?weeks=0").status_code == 422
+
+
+# ---------------------------------------------------------------- review fixes (round 1)
+
+def test_unsubscribe_tag_is_not_written_when_the_suppression_fails(env, monkeypatch):
+    sent = _day1("Glow Co", "founder@glowco.in", "2026-11-16 04:30:00")
+    _reply("<r1@glowco.in>", sent)
+    monkeypatch.setattr(db, "_LOCK_RETRY_DELAY_S", 0)
+
+    def locked(*a, **k):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(db, "add_suppression", locked)
+    with pytest.raises(sqlite3.OperationalError):
+        db.set_reply_tag("<r1@glowco.in>", "unsubscribe")
+    row = db.list_reply_inbox()[0]
+    assert row["tag"] == "" and row["unread"] is True
+    assert store.get_lead(sent["lead_id"])["status"] == "sent_1"
+
+
+def test_unsubscribe_tag_retries_a_locked_database(env, monkeypatch):
+    sent = _day1("Glow Co", "founder@glowco.in", "2026-11-16 04:30:00")
+    _reply("<r1@glowco.in>", sent)
+    monkeypatch.setattr(db, "_LOCK_RETRY_DELAY_S", 0)
+    real, calls = db.add_suppression, {"n": 0}
+
+    def locked_twice(*a, **k):
+        calls["n"] += 1
+        if calls["n"] <= 2:
+            raise sqlite3.OperationalError("database is locked")
+        return real(*a, **k)
+
+    monkeypatch.setattr(db, "add_suppression", locked_twice)
+    result = db.set_reply_tag("<r1@glowco.in>", "unsubscribe")
+    assert result["tag"] == "unsubscribe" and db.is_suppressed("founder@glowco.in")
+
+
+def test_unsubscribe_tag_route_reports_a_busy_database(env, client, monkeypatch):
+    sent = _day1("Glow Co", "founder@glowco.in", "2026-11-16 04:30:00")
+    _reply("<r1@glowco.in>", sent)
+    monkeypatch.setattr(db, "_LOCK_RETRY_DELAY_S", 0)
+
+    def locked(*a, **k):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(db, "add_suppression", locked)
+    r = client.post("/api/outreach/replies/tag", json={"id": "<r1@glowco.in>", "tag": "unsubscribe"})
+    assert r.status_code == 503 and r.json()["detail"]["code"] == "database_busy"
+    assert db.list_reply_inbox()[0]["tag"] == ""
+
+
+def test_unsubscribe_tag_leaves_a_check_delivery_lead_alone(env):
+    sent = _day1("Glow Co", "founder@glowco.in", "2026-11-16 04:30:00")
+    store.update_lead(sent["lead_id"], status="check_delivery")
+    _reply("<r1@glowco.in>", sent)
+    db.set_reply_tag("<r1@glowco.in>", "unsubscribe")
+    assert store.get_lead(sent["lead_id"])["status"] == "check_delivery"
+    assert db.is_suppressed("founder@glowco.in")
+
+
+def test_inbox_pagination(env, client):
+    a = _day1("Glow Co", "founder@glowco.in", "2026-11-16 04:30:00")
+    for i in range(5):
+        _reply(f"<r{i}@x>", a)
+        _set_timestamp("email_replies", f"<r{i}@x>", f"2026-11-17 0{i}:00:00", key="reply_message_id")
+    body = client.get("/api/outreach/replies?limit=2&offset=1").json()
+    assert [r["id"] for r in body["replies"]] == ["<r3@x>", "<r2@x>"]
+    assert body["total"] == 5 and body["limit"] == 2 and body["offset"] == 1
+    assert body["replies"][0]["company"] == "Glow Co"
+    assert len(client.get("/api/outreach/replies").json()["replies"]) == 5
+    assert client.get("/api/outreach/replies?limit=201").status_code == 422
+    assert client.get("/api/outreach/replies?offset=-1").status_code == 422
+    assert [r["id"] for r in db.list_reply_inbox(limit=1)] == ["<r4@x>"]
+
+
+def test_snippet_of_a_bottom_posted_reply():
+    bottom = ("On Mon, 16 Nov 2026 at 10:00, Kshitij <k@x.example>\nwrote:\n> Glow Co, one thing\n"
+              "> the bio link\n\nThanks, we will fix the link.\n\n> more quoted\n")
+    assert reply_checker._snippet(bottom) == "Thanks, we will fix the link."
+    inline = "> Can you share the audit?\nYes, send it.\n> And a call?\nFriday works."
+    assert reply_checker._snippet(inline) == "Yes, send it."
+    assert reply_checker._snippet("> only quoted\n> text") == ""
+
+
+def test_base64_body_without_a_content_type_decodes():
+    import base64
+    raw = base64.b64encode("Yes, interested.".encode()) + b"\r\n"
+    message = reply_checker._message_from_text({"content-transfer-encoding": "base64"}, raw)
+    assert reply_checker._plain_text_body(message).strip() == "Yes, interested."
+
+
+def test_quoted_printable_body_decodes():
+    raw = b"Caf=C3=A9 on Friday works =\r\nfor us.\r\n"
+    headers = {"content-type": "text/plain; charset=utf-8", "content-transfer-encoding": "quoted-printable"}
+    text = reply_checker._plain_text_body(reply_checker._message_from_text(headers, raw))
+    assert "Caf\u00e9 on Friday works for us." in text
+
+
+def test_an_unknown_charset_falls_back_to_utf8():
+    raw = "Sounds good, thanks".encode()
+    headers = {"content-type": "text/plain; charset=x-made-up-charset"}
+    text = reply_checker._plain_text_body(reply_checker._message_from_text(headers, raw))
+    assert text.strip() == "Sounds good, thanks"
+    multipart = (b"--b\r\nContent-Type: text/plain; charset=nonsense-cs\r\n\r\nOk, call me.\r\n--b--\r\n")
+    text = reply_checker._plain_text_body(
+        reply_checker._message_from_text({"content-type": 'multipart/alternative; boundary="b"'}, multipart))
+    assert text.strip() == "Ok, call me."
+
+
+def test_auto_snapshot_audit_date_is_the_ist_date(monkeypatch):
+    from outreach import audits
+
+    class Frozen(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            at = datetime(2027, 3, 31, 20, 0, tzinfo=timezone.utc)   # 1 Apr 2027 01:30 IST
+            return at.astimezone(tz) if tz else at.replace(tzinfo=None)
+
+    monkeypatch.setattr(audits, "datetime", Frozen)
+    audit = audits._auto_from_snapshot({}, {"issues": []})
+    assert audit["audited_on"] == "2027-04-01"

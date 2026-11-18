@@ -325,9 +325,11 @@ def mark_bounced(email: str) -> int:
 
 # Statuses the Replies inbox's Unsubscribe tag moves to unsubscribed (Task 10).
 # A lead mid send (sending_1 / sending_2) is left to its sender, whose last
-# moment suppression check stops it; one already unsubscribed stays as it is.
+# moment suppression check stops it; one already unsubscribed stays as it is;
+# check_delivery stays too, so the owner still sees that a send may have
+# gone out (the suppression already blocks any further send).
 UNSUBSCRIBE_STOPS = ("needs_research", "ready", "queued", "sent_1", "inactive", "replied_manual",
-                     "bounced", "failed", "check_delivery")
+                     "bounced", "failed")
 
 
 def mark_unsubscribed(email: str) -> int:

@@ -519,6 +519,17 @@ def init_db():
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_email_replies_lead ON email_replies (outreach_lead_id)")
         cursor.execute("PRAGMA user_version = 25")
 
+    # Schema v26 (2026-11-19): email_history.open_tracked. 1 when the send
+    # really carried the open tracking pixel (emailer/tracking.was_embedded at
+    # log time), 0 when it did not, NULL for sends logged before this existed
+    # (unknown, so never counted as tracked). The weekly analytics compute an
+    # open rate only over tracked sends. Same skip-if-present rule as v17.
+    if schema_version < 26:
+        existing = {row[1] for row in cursor.execute("PRAGMA table_info(email_history)")}
+        if "open_tracked" not in existing:
+            cursor.execute("ALTER TABLE email_history ADD COLUMN open_tracked INTEGER")
+        cursor.execute("PRAGMA user_version = 26")
+
     conn.commit()
     conn.close()
 
@@ -579,12 +590,14 @@ def log_cost(category: str, cost: float, description: str = ""):
     conn.commit()
     conn.close()
 
-def log_email(company: str, website: str, target_email: str, sender_email: str, subject: str, body: str, message_id: str = "", variant: str = "", followup_of: int | None = None, sector: str = "", niche: str = "", extra_emails: list[str] | None = None, delivery_status: str = "") -> int:
+def log_email(company: str, website: str, target_email: str, sender_email: str, subject: str, body: str, message_id: str = "", variant: str = "", followup_of: int | None = None, sector: str = "", niche: str = "", extra_emails: list[str] | None = None, delivery_status: str = "", open_tracked: bool | None = None) -> int:
     """
     Record a real send and return the new row's id. `extra_emails` are the
     other To recipients of the same message (None/empty = a single recipient).
     `delivery_status` "unknown" flags a send that may or may not have been
-    delivered (schema v21); it still counts toward the caps.
+    delivered (schema v21); it still counts toward the caps. `open_tracked`
+    (schema v26) records whether the message carried the tracking pixel; by
+    default it is read from emailer/tracking.was_embedded(message_id).
 
     `variant` exists so engagement can later be attributed to a copy decision
     rather than to nothing — see get_variant_performance(). The word count is
@@ -598,14 +611,21 @@ def log_email(company: str, website: str, target_email: str, sender_email: str, 
     concept (nearby search, Krishi Maharashtra's fixed dataset, an MNC
     lookup by name) and for anything sent before this existed.
     """
+    if open_tracked is None:
+        try:
+            from emailer.tracking import was_embedded
+            open_tracked = was_embedded(message_id)
+        except Exception:
+            open_tracked = False
     init_db()
     conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
     cursor.execute(
-        "INSERT INTO email_history (company, website, target_email, sender_email, subject, body, message_id, variant, body_word_count, followup_of, sector, niche, extra_emails, delivery_status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO email_history (company, website, target_email, sender_email, subject, body, message_id, variant, body_word_count, followup_of, sector, niche, extra_emails, delivery_status, open_tracked) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (company, website, target_email, sender_email, subject, body, message_id,
          variant or None, len((body or "").split()), followup_of, sector or None, niche or None,
-         json.dumps(extra_emails) if extra_emails else None, delivery_status or None)
+         json.dumps(extra_emails) if extra_emails else None, delivery_status or None,
+         1 if open_tracked else 0)
     )
     row_id = cursor.lastrowid
     conn.commit()
@@ -877,35 +897,49 @@ def _now_utc_sql() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
 
-def _inbox_rows(where: str = "", params=()) -> list[dict]:
+def _in(values) -> str:
+    return ", ".join("?" * len(values))
+
+
+def _inbox_rows(where: str = "", params=(), *, limit: int | None = None, offset: int = 0) -> list[dict]:
     """Genuine replies (no auto replies, no bounces), newest first, each with
     the company and outreach lead it belongs to: the matched outreach lead's
     company first, else the company of the History row it answered (by
-    Message-ID, else the newest send to the address it matched)."""
+    Message-ID, else the newest send to the address it matched). Only the
+    History rows of the page's own replies are read."""
     init_db()
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     try:
+        page = ""
+        page_params = list(params)
+        if limit is not None:
+            page = " LIMIT ? OFFSET ?"
+            page_params += [int(limit), max(0, int(offset))]
         replies = [dict(r) for r in conn.execute(
             f"SELECT * FROM email_replies WHERE {_GENUINE}{' AND ' + where if where else ''} "
-            "ORDER BY timestamp DESC, reply_message_id", params)]
+            f"ORDER BY timestamp DESC, reply_message_id DESC{page}", page_params)]
         lead_ids = sorted({r["outreach_lead_id"] for r in replies if r.get("outreach_lead_id") is not None})
         leads = {}
         if lead_ids:
             leads = {row["id"]: dict(row) for row in conn.execute(
-                f"SELECT id, company, status, email FROM outreach_leads WHERE id IN ({', '.join('?' * len(lead_ids))})",
-                lead_ids)}
-        history = conn.execute(
-            "SELECT company, message_id, lower(trim(COALESCE(target_email, ''))) AS target "
-            "FROM email_history ORDER BY timestamp DESC, id DESC").fetchall()
+                f"SELECT id, company, status, email FROM outreach_leads WHERE id IN ({_in(lead_ids)})", lead_ids)}
+        msgids = sorted({r["in_reply_to"] for r in replies if r.get("in_reply_to")})
+        addresses = sorted({(r.get("target_email") or "").strip().lower() for r in replies} - {""})
+        by_msgid, by_address = {}, {}
+        if msgids:
+            for row in conn.execute(
+                    f"SELECT company, message_id FROM email_history WHERE message_id IN ({_in(msgids)}) "
+                    "ORDER BY timestamp DESC, id DESC", msgids):
+                by_msgid.setdefault(row["message_id"], row["company"])
+        if addresses:
+            for row in conn.execute(
+                    "SELECT company, lower(trim(target_email)) AS target FROM email_history "
+                    f"WHERE lower(trim(target_email)) IN ({_in(addresses)}) ORDER BY timestamp DESC, id DESC",
+                    addresses):
+                by_address.setdefault(row["target"], row["company"])
     finally:
         conn.close()
-    by_msgid, by_address = {}, {}
-    for row in history:
-        if row["message_id"]:
-            by_msgid.setdefault(row["message_id"], row["company"])
-        if row["target"]:
-            by_address.setdefault(row["target"], row["company"])
 
     rows = []
     for r in replies:
@@ -935,19 +969,37 @@ def _inbox_rows(where: str = "", params=()) -> list[dict]:
     return rows
 
 
-def list_reply_inbox(filter: str = "all") -> list[dict]:
-    """The Replies inbox: genuine replies only, newest first (see _inbox_rows
-    for the row shape). `filter` is all, unread, untagged or one of
-    REPLY_TAGS; anything else raises ValueError."""
+def _filter_clause(filter: str) -> tuple[str, tuple]:
     if filter not in REPLY_FILTERS:
         raise ValueError(f"Unknown filter: {filter!r}")
     if filter == "all":
-        return _inbox_rows()
+        return "", ()
     if filter == "unread":
-        return _inbox_rows("seen_at IS NULL")
+        return "seen_at IS NULL", ()
     if filter == "untagged":
-        return _inbox_rows("COALESCE(tag, '') = ''")
-    return _inbox_rows("tag = ?", (filter,))
+        return "COALESCE(tag, '') = ''", ()
+    return "tag = ?", (filter,)
+
+
+def list_reply_inbox(filter: str = "all", *, limit: int | None = None, offset: int = 0) -> list[dict]:
+    """The Replies inbox: genuine replies only, newest first (see _inbox_rows
+    for the row shape), optionally one page of `limit` rows from `offset`.
+    `filter` is all, unread, untagged or one of REPLY_TAGS; anything else
+    raises ValueError."""
+    where, params = _filter_clause(filter)
+    return _inbox_rows(where, params, limit=limit, offset=offset)
+
+
+def count_reply_inbox(filter: str = "all") -> int:
+    """How many inbox rows `filter` matches (for paging)."""
+    where, params = _filter_clause(filter)
+    init_db()
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        return conn.execute(f"SELECT COUNT(*) FROM email_replies WHERE {_GENUINE}"
+                            f"{' AND ' + where if where else ''}", params).fetchone()[0]
+    finally:
+        conn.close()
 
 
 def get_inbox_reply(reply_id: str) -> dict | None:
@@ -972,25 +1024,26 @@ def set_reply_tag(reply_id: str, tag: str) -> dict | None:
 
     Returns the inbox row plus `suppressed` (addresses added) and
     `leads_unsubscribed` (leads changed).
+
+    Order matters: for "unsubscribe" the suppression and the lead changes are
+    written first (each retried on "database is locked"), the tag last. A
+    failure raises before the tag is written, so the inbox never shows an
+    Unsubscribe tag whose suppression is missing; tagging again is safe
+    (every step is idempotent).
     """
     tag = (tag or "").strip()
     if tag and tag not in REPLY_TAGS:
         raise ValueError(f"Unknown tag: {tag!r}")
     init_db()
-    now = _now_utc_sql()
     conn = sqlite3.connect(DB_PATH)
     try:
         row = conn.execute(
             f"SELECT reply_message_id, from_email, target_email, outreach_lead_id FROM email_replies "
             f"WHERE reply_message_id = ? AND {_GENUINE}", (reply_id,)).fetchone()
-        if row is None:
-            return None
-        conn.execute(
-            "UPDATE email_replies SET tag = ?, tagged_at = ?, seen_at = COALESCE(seen_at, ?) "
-            "WHERE reply_message_id = ?", (tag, now if tag else None, now, reply_id))
-        conn.commit()
     finally:
         conn.close()
+    if row is None:
+        return None
     _, from_email, target_email, lead_id = row
 
     suppressed: list[str] = []
@@ -1001,25 +1054,55 @@ def set_reply_tag(reply_id: str, tag: str) -> dict | None:
             address = (address or "").strip().lower()
             if not address:
                 continue
-            for a in [address, *get_co_recipients(address)]:
+            for a in [address, *_with_lock_retry(get_co_recipients, address)]:
                 if a and a not in addresses:
                     addresses.append(a)
         for address in addresses:
-            add_suppression(address, "reply-tag-unsubscribe")
+            _with_lock_retry(add_suppression, address, "reply-tag-unsubscribe")
         suppressed = addresses
         from outreach import store as outreach_store
 
         for address in addresses:
-            changed += outreach_store.mark_unsubscribed(address)
+            changed += _with_lock_retry(outreach_store.mark_unsubscribed, address)
         if lead_id is not None:
-            changed += outreach_store.mark_unsubscribed_by_id(int(lead_id))
+            changed += _with_lock_retry(outreach_store.mark_unsubscribed_by_id, int(lead_id))
         print(f"[Replies] Unsubscribe tag on {reply_id}: suppressed {len(addresses)} address(es), "
               f"{changed} outreach lead(s) unsubscribed.")
 
+    _with_lock_retry(_write_tag, reply_id, tag)
     result = get_inbox_reply(reply_id) or {}
     result["suppressed"] = suppressed
     result["leads_unsubscribed"] = changed
     return result
+
+
+# A "database is locked" write (the web app, the scheduler and the reply
+# checker share the SQLite file) is retried this many times in all.
+_LOCK_RETRIES = 3
+_LOCK_RETRY_DELAY_S = 0.5
+
+
+def _with_lock_retry(fn, *args, **kwargs):
+    import time as _time
+    for attempt in range(_LOCK_RETRIES):
+        try:
+            return fn(*args, **kwargs)
+        except sqlite3.OperationalError as e:
+            if "locked" not in str(e).lower() or attempt == _LOCK_RETRIES - 1:
+                raise
+            _time.sleep(_LOCK_RETRY_DELAY_S * (attempt + 1))
+
+
+def _write_tag(reply_id: str, tag: str) -> None:
+    now = _now_utc_sql()
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        conn.execute(
+            "UPDATE email_replies SET tag = ?, tagged_at = ?, seen_at = COALESCE(seen_at, ?) "
+            "WHERE reply_message_id = ?", (tag, now if tag else None, now, reply_id))
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def mark_replies_seen(ids: list[str]) -> int:

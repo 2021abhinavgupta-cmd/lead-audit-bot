@@ -5,6 +5,7 @@ import os
 import random
 import re
 import time
+import sqlite3
 import uuid
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
@@ -3811,18 +3812,23 @@ def _reply_tags() -> list[dict]:
 @app.get("/api/outreach/replies")
 async def list_outreach_replies(
     filter: str = "all",
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
     _auth: None = Depends(require_api_key),
     _rl: None = Depends(OUTREACH_REPLIES_RATE_LIMIT),
 ):
-    """Genuine replies (no auto replies, no bounces), newest first, with the
-    owner's tag, the snippet and the company. filter: all, unread, untagged
-    or a tag."""
+    """Genuine replies (no auto replies, no bounces), newest first, one page
+    at a time, with the owner's tag, the snippet and the company. filter:
+    all, unread, untagged or a tag. Snippets are plain text: render them as
+    text, never as HTML."""
     if filter not in db.REPLY_FILTERS:
         raise HTTPException(status_code=422, detail={
             "message": f"Unknown filter. Use one of: {', '.join(db.REPLY_FILTERS)}.", "code": "unknown_filter"})
-    rows = await asyncio.to_thread(db.list_reply_inbox, filter)
+    rows = await asyncio.to_thread(db.list_reply_inbox, filter, limit=limit, offset=offset)
+    total = await asyncio.to_thread(db.count_reply_inbox, filter)
     unread = await asyncio.to_thread(db.unread_reply_count)
-    return {"replies": rows, "unread": unread, "tags": _reply_tags()}
+    return {"replies": rows, "total": total, "limit": limit, "offset": offset, "unread": unread,
+            "tags": _reply_tags()}
 
 
 @app.post("/api/outreach/replies/tag")
@@ -3839,7 +3845,14 @@ async def tag_outreach_reply(
         raise HTTPException(status_code=422, detail={
             "message": f"Unknown tag. Use one of: {', '.join(db.REPLY_TAGS)}, or an empty tag to clear it.",
             "code": "unknown_tag"})
-    result = await asyncio.to_thread(db.set_reply_tag, req.id, tag)
+    try:
+        result = await asyncio.to_thread(db.set_reply_tag, req.id, tag)
+    except sqlite3.OperationalError as e:
+        # The suppression is written before the tag, so nothing half done is
+        # shown: the tag simply was not saved. Trying again is safe.
+        print(f"[Replies] Could not tag {req.id}: {e}")
+        raise HTTPException(status_code=503, detail={
+            "message": "The database is busy, so the tag was not saved. Try again.", "code": "database_busy"})
     if result is None:
         raise HTTPException(status_code=404, detail={"message": "No such reply.", "code": "reply_not_found"})
     suppressed = result.pop("suppressed", [])

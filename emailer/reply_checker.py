@@ -264,17 +264,22 @@ def _message_date(headers: dict) -> datetime | None:
     return (at if at.tzinfo else at.replace(tzinfo=timezone.utc)).astimezone(timezone.utc)
 
 
+# A reply's Date can be off (a wrong clock or time zone on the sender's
+# side), so a message dated up to this long before day 1 still counts.
+DOMAIN_MATCH_DATE_GRACE = timedelta(hours=24)
+
+
 def _sent_before(lead: dict, at: datetime | None) -> bool:
-    """True when the lead's day 1 went out at or before `at` (always True
-    when either time is unknown: a reply that cannot be dated still stops
-    the touches)."""
+    """True when the lead's day 1 went out at or before `at` plus
+    DOMAIN_MATCH_DATE_GRACE (always True when either time is unknown: a reply
+    that cannot be dated still stops the touches)."""
     if at is None:
         return True
     try:
         sent = datetime.strptime(str(lead.get("touch1_sent_at") or "")[:19], "%Y-%m-%d %H:%M:%S")
     except ValueError:
         return True
-    return sent.replace(tzinfo=timezone.utc) <= at
+    return sent.replace(tzinfo=timezone.utc) <= at + DOMAIN_MATCH_DATE_GRACE
 
 
 def _bounce_subject(matched: dict, dsn: dict) -> dict:
@@ -294,8 +299,8 @@ def _match_by_lead_domain(sender: str, at: datetime | None = None) -> dict | Non
     """An unthreaded reply from an outreach lead's company domain (never a
     free mail domain): the newest lead of that domain in its sequence, as a
     matched send. Only leads whose day 1 went out at or before the message's
-    Date `at` count (mail written before day 1 is not a reply to it). None
-    when there is none."""
+    Date `at` plus DOMAIN_MATCH_DATE_GRACE count (mail written before day 1
+    is not a reply to it). None when there is none."""
     domain = sender.rsplit("@", 1)[-1].strip().lower() if "@" in sender else ""
     if not domain or is_free_mail_domain(domain):
         return None
@@ -367,17 +372,42 @@ def _quote_starts(lines: list[str], i: int) -> bool:
     return False
 
 
+def _quoted_line(lines: list[str], i: int) -> bool:
+    """A ">" quote or a line of the "On <date>, <name> wrote:" header (either
+    line when Gmail wraps it): skipped while the reply's own text has not
+    started yet (a bottom posted or inline reply)."""
+    stripped = lines[i].strip()
+    lowered = stripped.lower()
+    if stripped.startswith(">"):
+        return True
+    if lowered.startswith("wrote:"):
+        return True
+    return lowered.startswith("on ") and _quote_starts(lines, i)
+
+
 def _snippet(body_text) -> str:
     """
     What the inbox shows of a reply: the reply's own words up to where its
     quoted history starts (_quote_starts), HTML entities decoded, every run of
     whitespace collapsed to one space, cut to db.REPLY_SNIPPET_CHARS (280)
     characters. "" for an empty or unreadable body.
+
+    Quoted lines before the reply's own text (a bottom posted reply, or an
+    inline reply that starts with a quote) are skipped; the snippet stops at
+    the first quote after its own text has started. An Outlook style
+    original message block before any own text means there is none.
     """
     lines = str(body_text or "").splitlines()
     kept = []
+    started = False
     for i in range(len(lines)):
-        if _quote_starts(lines, i):
+        if not started:
+            if not lines[i].strip() or _quoted_line(lines, i):
+                continue
+            if _quote_starts(lines, i):
+                break
+            started = True
+        elif _quote_starts(lines, i):
             break
         kept.append(lines[i])
     text = html.unescape("\n".join(kept))
@@ -402,13 +432,30 @@ def _message_from_text(headers: dict, raw: bytes) -> "email.message.Message":
     header fetch go in front: without them a multipart reply (most of them)
     would read as raw MIME boundaries and part headers."""
     content_type = re.sub(r"\s+", " ", headers.get("content-type") or "").strip()
-    if not content_type:
-        return email.message_from_bytes(raw)
-    prefix = f"MIME-Version: 1.0\r\nContent-Type: {content_type}\r\n"
     encoding = re.sub(r"\s+", " ", headers.get("content-transfer-encoding") or "").strip()
+    if not content_type and not encoding:
+        return email.message_from_bytes(raw)
+    prefix = "MIME-Version: 1.0\r\n"
+    if content_type:
+        prefix += f"Content-Type: {content_type}\r\n"
     if encoding:
+        # Also without a Content-Type (text/plain is the default), so a
+        # base64 or quoted-printable body still decodes.
         prefix += f"Content-Transfer-Encoding: {encoding}\r\n"
     return email.message_from_bytes(prefix.encode("utf-8", errors="replace") + b"\r\n" + raw)
+
+
+def _decode_part(part) -> str:
+    """A part's decoded text. An unknown or bogus charset falls back to UTF-8
+    with replacement characters instead of losing the body."""
+    payload = part.get_payload(decode=True)
+    if not payload:
+        return ""
+    charset = part.get_content_charset() or "utf-8"
+    try:
+        return payload.decode(charset, errors="replace")
+    except LookupError:
+        return payload.decode("utf-8", errors="replace")
 
 
 def _plain_text_body(message: "email.message.Message") -> str:
@@ -423,19 +470,15 @@ def _plain_text_body(message: "email.message.Message") -> str:
         if message.is_multipart():
             for part in message.walk():
                 if part.get_content_type() == "text/plain" and not part.get_filename():
-                    charset = part.get_content_charset() or "utf-8"
-                    return part.get_payload(decode=True).decode(charset, errors="replace")
+                    return _decode_part(part)
             for part in message.walk():
                 if part.get_content_type() == "text/html" and not part.get_filename():
-                    charset = part.get_content_charset() or "utf-8"
-                    markup = part.get_payload(decode=True).decode(charset, errors="replace")
+                    markup = _decode_part(part)
                     markup = re.sub(r"(?is)<(style|script|head)\b.*?</\1>", " ", markup)
                     markup = re.sub(r"(?i)<br\s*/?>|</p>|</div>", "\n", markup)
                     return re.sub(r"<[^>]+>", " ", markup)
             return ""
-        charset = message.get_content_charset() or "utf-8"
-        payload = message.get_payload(decode=True)
-        return payload.decode(charset, errors="replace") if payload else ""
+        return _decode_part(message)
     except Exception:
         return ""
 
