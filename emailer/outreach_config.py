@@ -143,6 +143,13 @@ def readiness() -> dict:
             "IMAP for the outreach mailbox is not configured, so replies would not be tracked: set "
             + ", ".join(missing) + "."
         )
+    elif (ident["reply_to"] or "").strip().lower() != (ident["imap_user"] or "").strip().lower():
+        # Replies land where Reply-To points; only OUTREACH_IMAP_USER is scanned.
+        problems.append(
+            f"Replies go to a mailbox that is not scanned: Reply-To is {ident['reply_to']} but the scanned "
+            f"outreach mailbox (OUTREACH_IMAP_USER) is {ident['imap_user']}. Set OUTREACH_IMAP_USER to the "
+            "Reply-To mailbox, or leave OUTREACH_REPLY_TO empty so replies come back to the From address."
+        )
     return {
         "ready": not problems,
         "problems": problems,

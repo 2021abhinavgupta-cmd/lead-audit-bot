@@ -697,7 +697,9 @@ def has_genuine_reply_from(email: str) -> bool:
 
 def has_bounce_for(email: str) -> bool:
     """True when a bounce notification was matched to a send to `email`
-    (email_replies.target_email is the address of the matched send)."""
+    (email_replies.target_email is the address of the matched send). A
+    delayed delivery notice (logged with sentiment "delayed" by the reply
+    checker) is not a bounce."""
     address = (email or "").strip().lower()
     if not address:
         return False
@@ -705,7 +707,8 @@ def has_bounce_for(email: str) -> bool:
     conn = sqlite3.connect(DB_PATH)
     try:
         row = conn.execute(
-            "SELECT 1 FROM email_replies WHERE lower(trim(target_email)) = ? AND COALESCE(is_bounce, 0) = 1 LIMIT 1",
+            "SELECT 1 FROM email_replies WHERE lower(trim(target_email)) = ? AND COALESCE(is_bounce, 0) = 1 "
+            "AND COALESCE(sentiment, '') != 'delayed' LIMIT 1",
             (address,),
         ).fetchone()
     finally:

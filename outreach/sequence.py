@@ -48,6 +48,7 @@ process took the lease, and the run stops before the next send.
 import json
 import random
 import re
+import threading
 import time
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -69,6 +70,9 @@ REPLY_FRESH_HOURS = 0.5
 LEASE_GEOGRAPHY = "followup"
 LAST_RUN_KEY = "outreach_followups_last_run"
 MAX_CONSECUTIVE_FAILURES = 2
+# Follow-ups go out only between these IST hours on a weekday (end
+# exclusive), checked before every send, not once per run.
+SEND_HOURS_IST = (9, 19)
 
 INACTIVE_DONE = "Day 1 and the day 4 follow-up were sent with no reply: the sequence is over."
 INACTIVE_WINDOW = ("The follow-up could not go out by day 9 (weekend, pause or caps), so it was not sent. "
@@ -126,6 +130,31 @@ def last_day(lead: dict) -> date | None:
     """The last IST date the follow-up may go out (day 9)."""
     first = day1_date(lead)
     return first + timedelta(days=LAST_DAY - 1) if first else None
+
+
+def in_sending_hours(when: datetime) -> bool:
+    """A weekday between 09:00 and 19:00 IST."""
+    local = when.astimezone(IST)
+    return local.weekday() < 5 and SEND_HOURS_IST[0] <= local.hour < SEND_HOURS_IST[1]
+
+
+class _Clock:
+    """The run's notion of now: the start time plus the real time elapsed
+    plus every second slept through the (injectable) sleep, so the hours and
+    the day 9 window are checked as of each send, also in tests."""
+
+    def __init__(self, start: datetime, sleep):
+        self.start = start
+        self.t0 = time.monotonic()
+        self.slept = 0.0
+        self._sleep = sleep
+
+    def now(self) -> datetime:
+        return self.start + timedelta(seconds=(time.monotonic() - self.t0) + self.slept)
+
+    def sleep(self, seconds: float) -> None:
+        self._sleep(seconds)
+        self.slept += seconds
 
 
 def _past_window(lead: dict, now: datetime) -> bool:
@@ -202,6 +231,38 @@ def _scan(check) -> tuple[dict | None, str | None]:
     elif "ok" not in boxes.values():
         return None, "no reply mailbox was scanned"
     return summary, None
+
+
+def _scan_holding_lease(check, batch_id: int) -> tuple[dict | None, str | None, bool]:
+    """_scan while a side thread keeps the lease fresh (a scan of a large
+    mailbox can take longer than the lease). Returns (summary, why,
+    lease_lost); the lease is checked and refreshed again right after the
+    scan, before anything is claimed."""
+    done, lost = threading.Event(), threading.Event()
+
+    def beat():
+        while not done.wait(runner._heartbeat_every()):
+            try:
+                if runner._heartbeat(batch_id) == 0:
+                    lost.set()
+                    return
+            except Exception as e:
+                print(f"[Outreach] follow-up lease heartbeat failed during the reply scan: {e}")
+
+    beater = threading.Thread(target=beat, name="followup-lease", daemon=True)
+    beater.start()
+    try:
+        summary, why = _scan(check)
+    finally:
+        done.set()
+        beater.join(timeout=10)
+    try:
+        if lost.is_set() or not runner.lease_held(batch_id) or runner._heartbeat(batch_id) == 0:
+            return None, None, True
+    except Exception as e:
+        print(f"[Outreach] could not check the follow-up lease after the reply scan: {e}")
+        return None, None, True
+    return summary, why, False
 
 
 def _needs_legacy(lead: dict) -> bool:
@@ -410,8 +471,13 @@ def run_due_followups(*, now: datetime | None = None, sender=None, check_replies
             result["skipped"] = "paused"
         elif now.astimezone(IST).weekday() >= 5:
             result["skipped"] = "weekend"
+        elif not in_sending_hours(now):
+            result["skipped"] = "outside_hours"
         else:
-            _run(result, now, sender, check_replies_fn or reply_checker.check_replies, sleep, rng)
+            # The pre send scan is incremental: from each mailbox's last
+            # successful scan minus a day (the full lookback the first time).
+            check = check_replies_fn or (lambda: reply_checker.check_replies(incremental=True))
+            _run(result, _Clock(now, sleep), sender, check, rng)
     except Exception as e:
         result["stop"] = result["stop"] or "error"
         result["reason"] = _err(f"{type(e).__name__}: {e}")
@@ -425,7 +491,20 @@ def run_due_followups(*, now: datetime | None = None, sender=None, check_replies
     return result
 
 
-def _run(result: dict, now: datetime, sender, check, sleep, rng) -> None:
+def _settle_crash(lead_id: int, error: Exception) -> None:
+    """An unexpected error while handling one follow-up. A lead left in
+    sending_2 may have reached the transport: check_delivery, never resent."""
+    lead = store.get_lead(lead_id) or {}
+    if lead.get("status") == "sending_2":
+        store.update_lead(lead_id, only_if_status=("sending_2",), status="check_delivery",
+                          last_error=_err(f"The follow-up run crashed after this lead was claimed "
+                                          f"({type(error).__name__}: {error}); it may have been sent. Check the "
+                                          "outreach mailbox's Sent folder. It is never sent again automatically."))
+
+
+def _run(result: dict, clock: "_Clock", sender, check, rng) -> None:
+    now = clock.now()
+    sleep = clock.sleep
     try:
         runner.reset_interrupted()
     except Exception as e:
@@ -465,8 +544,16 @@ def _run(result: dict, now: datetime, sender, check, sleep, rng) -> None:
             if not runner.lease_held(batch_id):
                 result["stop"], result["deferred"] = "lease_lost", result["deferred"] + rest
                 break
-            # Replies, immediately before this send.
-            summary, why = _scan(check)
+            if not in_sending_hours(clock.now()):
+                result["stop"], result["deferred"] = "outside_hours", result["deferred"] + rest
+                print("[Outreach] follow-ups stopped: outside 09:00 to 19:00 IST on a weekday")
+                break
+            # Replies, immediately before this send, with the lease kept fresh.
+            summary, why, lease_lost = _scan_holding_lease(check, batch_id)
+            if lease_lost:
+                result["stop"], result["deferred"] = "lease_lost", result["deferred"] + rest
+                print("[Outreach] follow-ups stopped: another process took the lease during the reply scan")
+                break
             if summary is None:
                 if not result["sent"] and not attempted:
                     result["skipped"] = "reply_check_failed"
@@ -474,7 +561,16 @@ def _run(result: dict, now: datetime, sender, check, sleep, rng) -> None:
                 result["deferred"] += rest
                 print(f"[Outreach] follow-ups not sent: {why}")
                 break
-            kind, detail, reached = _followup_one(lead_id, sender, now, summary)
+            try:
+                kind, detail, reached = _followup_one(lead_id, sender, clock.now(), summary)
+            except Exception as e:
+                print(f"[Outreach] follow-up to lead {lead_id} crashed: {type(e).__name__}: {e}")
+                _settle_crash(lead_id, e)
+                if (store.get_lead(lead_id) or {}).get("status") == "check_delivery":
+                    result["check_delivery"].append(lead_id)
+                result["stop"], result["reason"] = "error", _err(f"{type(e).__name__}: {e}")
+                result["deferred"] += to_send[index + 1:]
+                break
             attempted = attempted or reached
             try:
                 if runner._heartbeat(batch_id) == 0:

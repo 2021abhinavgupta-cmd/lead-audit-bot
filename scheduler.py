@@ -10,8 +10,13 @@ functions stay in main.py for manual use.
 """
 
 import asyncio
+import functools
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
 from apscheduler.schedulers.blocking import BlockingScheduler
 from apscheduler.triggers.cron import CronTrigger
+from apscheduler.triggers.date import DateTrigger
 
 from scrapers.google_maps import GoogleMapsScraper
 from scrapers.shopify_dork import ShopifyDorkScraper
@@ -40,20 +45,54 @@ def _safe_check_replies():
         print(f"[Replies] Daily check failed (non-fatal): {e}")
 
 
-def _safe_outreach_followups():
+# Outreach follow-up runs: twice a weekday; a run skipped because another
+# process held the outreach lease is retried every 15 minutes until 18:00 IST.
+FOLLOWUP_RUN_TIMES_IST = ((10, 30), (15, 30))
+FOLLOWUP_RETRY_MINUTES = 15
+FOLLOWUP_RETRY_UNTIL_IST = (18, 0)
+_IST = ZoneInfo("Asia/Kolkata")
+
+
+def _now_ist() -> datetime:
+    return datetime.now(_IST)
+
+
+def _safe_outreach_followups(scheduler=None, now=_now_ist):
     """
     The outreach day 4 follow-up run (outreach/sequence.run_due_followups).
     It scans the reply mailboxes itself right before every send and holds
     the shared outreach lease, so a web app process running follow-ups or a
     day 1 batch at the same moment never sends the same follow-up twice.
-    Never raises: one bad run must not take the scheduler down.
+    When it was skipped as busy (another process held the lease), it is
+    retried in FOLLOWUP_RETRY_MINUTES as long as that is no later than
+    18:00 IST. Never raises: one bad run must not take the scheduler down.
     """
+    summary = None
     try:
         from outreach import sequence
         summary = sequence.run_due_followups()
         print(f"[Outreach] Scheduled follow-up run: {summary}")
     except Exception as e:
         print(f"[Outreach] Scheduled follow-up run failed (non-fatal): {e}")
+    if scheduler is None or not isinstance(summary, dict) or summary.get("skipped") != "busy":
+        return
+    try:
+        current = now()
+        retry_at = current + timedelta(minutes=FOLLOWUP_RETRY_MINUTES)
+        local = retry_at.astimezone(_IST)
+        until = local.replace(hour=FOLLOWUP_RETRY_UNTIL_IST[0], minute=FOLLOWUP_RETRY_UNTIL_IST[1],
+                              second=0, microsecond=0)
+        if local.date() != current.astimezone(_IST).date() or local > until:
+            print("[Outreach] Follow-ups were busy; no retry after 18:00 IST, the next scheduled run picks them up.")
+            return
+        scheduler.add_job(
+            functools.partial(_safe_outreach_followups, scheduler, now),
+            DateTrigger(run_date=retry_at),
+            name="outreach_followups_retry",
+        )
+        print(f"[Outreach] Follow-ups were busy; retrying at {local.strftime('%H:%M')} IST.")
+    except Exception as e:
+        print(f"[Outreach] Could not schedule the follow-up retry: {e}")
 
 
 async def ingest_leads():
@@ -174,14 +213,16 @@ def start_scheduler():
         print("Reply checking NOT configured (OUTREACH_IMAP_* or IMAP_HOST/IMAP_USER/IMAP_PASSWORD): "
               "the outreach follow-up will not send until the outreach mailbox can be scanned.")
 
-    # 2) Outreach day 4 follow-ups Mon-Fri at 10:30 AM IST (due from 10:00 IST
-    # on day 4). The run refuses while paused, on weekends, when the reply
-    # scan fails, and while another process holds the outreach lease.
-    scheduler.add_job(
-        _safe_outreach_followups,
-        CronTrigger(day_of_week="mon-fri", hour=10, minute=30),
-        name="outreach_followups_weekdays",
-    )
+    # 2) Outreach day 4 follow-ups Mon-Fri at 10:30 and 15:30 IST (due from
+    # 10:00 IST on day 4). The run refuses while paused, on weekends, outside
+    # 09:00 to 19:00 IST, when the reply scan fails, and while another process
+    # holds the outreach lease (then it is retried every 15 minutes until 18:00).
+    for hour, minute in FOLLOWUP_RUN_TIMES_IST:
+        scheduler.add_job(
+            functools.partial(_safe_outreach_followups, scheduler),
+            CronTrigger(day_of_week="mon-fri", hour=hour, minute=minute),
+            name=f"outreach_followups_weekdays_{hour:02d}{minute:02d}",
+        )
 
     # 3) Ingest new leads every Sunday at 8:00 PM IST
     scheduler.add_job(

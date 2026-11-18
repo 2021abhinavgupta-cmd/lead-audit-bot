@@ -467,23 +467,23 @@ def _settle_interrupted(lead: dict) -> bool:
                              status="failed", last_error=INTERRUPTED_ERROR)
 
 
-INTERRUPTED_FOLLOWUP_ERROR = ("Interrupted while sending the day 4 follow-up. It is never sent again "
-                              "automatically; check the outreach mailbox's Sent folder.")
+INTERRUPTED_FOLLOWUP_ERROR = ("Interrupted while sending the day 4 follow-up, after it was claimed, so it may "
+                              "have reached the mail server. Check the outreach mailbox's Sent folder; it is "
+                              "never sent again automatically.")
 INTERRUPTED_FOLLOWUP_SENT_ERROR = ("Interrupted while sending the day 4 follow-up, and History already has a "
                                    "follow-up to this address, so it may have been delivered. It is never sent "
                                    "again automatically.")
 
 
 def _settle_interrupted_followup(lead: dict) -> bool:
-    """A lead left in sending_2 by a gone process: check_delivery when History
-    shows a send to the address other than its own day 1 (the follow-up may
-    have gone out), else failed. Never sent again either way (a failed lead
-    with a day 1 on record cannot be retried)."""
+    """A lead left in sending_2 by a gone process: always check_delivery (a
+    claimed follow-up may have been handed to the transport even when no
+    History row was written), with a message saying whether History shows a
+    send. Never sent again."""
     email = (lead.get("email") or "").strip().lower()
     maybe_sent = bool(lead.get("touch2_history_id") or (
         email and db.has_been_emailed(email, exclude_history_ids=[lead.get("touch1_history_id")])))
-    status, error = (("check_delivery", INTERRUPTED_FOLLOWUP_SENT_ERROR) if maybe_sent
-                     else ("failed", INTERRUPTED_FOLLOWUP_ERROR))
+    status, error = "check_delivery", (INTERRUPTED_FOLLOWUP_SENT_ERROR if maybe_sent else INTERRUPTED_FOLLOWUP_ERROR)
     return store.update_lead(lead["id"], only_if_status=("sending_2",), only_if_updated_at=lead.get("updated_at"),
                              status=status, last_error=error)
 

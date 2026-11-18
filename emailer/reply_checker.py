@@ -38,7 +38,9 @@ follow-up sequence can tell "replied, sounds interested" apart from
 import email
 import imaplib
 import re
+import sqlite3
 import ssl
+import time
 from datetime import datetime, timedelta, timezone
 from email.utils import parseaddr
 
@@ -56,8 +58,42 @@ SCAN_KEY_PREFIX = "reply_scan_ok_at:"
 # Enough to identify and match a reply; deliberately not the body.
 _HEADER_FIELDS = (
     "MESSAGE-ID IN-REPLY-TO REFERENCES FROM SUBJECT DATE "
-    "AUTO-SUBMITTED PRECEDENCE X-AUTOREPLY X-AUTORESPOND CONTENT-TYPE RETURN-PATH"
+    "AUTO-SUBMITTED PRECEDENCE X-AUTOREPLY X-AUTORESPOND CONTENT-TYPE RETURN-PATH "
+    "X-FAILED-RECIPIENTS"
 )
+# An incremental scan (the follow-up's pre send scan) looks back from the
+# mailbox's last successful scan minus this margin.
+INCREMENTAL_MARGIN_DAYS = 1
+# A "database is locked" write is retried this many times in all.
+_LOCK_RETRIES = 3
+_LOCK_RETRY_DELAY_S = 0.5
+
+# Personal mail providers: a reply from one of these domains says nothing
+# about which company wrote, so an unthreaded reply is never matched to an
+# outreach lead by domain when the domain is one of them.
+FREE_MAIL_DOMAINS = frozenset({
+    "gmail.com", "googlemail.com", "yahoo.com", "yahoo.co.in", "yahoo.in", "yahoo.co.uk", "ymail.com",
+    "rocketmail.com", "outlook.com", "outlook.in", "hotmail.com", "hotmail.co.uk", "hotmail.in", "live.com",
+    "live.in", "live.co.uk", "msn.com", "icloud.com", "me.com", "mac.com", "proton.me", "protonmail.com",
+    "pm.me", "rediffmail.com", "rediff.com", "aol.com", "zoho.com", "zohomail.com", "zohomail.in",
+    "mail.com", "gmx.com", "gmx.net", "yandex.com", "yandex.ru", "fastmail.com", "tutanota.com", "hey.com",
+})
+
+
+def is_free_mail_domain(domain: str) -> bool:
+    return (domain or "").strip().lower().rstrip(".") in FREE_MAIL_DOMAINS
+
+
+def _with_lock_retry(fn, *args, **kwargs):
+    """Run a DB write, retrying a "database is locked" error a couple of
+    times (the web app and the scheduler share the SQLite file)."""
+    for attempt in range(_LOCK_RETRIES):
+        try:
+            return fn(*args, **kwargs)
+        except sqlite3.OperationalError as e:
+            if "locked" not in str(e).lower() or attempt == _LOCK_RETRIES - 1:
+                raise
+            time.sleep(_LOCK_RETRY_DELAY_S * (attempt + 1))
 
 # VADER's compound score runs -1 (most negative) to +1 (most positive).
 # 0.2 is VADER's own commonly-cited threshold for "clearly one direction,
@@ -130,6 +166,84 @@ def is_bounce(headers: dict) -> bool:
 
     subject = (headers.get("subject") or "").lower()
     return any(marker in subject for marker in _BOUNCE_SUBJECT_MARKERS)
+
+
+_DSN_RECIPIENT_RE = re.compile(r"(?im)^(?:final|original)-recipient:\s*(?:rfc822\s*;)?\s*<?([^\s<>;]+@[^\s<>;]+)>?")
+_DSN_ACTION_RE = re.compile(r"(?im)^action:\s*([a-z]+)")
+_DSN_STATUS_RE = re.compile(r"(?im)^status:\s*([245])\.\d{1,3}\.\d{1,3}")
+_DSN_IDS_RE = re.compile(r"(?im)^(?:message-id|in-reply-to|references):\s*(.+)$")
+_DSN_TO_RE = re.compile(r"(?im)^to:\s*(.+)$")
+
+
+def parse_dsn(text: str, headers: dict) -> dict:
+    """
+    What a delivery status notification says, from its body text (read with
+    BODY.PEEK, never stored) and headers: the recipients that failed
+    (Final-Recipient / Original-Recipient, X-Failed-Recipients), the
+    Message-IDs and To addresses of the embedded original message, and
+    whether it is a hard bounce (True: Action failed or a 5.x.x status;
+    False: delayed / a 4.x.x status; None: cannot tell).
+    """
+    text = text or ""
+    recipients: list[str] = []
+    for addr in _DSN_RECIPIENT_RE.findall(text):
+        addr = addr.strip().lower()
+        if addr not in recipients:
+            recipients.append(addr)
+    for addr in re.split(r"[,\s]+", headers.get("x-failed-recipients") or ""):
+        addr = parseaddr(addr)[1].strip().lower()
+        if "@" in addr and addr not in recipients:
+            recipients.append(addr)
+    message_ids: list[str] = []
+    for value in _DSN_IDS_RE.findall(text):
+        for mid in _extract_message_ids(value):
+            if mid not in message_ids:
+                message_ids.append(mid)
+    to_addresses = []
+    for value in _DSN_TO_RE.findall(text):
+        for _name, addr in email.utils.getaddresses([value]):
+            addr = (addr or "").strip().lower()
+            if "@" in addr and addr not in to_addresses:
+                to_addresses.append(addr)
+    actions = {a.lower() for a in _DSN_ACTION_RE.findall(text)}
+    statuses = set(_DSN_STATUS_RE.findall(text))
+    if "failed" in actions or "5" in statuses:
+        hard = True
+    elif actions & {"delayed", "relayed", "delivered", "expanded"} or "4" in statuses or "2" in statuses:
+        hard = False
+    else:
+        subject = (headers.get("subject") or "").lower()
+        hard = False if ("delay" in subject or "warning" in subject) else None
+    return {"recipients": recipients, "message_ids": message_ids, "to_addresses": to_addresses, "hard": hard}
+
+
+def _match_dsn(dsn: dict, sent_by_msgid: dict, sent_by_address: dict) -> dict | None:
+    """The send a bounce is about, from its DSN: the original Message-ID
+    first, then the failed recipient, then the embedded To."""
+    for mid in dsn["message_ids"]:
+        if mid in sent_by_msgid:
+            return sent_by_msgid[mid]
+    for addr in dsn["recipients"] + dsn["to_addresses"]:
+        if addr in sent_by_address:
+            return sent_by_address[addr]
+    return None
+
+
+def _match_by_lead_domain(sender: str) -> dict | None:
+    """An unthreaded reply from an outreach lead's company domain (never a
+    free mail domain): the newest lead of that domain in its sequence, as a
+    matched send. None when there is none."""
+    domain = sender.rsplit("@", 1)[-1].strip().lower() if "@" in sender else ""
+    if not domain or is_free_mail_domain(domain):
+        return None
+    from outreach import store as outreach_store
+
+    leads = outreach_store.find_sequence_leads_by_domain(domain)
+    if not leads:
+        return None
+    lead = leads[0]
+    return {"target_email": lead.get("email") or "", "message_id": lead.get("touch1_message_id") or "",
+            "domain_emails": [l.get("email") for l in leads if l.get("email")]}
 
 
 def _headers_from_raw(raw: bytes) -> dict:
@@ -303,30 +417,49 @@ def _mark_replied_in_sheet(target_email: str, sentiment: str = "") -> None:
         print(f"[Replies] Could not mark {target_email} as replied in the sheet: {e}")
 
 
-def _mark_outreach_lead(target_email: str, *, bounce: bool, auto: bool) -> None:
+def _mark_outreach_lead(target_email: str, *, bounce: bool, auto: bool, hard: bool = True) -> None:
     """
     Outreach leads (outreach/store.py) follow replies directly: a genuine
     reply (including an opt out) stops every automated touch and tags the
-    lead "Replied - Manual"; a bounce marks it bounced. An auto reply changes
-    nothing (the follow-up still goes). Best effort: a failure here never
-    stops the scan, and the follow-up re-checks email_replies before sending.
+    lead "Replied - Manual"; a hard bounce marks it bounced. An auto reply or
+    a delayed delivery notice changes nothing. Raises when the write fails
+    (after the lock retries): the scan counts it as a failed message and the
+    mailbox is not reported as ok.
     """
-    if not target_email or auto:
+    if not target_email or auto or (bounce and not hard):
         return
-    try:
-        from outreach import store as outreach_store
+    from outreach import store as outreach_store
 
-        if bounce:
-            changed = outreach_store.mark_bounced(target_email)
-            label = "bounced"
-        else:
-            now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-            changed = outreach_store.mark_replied(target_email, at=now)
-            label = "Replied - Manual"
-        if changed:
-            print(f"[Replies] {changed} outreach lead(s) for {target_email} marked {label}.")
-    except Exception as e:
-        print(f"[Replies] Could not update the outreach lead for {target_email}: {e}")
+    if bounce:
+        changed = _with_lock_retry(outreach_store.mark_bounced, target_email)
+        label = "bounced"
+    else:
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        changed = _with_lock_retry(outreach_store.mark_replied, target_email, at=now)
+        label = "Replied - Manual"
+    if changed:
+        print(f"[Replies] {changed} outreach lead(s) for {target_email} marked {label}.")
+
+
+def _record_message(reply_message_id: str, matched: dict, sender: str, headers: dict, *, auto: bool,
+                    bounce: bool, hard: bool, sentiment: str) -> None:
+    """Store one matched message and update its outreach leads. Raises when a
+    write fails after the lock retries."""
+    _with_lock_retry(
+        db.log_reply,
+        reply_message_id=reply_message_id,
+        in_reply_to=matched.get("message_id") or "",
+        from_email=sender,
+        target_email=matched.get("target_email") or "",
+        subject=(headers.get("subject") or "")[:300],
+        is_auto=auto,
+        is_bounce=bounce,
+        # A delayed delivery notice is not a bounce for the follow-up
+        # (db.has_bounce_for skips it); it is still counted as a bounce here.
+        sentiment="delayed" if (bounce and not hard) else sentiment,
+    )
+    for address in matched.get("domain_emails") or [matched.get("target_email") or ""]:
+        _mark_outreach_lead(address, bounce=bounce, auto=auto, hard=hard)
 
 
 def _handle_reply_unsubscribe(target_email: str) -> None:
@@ -391,7 +524,20 @@ def mailbox_labels() -> list[str]:
         return []
 
 
-def check_replies(lookback_days: int | None = None) -> dict:
+def _since(label: str, days: int, incremental: bool) -> str:
+    """The IMAP SINCE date for one mailbox: the full lookback, or with
+    `incremental` the mailbox's last successful scan minus
+    INCREMENTAL_MARGIN_DAYS (never further back than the full lookback)."""
+    now = datetime.now(timezone.utc)
+    start = now - timedelta(days=days)
+    if incremental:
+        last = last_scan_at(label)
+        if last is not None:
+            start = max(start, last - timedelta(days=INCREMENTAL_MARGIN_DAYS))
+    return start.strftime("%d-%b-%Y")
+
+
+def check_replies(lookback_days: int | None = None, *, incremental: bool = False) -> dict:
     """
     Scan every reply mailbox (see _mailboxes) and record anything matching a
     sent email.
@@ -411,7 +557,7 @@ def check_replies(lookback_days: int | None = None) -> dict:
         )
 
     days = lookback_days if lookback_days is not None else config.REPLY_LOOKBACK_DAYS
-    since = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%d-%b-%Y")
+    since = _since("", days, False)
 
     sent = db.get_email_history()
     sent_by_msgid = {row["message_id"]: row for row in sent if row.get("message_id")}
@@ -447,7 +593,8 @@ def check_replies(lookback_days: int | None = None) -> dict:
     errors = []
     for box in boxes:
         try:
-            _scan_mailbox(box, since, sent_by_msgid, sent_by_address, own_addresses, summary, seen_ids)
+            box_since = _since(box["label"], days, incremental)
+            _scan_mailbox(box, box_since, sent_by_msgid, sent_by_address, own_addresses, summary, seen_ids)
             summary["mailboxes"][box["label"]] = "ok"
             _record_scan_ok(box["label"])
         except Exception as e:
@@ -525,9 +672,18 @@ def _scan_mailbox(box: dict, since: str, sent_by_msgid: dict, sent_by_address: d
         message_numbers = data[0].split()
         summary["scanned"] += len(message_numbers)
 
+        failed = 0
         for number in message_numbers:
-            _handle_message(connection, number, sent_by_msgid, sent_by_address, own_addresses, summary,
-                            seen_ids)
+            try:
+                _handle_message(connection, number, sent_by_msgid, sent_by_address, own_addresses, summary,
+                                seen_ids)
+            except Exception as e:
+                failed += 1
+                print(f"[Replies] A message in the {box.get('label')} mailbox could not be read or recorded: {e}")
+        if failed:
+            # Not an ok scan: a reply that was never recorded must not let a
+            # follow-up go out (the scan time is not recorded either).
+            raise Exception(f"{failed} message{'s' if failed != 1 else ''} failed to be read or recorded")
     finally:
         try:
             connection.logout()
@@ -535,95 +691,97 @@ def _scan_mailbox(box: dict, since: str, sent_by_msgid: dict, sent_by_address: d
             pass
 
 
+def _fetch_text(connection, number) -> str:
+    """The message body text (BODY.PEEK: nothing is marked read), "" when it
+    cannot be read. Used for bounces (DSN parsing) and genuine replies."""
+    try:
+        status, fetched = connection.fetch(number, "(BODY.PEEK[TEXT])")
+        if status == "OK" and fetched and isinstance(fetched[0], tuple):
+            raw = fetched[0][1]
+            return raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
+    except Exception as e:
+        print(f"[Replies] Could not read a message body (non-fatal): {e}")
+    return ""
+
+
 def _handle_message(connection, number, sent_by_msgid: dict, sent_by_address: dict,
                     own_addresses: set, summary: dict, seen_ids: set | None = None) -> None:
-    """Classify and record one message. A message that cannot be parsed is
-    skipped with a log line rather than aborting the mailbox scan. A
-    Message-ID already handled in this scan (the same reply in a second
-    mailbox) is skipped."""
-    try:
-        status, fetched = connection.fetch(number, f"(BODY.PEEK[HEADER.FIELDS ({_HEADER_FIELDS})])")
-        if status != "OK" or not fetched or not isinstance(fetched[0], tuple):
-            return
+    """Classify and record one message. Raises when the message cannot be
+    fetched, parsed or recorded: the caller counts it and the mailbox scan is
+    then not ok. A Message-ID already handled in this scan (the same reply in
+    a second mailbox) is skipped; it is marked handled only once recorded."""
+    status, fetched = connection.fetch(number, f"(BODY.PEEK[HEADER.FIELDS ({_HEADER_FIELDS})])")
+    if status != "OK" or not fetched or not isinstance(fetched[0], tuple):
+        raise Exception(f"could not fetch message {number!r} ({status})")
 
-        headers = _headers_from_raw(fetched[0][1])
-        reply_message_id = (headers.get("message-id") or "").strip()
-        if reply_message_id and seen_ids is not None:
-            if reply_message_id in seen_ids:
-                return
-            seen_ids.add(reply_message_id)
-        sender = parseaddr(headers.get("from", ""))[1].lower()
+    headers = _headers_from_raw(fetched[0][1])
+    reply_message_id = (headers.get("message-id") or "").strip()
+    if reply_message_id and seen_ids is not None and reply_message_id in seen_ids:
+        return
+    sender = parseaddr(headers.get("from", ""))[1].lower()
 
-        # Our own mail is never a reply. BCC_EMAIL copies of every send
-        # land in this mailbox looking like they came from FROM_EMAIL,
-        # and the sender-address fallback below would credit them to
-        # any send that went to one of our own addresses.
-        if sender and sender in own_addresses:
-            summary["unmatched"] += 1
-            return
+    # Our own mail is never a reply. BCC_EMAIL copies of every send
+    # land in this mailbox looking like they came from FROM_EMAIL,
+    # and the sender-address fallback below would credit them to
+    # any send that went to one of our own addresses.
+    if sender and sender in own_addresses:
+        summary["unmatched"] += 1
+        return
 
-        bounce = is_bounce(headers)
-        auto = False if bounce else is_auto_reply(headers)
+    bounce = is_bounce(headers)
+    auto = False if bounce else is_auto_reply(headers)
 
-        matched = _match_to_sent_email(headers, sent_by_msgid, sent_by_address)
+    matched = _match_to_sent_email(headers, sent_by_msgid, sent_by_address)
+    hard = True
+    if bounce:
+        # A DSN rarely carries threading headers: the failed recipient and the
+        # original Message-ID are in its body.
+        dsn = parse_dsn(_fetch_text(connection, number), headers)
         if not matched:
-            summary["unmatched"] += 1
-            return
+            matched = _match_dsn(dsn, sent_by_msgid, sent_by_address)
+        hard = dsn["hard"] is not False
+    elif not auto and not matched:
+        # No thread and an unknown address: someone else at the lead's company.
+        matched = _match_by_lead_domain(sender)
+    if not matched:
+        summary["unmatched"] += 1
+        return
 
-        sentiment = ""
-        if bounce:
-            summary["bounces"] += 1
-        elif auto:
-            summary["auto_replies"] += 1
+    sentiment = ""
+    if bounce:
+        summary["bounces"] += 1
+    elif auto:
+        summary["auto_replies"] += 1
+    else:
+        summary["replies"] += 1
+        body_text = ""
+
+        # Second, separate fetch, only for a confirmed genuine reply. Still
+        # BODY.PEEK: read only, nothing marked read. The body is used only to
+        # compute `sentiment` / an explicit opt out below and is never stored.
+        try:
+            body_status, body_fetched = connection.fetch(number, "(BODY.PEEK[TEXT])")
+            if body_status == "OK" and body_fetched and isinstance(body_fetched[0], tuple):
+                message = email.message_from_bytes(body_fetched[0][1])
+                body_text = _plain_text_body(message)
+                sentiment = classify_sentiment(body_text)
+        except Exception as e:
+            print(f"[Replies] Could not read body for sentiment (non-fatal): {e}")
+
+        target = matched.get("target_email") or sender
+        if body_text and is_unsubscribe_request(body_text):
+            # An EXPLICIT stop-contact request, not just a decline: a permanent
+            # suppression-list entry, the same mechanism the RFC 8058
+            # one-click /unsubscribe link uses. "No thanks" alone does not
+            # reach this branch.
+            summary["unsubscribe_requests"] = summary.get("unsubscribe_requests", 0) + 1
+            _handle_reply_unsubscribe(target)
         else:
-            summary["replies"] += 1
-            body_text = ""
+            # A genuine reply is a decision: mark it in the Sheet too, which
+            # main.run_followups reads its skip list from.
+            _mark_replied_in_sheet(target, sentiment=sentiment)
 
-            # Second, separate fetch — deliberately only reached for
-            # a confirmed genuine reply, never for bounces/auto-
-            # replies/unmatched mail. Still BODY.PEEK: read-only,
-            # nothing marked read. The body is used only to compute
-            # `sentiment`/an explicit opt-out below and is never
-            # stored or retained.
-            try:
-                body_status, body_fetched = connection.fetch(number, "(BODY.PEEK[TEXT])")
-                if body_status == "OK" and body_fetched and isinstance(body_fetched[0], tuple):
-                    message = email.message_from_bytes(body_fetched[0][1])
-                    body_text = _plain_text_body(message)
-                    sentiment = classify_sentiment(body_text)
-            except Exception as e:
-                print(f"[Replies] Could not read body for sentiment (non-fatal): {e}")
-
-            target = matched.get("target_email") or sender
-            if body_text and is_unsubscribe_request(body_text):
-                # An EXPLICIT stop-contact request, not just a
-                # decline — this is what actually warrants a
-                # permanent suppression-list entry (see
-                # _UNSUBSCRIBE_PHRASES), the same mechanism the
-                # RFC 8058 one-click /unsubscribe link uses. Replying
-                # "no thanks" alone does not reach this branch.
-                summary["unsubscribe_requests"] = summary.get("unsubscribe_requests", 0) + 1
-                _handle_reply_unsubscribe(target)
-            else:
-                # A genuine reply, not a bounce or an auto-responder,
-                # is a decision — mark it in the Sheet, not just this
-                # local table, because run_followups() (main.py)
-                # reads its skip list from the Sheet's own Status
-                # column and has no visibility into email_replies at
-                # all. Without this, nothing stopped a follow-up
-                # going out to someone who already said yes or no.
-                _mark_replied_in_sheet(target, sentiment=sentiment)
-
-        db.log_reply(
-            reply_message_id=reply_message_id,
-            in_reply_to=matched.get("message_id") or "",
-            from_email=sender,
-            target_email=matched.get("target_email") or "",
-            subject=(headers.get("subject") or "")[:300],
-            is_auto=auto,
-            is_bounce=bounce,
-            sentiment=sentiment,
-        )
-        _mark_outreach_lead(matched.get("target_email") or "", bounce=bounce, auto=auto)
-    except Exception as e:
-        print(f"[Replies] Skipped a message that could not be parsed: {e}")
+    _record_message(reply_message_id, matched, sender, headers, auto=auto, bounce=bounce, hard=hard,
+                    sentiment=sentiment)
+    if reply_message_id and seen_ids is not None:
+        seen_ids.add(reply_message_id)

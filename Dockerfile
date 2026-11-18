@@ -80,8 +80,9 @@ RUN playwright install chromium
 EXPOSE 8000
 
 # Two Railway services run this exact image: the web app (default) and the
-# scheduler (scheduler.py — cron-fires lead ingestion, the daily send batch,
-# and follow-ups). Branching on SERVICE_ROLE instead of a second Dockerfile
+# scheduler (scheduler.py: cron-fires lead ingestion, the reply check and the
+# outreach day 4 follow-up twice a weekday; cold first touches start only from
+# the Outreach tab, never from the scheduler). Branching on SERVICE_ROLE instead of a second Dockerfile
 # keeps both services on one build, so a fix never has to be made twice.
 # Set SERVICE_ROLE=scheduler on the second service's env vars; leave it unset
 # on the web service. scheduler.py runs BlockingScheduler, so it stays alive

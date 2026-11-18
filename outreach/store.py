@@ -289,9 +289,11 @@ def _set_status_by_email(email: str, status: str, allowed: tuple, extra: dict) -
         return 0
     conn = _connect()
     try:
-        # Compared in Python (SQLite's lower() is ASCII only), like find_active_by_email's callers expect.
+        # Narrowed in SQL (_prepare stores emails trimmed and lowercased), then
+        # compared exactly in Python (SQLite's lower() is ASCII only).
         rows = conn.execute(
-            f"SELECT id, email FROM outreach_leads WHERE status IN ({', '.join('?' * len(allowed))})", allowed
+            f"SELECT id, email FROM outreach_leads WHERE (email = ? OR lower(trim(email)) = ?) "
+            f"AND status IN ({', '.join('?' * len(allowed))})", (address, address, *allowed)
         ).fetchall()
         ids = [r["id"] for r in rows if (r["email"] or "").strip().lower() == address]
         changed = 0
@@ -319,3 +321,26 @@ def mark_bounced(email: str) -> int:
     """A bounce matched to a send to this address: its leads in BOUNCE_STOPS
     become bounced. Returns the number of leads changed."""
     return _set_status_by_email(email, "bounced", BOUNCE_STOPS, {})
+
+
+# A lead is "in its sequence" from its day 1 send until it is settled.
+SEQUENCE_STATUSES = ("sent_1", "sending_2", "inactive", "check_delivery")
+
+
+def find_sequence_leads_by_domain(domain: str) -> list[dict]:
+    """Leads in their sequence whose email is at `domain` (exactly), newest
+    first. The reply checker matches an unthreaded reply from someone else at
+    the lead's company with this (never for a free mail domain)."""
+    domain = (domain or "").strip().lower().rstrip(".")
+    if not domain:
+        return []
+    conn = _connect()
+    try:
+        rows = conn.execute(
+            f"SELECT * FROM outreach_leads WHERE status IN ({', '.join('?' * len(SEQUENCE_STATUSES))}) "
+            "AND lower(email) LIKE ? ORDER BY id DESC", (*SEQUENCE_STATUSES, f"%@{domain}"),
+        ).fetchall()
+        return [_decode(r) for r in rows
+                if (r["email"] or "").strip().lower().rsplit("@", 1)[-1] == domain]
+    finally:
+        conn.close()

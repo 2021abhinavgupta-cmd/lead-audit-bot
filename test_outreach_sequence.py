@@ -627,7 +627,8 @@ async def test_interrupted_sending_2_is_settled_never_resent(env, monkeypatch):
     conn.close()
     runner.reset_interrupted()
     after = store.get_lead(lead["id"])
-    assert after["status"] == "failed" and "follow-up" in after["last_error"].lower()
+    # it may have reached the transport: never resent, settled for a manual check
+    assert after["status"] == "check_delivery" and "follow-up" in after["last_error"].lower()
 
     lead2 = await _sent_1(1)
     store.update_lead(lead2["id"], status="sending_2")
@@ -751,7 +752,6 @@ def test_scheduler_no_longer_registers_old_drip_or_batch():
     assert "outreach_followups_weekdays" in source
     start = inspect.getsource(scheduler.start_scheduler)
     assert start.index("check_replies_weekdays") < start.index("outreach_followups_weekdays")
-    assert 'minute=30' in start[start.index("_safe_outreach_followups"):] or "minute=30" in start
     import main
     assert callable(main.run_batch) and callable(main.run_followups)
 
@@ -813,3 +813,397 @@ def test_v24_adds_the_stored_day4_copy_and_is_rerunnable(env):
         assert conn.execute("PRAGMA user_version").fetchone()[0] >= 24
     finally:
         conn.close()
+
+
+# ================================================================ Task 9 review fixes
+
+def _running_followup_lease() -> int | None:
+    conn = sqlite3.connect(db.DB_PATH)
+    try:
+        row = conn.execute("SELECT id FROM outreach_batches WHERE geography = 'followup' AND status = 'running'"
+                           ).fetchone()
+        return row[0] if row else None
+    finally:
+        conn.close()
+
+
+def _lease_row(batch_id) -> dict:
+    conn = sqlite3.connect(db.DB_PATH)
+    conn.row_factory = sqlite3.Row
+    try:
+        return dict(conn.execute("SELECT * FROM outreach_batches WHERE id = ?", (batch_id,)).fetchone())
+    finally:
+        conn.close()
+
+
+# ---- 1 lease across the reply scan, incremental scan
+
+async def test_lease_lost_during_the_reply_scan_sends_nothing(env):
+    lead = await _sent_1()
+
+    def taken_over(_n):
+        conn = sqlite3.connect(db.DB_PATH)
+        conn.execute("UPDATE outreach_batches SET status = 'interrupted' WHERE id = ?", (_running_followup_lease(),))
+        conn.commit()
+        conn.close()
+
+    sender = MimeSender()
+    result = _run(sender, check=ReplyCheck(on_call=taken_over))
+    assert result["stop"] == "lease_lost" and sender.sent == []
+    assert result["deferred"] == [lead["id"]]
+    assert store.get_lead(lead["id"])["status"] == "sent_1"
+
+
+async def test_the_lease_is_heartbeaten_while_a_slow_scan_runs(env, monkeypatch):
+    await _sent_1()
+    monkeypatch.setattr(runner, "_heartbeat_every", lambda: 0.05)
+    seen = {}
+
+    def slow_scan(_n):
+        batch_id = _running_followup_lease()
+        seen["before"] = _lease_row(batch_id)["heartbeat_at"]
+        import threading
+        threading.Event().wait(0.4)  # time.sleep is a no op in this module's env fixture
+        seen["after"] = _lease_row(batch_id)["heartbeat_at"]
+
+    sender = MimeSender()
+    result = _run(sender, check=ReplyCheck(on_call=slow_scan))
+    assert seen["after"] > seen["before"]
+    assert len(result["sent"]) == 1
+
+
+def _outreach_imap(monkeypatch, messages, imap_cls=None):
+    cls = imap_cls or FakeIMAP
+    cls.messages = list(messages)
+    cls.instances = []
+    monkeypatch.setattr(imaplib, "IMAP4_SSL", cls)
+    monkeypatch.setattr(config, "IMAP_USER", "", raising=False)
+    monkeypatch.setattr(config, "IMAP_PASSWORD", "", raising=False)
+    monkeypatch.setattr(reply_checker, "_mark_replied_in_sheet", lambda *a, **k: None)
+    return cls
+
+
+def test_the_incremental_scan_looks_back_from_the_last_scan_minus_a_day(env, monkeypatch):
+    imap = _outreach_imap(monkeypatch, [])
+    monkeypatch.setattr(config, "REPLY_LOOKBACK_DAYS", 30)
+    reply_checker.check_replies(incremental=True)  # no previous scan: the full lookback
+    full = (datetime.now(timezone.utc) - timedelta(days=30)).strftime("%d-%b-%Y")
+    assert full in imap.instances[-1].search_criteria
+    db.set_setting(reply_checker.SCAN_KEY_PREFIX + "outreach",
+                   (datetime.now(timezone.utc) - timedelta(days=2)).isoformat())
+    reply_checker.check_replies(incremental=True)
+    since = (datetime.now(timezone.utc) - timedelta(days=3)).strftime("%d-%b-%Y")
+    assert since in imap.instances[-1].search_criteria
+    reply_checker.check_replies()  # not incremental: the full lookback as before
+    assert full in imap.instances[-1].search_criteria
+
+
+async def test_the_followup_scan_is_incremental(env, monkeypatch):
+    await _sent_1()
+    calls = []
+
+    def fake_check(**kw):
+        calls.append(kw)
+        reply_checker._record_scan_ok("outreach")
+        return {"mailboxes": {"outreach": "ok"}}
+
+    monkeypatch.setattr(reply_checker, "check_replies", fake_check)
+    result = sequence.run_due_followups(now=DUE_NOW, sender=MimeSender(), sleep=Sleeps(), rng=lambda a, b: a)
+    assert result["sent"] and calls and all(c.get("incremental") is True for c in calls)
+
+
+# ---- 2 a failed message is not an ok scan
+
+async def test_a_message_that_cannot_be_recorded_fails_the_mailbox_scan(env, monkeypatch):
+    lead = await _sent_1()
+    _outreach_imap(monkeypatch, [_raw(**{
+        "Message-ID": "<reply@glowco.in>", "In-Reply-To": lead["touch1_message_id"],
+        "From": "Asha <founder@glowco.in>", "Subject": "Re: hi"})])
+
+    def broken(*a, **k):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(reply_checker.db, "log_reply", broken)
+    with pytest.raises(Exception, match="1 message"):
+        reply_checker.check_replies()
+    assert reply_checker.last_scan_at("outreach") is None
+    sender = MimeSender()
+    result = sequence.run_due_followups(now=DUE_NOW, sender=sender, sleep=Sleeps(), rng=lambda a, b: a)
+    assert result["skipped"] == "reply_check_failed" and sender.sent == []
+
+
+def test_failed_messages_are_reported_per_mailbox(env, monkeypatch):
+    db.log_email("Acme", "acme.in", "lead@acme.in", FROM, "S", "B", message_id="<sent@x>")
+    _outreach_imap(monkeypatch, [_raw(**{"Message-ID": "<r@acme.in>", "In-Reply-To": "<sent@x>",
+                                         "From": "lead@acme.in", "Subject": "Re: S"})])
+    monkeypatch.setattr(config, "IMAP_USER", "legacy@mmga.agency")
+    monkeypatch.setattr(config, "IMAP_PASSWORD", "pw")
+    monkeypatch.setattr(config, "IMAP_HOST", "imap.legacy.example")
+    real = reply_checker._record_message
+    state = {"n": 0}
+
+    def fail_first(*a, **k):
+        state["n"] += 1
+        if state["n"] == 1:
+            raise RuntimeError("boom")
+        return real(*a, **k)
+
+    monkeypatch.setattr(reply_checker, "_record_message", fail_first)
+    summary = reply_checker.check_replies()
+    assert summary["mailboxes"]["outreach"].startswith("error: 1 message")
+    assert summary["mailboxes"]["legacy"] == "ok"
+    assert reply_checker.last_scan_at("outreach") is None
+
+
+def test_a_locked_database_write_is_retried(env, monkeypatch):
+    db.log_email("Acme", "acme.in", "lead@acme.in", FROM, "S", "B", message_id="<sent@x>")
+    _outreach_imap(monkeypatch, [_raw(**{"Message-ID": "<r@acme.in>", "In-Reply-To": "<sent@x>",
+                                         "From": "lead@acme.in", "Subject": "Re: S"})])
+    real = db.log_reply
+    state = {"n": 0}
+
+    def locked_twice(*a, **k):
+        state["n"] += 1
+        if state["n"] <= 2:
+            raise sqlite3.OperationalError("database is locked")
+        return real(*a, **k)
+
+    monkeypatch.setattr(reply_checker.db, "log_reply", locked_twice)
+    monkeypatch.setattr(reply_checker, "_LOCK_RETRY_DELAY_S", 0)
+    summary = reply_checker.check_replies()
+    assert summary["mailboxes"]["outreach"] == "ok" and summary["replies"] == 1
+    assert db.has_genuine_reply_from("lead@acme.in")
+
+
+# ---- 3 scheduler: twice a weekday, busy retries until 18:00 IST
+
+class FakeScheduler:
+    def __init__(self, *a, **k):
+        self.jobs = []
+
+    def add_job(self, func, trigger, name=None, **kw):
+        self.jobs.append({"func": func, "trigger": trigger, "name": name, **kw})
+
+    def start(self):
+        pass
+
+
+def test_the_followup_job_runs_twice_a_weekday(monkeypatch):
+    import scheduler
+    fake = FakeScheduler()
+    monkeypatch.setattr(scheduler, "BlockingScheduler", lambda **k: fake)
+    monkeypatch.setattr(scheduler, "_enforce_send_readiness", lambda: None)
+    scheduler.start_scheduler()
+    jobs = [j for j in fake.jobs if (j["name"] or "").startswith("outreach_followups_weekdays")]
+    triggers = sorted(str(j["trigger"]) for j in jobs)
+    assert len(jobs) == 2
+    assert any("hour='10'" in t and "minute='30'" in t and "mon-fri" in t for t in triggers)
+    assert any("hour='15'" in t and "minute='30'" in t and "mon-fri" in t for t in triggers)
+    assert not any("run_batch" in (j["name"] or "") or "run_followups" in (j["name"] or "") for j in fake.jobs)
+
+
+@pytest.mark.parametrize("ist_time,retries", [((11, 0), True), ((17, 40), True), ((17, 50), False)])
+def test_a_busy_followup_run_is_retried_every_15_minutes_until_18(monkeypatch, ist_time, retries):
+    import scheduler
+    fake = FakeScheduler()
+    now = datetime(2026, 11, 19, *ist_time, tzinfo=sequence.IST)
+    monkeypatch.setattr(sequence, "run_due_followups", lambda **k: {"skipped": "busy"})
+    scheduler._safe_outreach_followups(fake, now=lambda: now)
+    if retries:
+        [job] = fake.jobs
+        assert job["trigger"].run_date == now + timedelta(minutes=15)
+        assert job["name"] == "outreach_followups_retry"
+    else:
+        assert fake.jobs == []
+
+
+def test_a_run_that_was_not_busy_is_not_retried(monkeypatch):
+    import scheduler
+    fake = FakeScheduler()
+    monkeypatch.setattr(sequence, "run_due_followups", lambda **k: {"skipped": None, "sent": [1]})
+    scheduler._safe_outreach_followups(fake, now=lambda: datetime(2026, 11, 19, 11, 0, tzinfo=sequence.IST))
+    assert fake.jobs == []
+
+
+# ---- 4 unthreaded replies from the lead's company domain
+
+async def test_an_unthreaded_reply_from_the_lead_domain_stops_touches(env, monkeypatch):
+    lead = await _sent_1()
+    _outreach_imap(monkeypatch, [_raw(**{"Message-ID": "<x@glowco.in>", "From": "Ops <ops@glowco.in>",
+                                         "Subject": "your email"})])
+    summary = reply_checker.check_replies()
+    assert summary["replies"] == 1
+    assert store.get_lead(lead["id"])["status"] == "replied_manual"
+    sender = MimeSender()
+    assert _run(sender)["sent"] == [] and sender.sent == []
+
+
+async def test_free_mail_domains_and_auto_replies_are_not_matched_by_domain(env, monkeypatch):
+    lead = await _sent_1()
+    store.update_lead(lead["id"], email="asha.glow@gmail.com")
+    _outreach_imap(monkeypatch, [
+        _raw(**{"Message-ID": "<a@gmail.com>", "From": "someone@gmail.com", "Subject": "hello"}),
+    ])
+    reply_checker.check_replies()
+    assert store.get_lead(lead["id"])["status"] == "sent_1"
+
+    lead2 = await _sent_1(1)
+    _outreach_imap(monkeypatch, [
+        _raw(**{"Message-ID": "<o@bloombotanics.in>", "From": "hr@bloombotanics.in",
+                "Subject": "Out of Office: back Monday", "Auto-Submitted": "auto-replied"}),
+    ])
+    reply_checker.check_replies()
+    assert store.get_lead(lead2["id"])["status"] == "sent_1"
+
+
+def test_free_mail_list_covers_the_common_providers():
+    for domain in ("gmail.com", "yahoo.com", "yahoo.co.in", "outlook.com", "hotmail.com", "icloud.com",
+                   "proton.me", "protonmail.com", "rediffmail.com", "live.com", "aol.com", "zohomail.com",
+                   "zoho.com", "googlemail.com", "msn.com"):
+        assert reply_checker.is_free_mail_domain(domain), domain
+    assert not reply_checker.is_free_mail_domain("glowco.in")
+
+
+# ---- 5 bounces without threading headers (DSN parsing)
+
+class DsnIMAP(FakeIMAP):
+    bodies: list = []
+
+    def fetch(self, number, command):
+        self.fetch_commands.append(command)
+        if "TEXT" in command:
+            return ("OK", [(b"1 (BODY[TEXT]", DsnIMAP.bodies[int(number) - 1]), b")"])
+        return ("OK", [(b"1 (BODY[HEADER]", DsnIMAP.messages[int(number) - 1]), b")"])
+
+
+def _dsn_body(recipient, original_msgid, action="failed", status="5.1.1") -> bytes:
+    return (
+        "--BOUNDARY\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n"
+        f"Address not found\r\nYour message wasn't delivered to {recipient} because the address couldn't be "
+        "found.\r\n\r\n"
+        "--BOUNDARY\r\nContent-Type: message/delivery-status\r\n\r\n"
+        "Reporting-MTA: dns; googlemail.com\r\nArrival-Date: Mon, 16 Nov 2026 04:30:12 -0800\r\n\r\n"
+        f"Final-Recipient: rfc822; {recipient}\r\nAction: {action}\r\nStatus: {status}\r\n"
+        "Remote-MTA: dns; mx.example.in\r\nDiagnostic-Code: smtp; 550-5.1.1 The email account that you tried "
+        "to reach does not exist.\r\n\r\n"
+        "--BOUNDARY\r\nContent-Type: message/rfc822\r\n\r\n"
+        "From: Kshitij <kshitij@outreach-mmga.example>\r\n"
+        f"To: {recipient}\r\nSubject: Glow Co, one thing I noticed\r\nMessage-ID: {original_msgid}\r\n\r\n"
+        "--BOUNDARY--\r\n"
+    ).encode()
+
+
+def _dsn_headers(**extra) -> bytes:
+    return _raw(**{"Message-ID": "<dsn-1@mx.google.com>",
+                   "From": "Mail Delivery Subsystem <mailer-daemon@googlemail.com>",
+                   "Subject": "Delivery Status Notification (Failure)",
+                   "Content-Type": 'multipart/report; report-type=delivery-status; boundary="BOUNDARY"',
+                   "Return-Path": "<>", **extra})
+
+
+async def test_an_unthreaded_hard_bounce_marks_the_lead_bounced(env, monkeypatch):
+    lead = await _sent_1()
+    imap = _outreach_imap(monkeypatch, [_dsn_headers()], DsnIMAP)
+    imap.bodies = [_dsn_body("founder@glowco.in", lead["touch1_message_id"])]
+    summary = reply_checker.check_replies()
+    assert summary["bounces"] == 1
+    assert store.get_lead(lead["id"])["status"] == "bounced"
+    assert db.has_bounce_for(lead["email"])
+    sender = MimeSender()
+    assert _run(sender)["sent"] == [] and sender.sent == []
+
+
+async def test_a_delayed_delivery_notice_does_not_mark_bounced(env, monkeypatch):
+    lead = await _sent_1()
+    imap = _outreach_imap(monkeypatch, [_dsn_headers(Subject="Delivery Status Notification (Delay)")], DsnIMAP)
+    imap.bodies = [_dsn_body("founder@glowco.in", lead["touch1_message_id"], action="delayed", status="4.4.1")]
+    reply_checker.check_replies()
+    assert store.get_lead(lead["id"])["status"] == "sent_1"
+
+
+async def test_x_failed_recipients_alone_finds_the_bounced_address(env, monkeypatch):
+    lead = await _sent_1()
+    imap = _outreach_imap(monkeypatch, [_dsn_headers(**{"X-Failed-Recipients": "founder@glowco.in"})], DsnIMAP)
+    imap.bodies = [b"This is the mail system. The message could not be delivered.\r\n"]
+    reply_checker.check_replies()
+    assert store.get_lead(lead["id"])["status"] == "bounced"
+
+
+def test_parse_dsn_reads_recipients_status_and_original_message_id():
+    parsed = reply_checker.parse_dsn(_dsn_body("a@b.in", "<orig@x>").decode(), {})
+    assert parsed["recipients"] == ["a@b.in"] and "<orig@x>" in parsed["message_ids"]
+    assert parsed["hard"] is True
+    soft = reply_checker.parse_dsn(_dsn_body("a@b.in", "<orig@x>", "delayed", "4.4.1").decode(), {})
+    assert soft["hard"] is False
+
+
+# ---- 6 readiness: replies must land in the scanned mailbox
+
+def test_readiness_refuses_a_reply_to_that_is_not_the_scanned_mailbox(env, monkeypatch):
+    from emailer import outreach_config
+    monkeypatch.setattr(config, "OUTREACH_REPLY_TO", "replies@outreach-mmga.example")
+    problems = outreach_config.readiness()["problems"]
+    assert any("not scanned" in p for p in problems)
+    monkeypatch.setattr(config, "OUTREACH_IMAP_USER", "replies@outreach-mmga.example")
+    assert not any("not scanned" in p for p in outreach_config.readiness()["problems"])
+    monkeypatch.setattr(config, "OUTREACH_REPLY_TO", "")
+    monkeypatch.setattr(config, "OUTREACH_IMAP_USER", "")
+    assert not any("not scanned" in p for p in outreach_config.readiness()["problems"])
+
+
+# ---- 7 sending hours, checked per send
+
+@pytest.mark.parametrize("utc_hour,utc_min", [(14, 0), (3, 0)])  # 19:30 and 08:30 IST
+async def test_outside_9_to_19_ist_nothing_is_sent(env, utc_hour, utc_min):
+    await _sent_1()
+    sender, check = MimeSender(), ReplyCheck()
+    result = _run(sender, now=datetime(2026, 11, 19, utc_hour, utc_min, tzinfo=timezone.utc), check=check)
+    assert result["skipped"] == "outside_hours" and sender.sent == [] and check.calls == 0
+
+
+async def test_a_gap_crossing_19_ist_defers_the_rest(env, monkeypatch):
+    monkeypatch.setattr(config, "OUTREACH_SEND_GAP_MIN_S", 240)
+    monkeypatch.setattr(config, "OUTREACH_SEND_GAP_MAX_S", 240)
+    a = await _sent_1(0)
+    b = await _sent_1(1)
+    late = datetime(2026, 11, 19, 13, 28, tzinfo=timezone.utc)  # 18:58 IST
+    sender = MimeSender()
+    result = _run(sender, now=late)
+    assert result["sent"] == [a["id"]] and result["deferred"] == [b["id"]]
+    assert result["stop"] == "outside_hours"
+    assert store.get_lead(b["id"])["status"] == "sent_1"
+
+
+async def test_the_run_route_obeys_the_sending_hours(env, monkeypatch):
+    await _sent_1()
+    sender = MimeSender()
+    monkeypatch.setattr(sequence, "_utc", lambda when=None: datetime(2026, 11, 19, 14, 0, tzinfo=timezone.utc))
+    result = sequence.run_due_followups(sender=sender, check_replies_fn=ReplyCheck(), sleep=Sleeps())
+    assert result["skipped"] == "outside_hours" and sender.sent == []
+
+
+# ---- 8 a crash between the transport and History
+
+async def test_a_crash_after_the_transport_settles_check_delivery(env, monkeypatch):
+    lead = await _sent_1()
+
+    def crash(*a, **k):
+        raise RuntimeError("bookkeeping crashed")
+
+    monkeypatch.setattr(sequence, "_log_with_retry", crash)
+    sender = MimeSender()
+    result = _run(sender)
+    assert len(sender.sent) == 1
+    assert lead["id"] in result["check_delivery"]
+    assert store.get_lead(lead["id"])["status"] == "check_delivery"
+    sender2 = MimeSender()
+    _run(sender2, now=DUE_NOW + timedelta(hours=1))
+    assert sender2.sent == []
+
+
+# ---- 10 Dockerfile comment
+
+def test_dockerfile_comment_describes_the_new_scheduler_jobs():
+    text = open("Dockerfile", encoding="utf-8").read()
+    assert "daily send batch" not in text
+    assert "outreach" in text.lower() and "follow-up" in text.lower()
