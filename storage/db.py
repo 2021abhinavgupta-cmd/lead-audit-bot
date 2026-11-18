@@ -677,12 +677,34 @@ def count_emails_sent_since(utc_iso: str) -> int:
 _NON_ASCII_GLOB = "*[^ -~]*"
 
 
+# email_history.delivery_status values set by the owner's resolve-delivery
+# action on a send that was "unknown" (outreach/runner.resolve_delivery).
+DELIVERY_CONFIRMED_SENT = "confirmed_sent"
+DELIVERY_CONFIRMED_NOT_SENT = "confirmed_not_sent"
+
+
+def set_history_delivery_status(history_id: int, status: str) -> bool:
+    """Record the owner's verdict on one send row. True when a row changed."""
+    if status not in (DELIVERY_CONFIRMED_SENT, DELIVERY_CONFIRMED_NOT_SENT):
+        raise ValueError(f"Unknown delivery status: {status!r}")
+    init_db()
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        changed = conn.execute("UPDATE email_history SET delivery_status = ? WHERE id = ?",
+                               (status, int(history_id))).rowcount > 0
+        conn.commit()
+        return changed
+    finally:
+        conn.close()
+
+
 def has_been_emailed(email: str, *, exclude_history_ids=()) -> bool:
     """True when email_history holds any send (any variant, including a
     "delivery unknown" one) to this address, as the main recipient or as a
     co-recipient on the To line (extra_emails, the same message per
     get_co_recipients). Compared lowercased and trimmed, like
-    import_store.load_blockers.
+    import_store.load_blockers. A row the owner confirmed was never sent
+    (delivery_status confirmed_not_sent) does not count.
 
     exclude_history_ids: rows to ignore, explicitly. A later gate on the same
     lead (its day 4 touch) passes the lead's own day 1 row here; nothing else
@@ -692,6 +714,9 @@ def has_been_emailed(email: str, *, exclude_history_ids=()) -> bool:
         return False
     excluded = sorted({int(i) for i in (exclude_history_ids or ()) if i is not None})
     not_in = f" AND id NOT IN ({', '.join('?' * len(excluded))})" if excluded else ""
+    # A send the owner checked and confirmed never left (resolve-delivery,
+    # "not_sent") is not an email to this address; the caps still count it.
+    not_in += f" AND COALESCE(delivery_status, '') != '{DELIVERY_CONFIRMED_NOT_SENT}'"
     init_db()
     conn = sqlite3.connect(DB_PATH)
     try:

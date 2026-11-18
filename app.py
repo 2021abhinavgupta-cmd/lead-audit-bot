@@ -2736,16 +2736,18 @@ async def import_batch_leads(
     state: str | None = None,
     q: str | None = None,
     audit_status: str | None = None,
+    include_archived: bool = False,
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
     _auth: None = Depends(require_api_key),
     _rl: None = Depends(rate_limit(120, 60)),
 ):
     def _load():
+        # include_archived: also the off target leads archived by the owner (D3).
         page = import_store.list_leads(
             batch_id, status=status, skip_reason=skip_reason, industry=industry,
             seniority=seniority, state=state, q=q, audit_status=audit_status,
-            limit=limit, offset=offset,
+            include_archived=include_archived, limit=limit, offset=offset,
         )
         page["leads"] = [_lead_out(lead) for lead in page["leads"]]
         page["facets"] = import_store.facets(batch_id)
@@ -3728,6 +3730,30 @@ async def retry_outreach_lead(
                                                   confirm_not_sent=req.confirm_not_sent)
     except outreach_service.FlowError as e:
         raise HTTPException(status_code=e.status_code, detail=e.detail)
+    return {"lead": lead}
+
+
+OUTREACH_RESOLVE_RATE_LIMIT = rate_limit(10, 60)
+
+
+class OutreachResolveDeliveryIn(BaseModel):
+    outcome: Literal["sent", "not_sent"]
+    # For "not_sent" the owner types NOT SENT (outreach/runner.CONFIRM_NOT_SENT_TEXT).
+    confirm_text: str = Field(default="", max_length=40)
+
+
+@app.post("/api/outreach/leads/{lead_id}/resolve-delivery")
+async def resolve_outreach_delivery(
+    req: OutreachResolveDeliveryIn,
+    lead_id: int = Path(ge=1),
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(OUTREACH_RESOLVE_RATE_LIMIT),
+):
+    """The owner's verdict on a Check delivery lead after looking at History
+    and the outreach mailbox's Sent folder. Sends nothing (see
+    outreach/runner.resolve_delivery)."""
+    lead = await _outreach_call(
+        lambda: outreach_runner.resolve_delivery(lead_id, req.outcome, confirm_text=req.confirm_text))
     return {"lead": lead}
 
 

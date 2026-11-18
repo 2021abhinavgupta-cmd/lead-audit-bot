@@ -882,3 +882,122 @@ async def retry_failed(lead_id: int, today: date, *, confirm_not_sent: bool = Fa
     everything once more."""
     await asyncio.to_thread(_retry_prepare, lead_id, today, confirm_not_sent)
     return await service.queue(lead_id, today)
+
+
+# ---------------------------------------------------------------- owner resolves a check_delivery lead
+
+# The words the owner types to confirm a send did not leave (compared
+# trimmed and case insensitive). A tick box is too easy to click by mistake
+# for a decision that allows a second send to the same person.
+CONFIRM_NOT_SENT_TEXT = "not sent"
+RESOLVE_OUTCOMES = ("sent", "not_sent")
+OWNER_NOT_SENT_ERROR = ("The owner checked History and the outreach mailbox's Sent folder and confirmed this "
+                        "email was not sent.")
+
+
+def _history_time(row: dict | None) -> str | None:
+    value = str((row or {}).get("timestamp") or "")[:19]
+    try:
+        datetime.strptime(value, _SQL_TIME)
+    except ValueError:
+        return None
+    return value
+
+
+def _day1_row(lead: dict) -> dict | None:
+    """The History row of this lead's day 1: the recorded one, else the one
+    carrying the recorded Message-ID."""
+    if lead.get("touch1_history_id"):
+        row = db.get_email_history_by_id(int(lead["touch1_history_id"]))
+        if row:
+            return row
+    if lead.get("touch1_message_id"):
+        return db.get_email_history_by_message_id(lead["touch1_message_id"])
+    return None
+
+
+def _resolve_day1_sent(lead: dict) -> dict:
+    from emailer import outreach_config
+    row = _day1_row(lead)
+    if row is None:
+        # Sent but never logged (History write failed): log it now so the
+        # caps, reply matching and "never twice" see it.
+        sender_email = outreach_config.identity().get("from_email") or ""
+        history_id = db.log_email(
+            lead.get("company") or "", lead.get("website") or "", (lead.get("email") or "").strip().lower(),
+            sender_email, lead.get("subject_1") or "", lead.get("body_1") or "",
+            message_id=lead.get("touch1_message_id") or "", variant=lead.get("variant_1") or "",
+            sector=lead.get("industry") or "", delivery_status=db.DELIVERY_CONFIRMED_SENT)
+        sent_at = lead.get("touch1_sent_at") or _history_time(db.get_email_history_by_id(history_id)) \
+            or _sql(_now())
+        message_id = lead.get("touch1_message_id") or None
+    else:
+        history_id = row["id"]
+        db.set_history_delivery_status(history_id, db.DELIVERY_CONFIRMED_SENT)
+        sent_at = _history_time(row) or lead.get("touch1_sent_at") or _sql(_now())
+        message_id = lead.get("touch1_message_id") or row.get("message_id") or None
+    sent_dt = datetime.strptime(sent_at[:19], _SQL_TIME).replace(tzinfo=timezone.utc)
+    # The follow-up schedule counts from the real send: when its window has
+    # passed, the follow-up run makes the lead inactive instead of sending.
+    return dict(status="sent_1", touch1_history_id=history_id, touch1_message_id=message_id,
+                touch1_sent_at=sent_at[:19], touch2_due_at=touch2_due_at(sent_dt),
+                reached_transport=False, last_error=None)
+
+
+def _resolve_day4_sent(lead: dict) -> dict:
+    from outreach import sequence
+    row = db.get_email_history_by_id(int(lead["touch2_history_id"])) if lead.get("touch2_history_id") else None
+    if row is not None:
+        db.set_history_delivery_status(row["id"], db.DELIVERY_CONFIRMED_SENT)
+    sent_at = lead.get("touch2_sent_at") or _history_time(row) or _sql(_now())
+    return dict(status="inactive", touch2_history_id=(row or {}).get("id") or lead.get("touch2_history_id"),
+                touch2_sent_at=sent_at, inactive_reason=sequence.INACTIVE_DONE, reached_transport=False,
+                last_error=None)
+
+
+def resolve_delivery(lead_id: int, outcome: str, *, confirm_text: str | None = None) -> dict:
+    """The owner's verdict on a check_delivery lead, after looking at History
+    and the outreach mailbox's Sent folder. Never sends anything.
+
+    Which touch is in doubt: a lead with touch2_due_at had its day 1 recorded,
+    so the doubt is about the day 4 follow-up; otherwise about day 1.
+    - "sent", day 1: sent_1 with the touch1 fields from the History row (one
+      is written when none exists) and touch2_due_at from the real send time.
+    - "sent", day 4: inactive (the sequence is over).
+    - "not_sent" (only with confirm_text "not sent"): failed with
+      reached_transport cleared. Day 1 also clears the touch1 fields and marks
+      the History row confirmed_not_sent, so retry_failed can queue it again
+      (every queue check runs again). Day 4 keeps day 1 on record, so it is
+      never retried (a lead is never emailed a third time).
+    Compare and set on check_delivery and updated_at."""
+    if outcome not in RESOLVE_OUTCOMES:
+        raise _fail(422, "outcome must be 'sent' or 'not_sent'.", "invalid_outcome")
+    lead = service._load(lead_id)
+    if lead.get("status") != "check_delivery":
+        raise _fail(409, f"Only a lead in Check delivery can be resolved; this one is '{lead.get('status')}'.",
+                    "not_check_delivery")
+    day4 = bool(lead.get("touch2_due_at"))
+    if outcome == "not_sent":
+        if str(confirm_text or "").strip().lower() != CONFIRM_NOT_SENT_TEXT:
+            raise _fail(409, "Type NOT SENT to confirm that History and the outreach mailbox's Sent folder show "
+                             "this email was not sent.", "confirmation_required")
+        if day4:
+            row_id = lead.get("touch2_history_id")
+            fields = dict(status="failed", reached_transport=False,
+                          last_error=OWNER_NOT_SENT_ERROR + " The day 4 follow-up is not sent again.")
+        else:
+            row_id = lead.get("touch1_history_id") or (_day1_row(lead) or {}).get("id")
+            fields = dict(status="failed", reached_transport=False, touch1_history_id=None,
+                          touch1_message_id=None, touch1_sent_at=None, last_error=OWNER_NOT_SENT_ERROR)
+    else:
+        row_id = None
+        fields = _resolve_day4_sent(lead) if day4 else _resolve_day1_sent(lead)
+    if not store.update_lead(lead_id, only_if_status=("check_delivery",),
+                             only_if_updated_at=lead.get("updated_at"), **fields):
+        raise _fail(409, "The lead changed meanwhile; reload it.", "lead_changed")
+    if outcome == "not_sent" and row_id:
+        # After the lead moved: a refused compare and set leaves History as it was.
+        db.set_history_delivery_status(int(row_id), db.DELIVERY_CONFIRMED_NOT_SENT)
+    print(f"[Outreach] lead {lead_id} check_delivery resolved by the owner: {outcome} "
+          f"({'day 4' if day4 else 'day 1'})")
+    return store.get_lead(lead_id)
