@@ -60,6 +60,7 @@ from outreach import store as outreach_store
 from outreach import service as outreach_service
 from outreach import runner as outreach_runner
 from outreach import sequence as outreach_sequence
+from outreach import analytics as outreach_analytics
 from reporting import collect as reporting_collect
 from reporting import report as reporting_report
 from reporting import social_pdf as reporting_social_pdf
@@ -3784,6 +3785,98 @@ async def outreach_followups_last_run(
     """The last follow-up run's result (this app or the scheduler)."""
     result = await asyncio.to_thread(outreach_sequence.last_run)
     return {"running": outreach_sequence._route_running, "result": result}
+
+
+# ---- Replies inbox and weekly analytics (Task 10). A reply's id is its own
+# Message-ID (it contains "<", "@" and ">"), so it travels in the JSON body,
+# never in the path.
+
+OUTREACH_REPLIES_RATE_LIMIT = rate_limit(120, 60)
+OUTREACH_UNREAD_RATE_LIMIT = rate_limit(600, 60)
+
+
+class ReplyTagRequest(BaseModel):
+    id: str = Field(min_length=1, max_length=1000)
+    tag: str = Field(default="", max_length=40)
+
+
+class RepliesSeenRequest(BaseModel):
+    ids: list[str] = Field(max_length=1000)
+
+
+def _reply_tags() -> list[dict]:
+    return [{"value": t, "label": db.REPLY_TAG_LABELS[t]} for t in db.REPLY_TAGS]
+
+
+@app.get("/api/outreach/replies")
+async def list_outreach_replies(
+    filter: str = "all",
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(OUTREACH_REPLIES_RATE_LIMIT),
+):
+    """Genuine replies (no auto replies, no bounces), newest first, with the
+    owner's tag, the snippet and the company. filter: all, unread, untagged
+    or a tag."""
+    if filter not in db.REPLY_FILTERS:
+        raise HTTPException(status_code=422, detail={
+            "message": f"Unknown filter. Use one of: {', '.join(db.REPLY_FILTERS)}.", "code": "unknown_filter"})
+    rows = await asyncio.to_thread(db.list_reply_inbox, filter)
+    unread = await asyncio.to_thread(db.unread_reply_count)
+    return {"replies": rows, "unread": unread, "tags": _reply_tags()}
+
+
+@app.post("/api/outreach/replies/tag")
+async def tag_outreach_reply(
+    req: ReplyTagRequest,
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(OUTREACH_REPLIES_RATE_LIMIT),
+):
+    """Set or clear ("") the owner's tag. Unsubscribe also suppresses the
+    sender, the address mailed and their co-recipients and stops the lead;
+    removing the tag later does not undo that."""
+    tag = req.tag.strip()
+    if tag and tag not in db.REPLY_TAGS:
+        raise HTTPException(status_code=422, detail={
+            "message": f"Unknown tag. Use one of: {', '.join(db.REPLY_TAGS)}, or an empty tag to clear it.",
+            "code": "unknown_tag"})
+    result = await asyncio.to_thread(db.set_reply_tag, req.id, tag)
+    if result is None:
+        raise HTTPException(status_code=404, detail={"message": "No such reply.", "code": "reply_not_found"})
+    suppressed = result.pop("suppressed", [])
+    changed = result.pop("leads_unsubscribed", 0)
+    return {"reply": result, "suppressed": suppressed, "leads_unsubscribed": changed}
+
+
+@app.post("/api/outreach/replies/seen")
+async def mark_outreach_replies_seen(
+    req: RepliesSeenRequest,
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(OUTREACH_REPLIES_RATE_LIMIT),
+):
+    marked = await asyncio.to_thread(db.mark_replies_seen, req.ids)
+    return {"marked": marked}
+
+
+@app.get("/api/outreach/replies/unread-count")
+async def outreach_unread_reply_count(
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(OUTREACH_UNREAD_RATE_LIMIT),
+):
+    """The navbar badge (polled every 60 s)."""
+    return {"unread": await asyncio.to_thread(db.unread_reply_count)}
+
+
+@app.get("/api/outreach/analytics/weekly")
+async def outreach_weekly_analytics(
+    weeks: int = Query(default=12, ge=1, le=outreach_analytics.MAX_WEEKS),
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(OUTREACH_REPLIES_RATE_LIMIT),
+):
+    """Day 1 cohort weeks (Monday 00:00 IST), newest first. open_rate is null
+    when open tracking is off ("not tracked")."""
+    rows = await asyncio.to_thread(outreach_analytics.weekly_table, weeks=weeks)
+    return {"weeks": rows, "open_tracking": outreach_analytics.open_tracking_on(),
+            "positive_tags": list(db.POSITIVE_REPLY_TAGS)}
 
 
 def _is_outreach_shot_path(directory: str, path: str) -> bool:

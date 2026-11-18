@@ -15,10 +15,9 @@ does not stop the other.
 
 Two deliberate limits:
 
-- **Headers only.** Messages are fetched with BODY.PEEK so scanning never
+- **Headers first.** Messages are fetched with BODY.PEEK so scanning never
   marks anything as read in a mailbox a human also uses, and only headers are
-  pulled — enough to identify and match a reply, not enough to show its text.
-  Read the actual reply in your inbox.
+  pulled for every message — enough to identify and match a reply.
 - **Bounces are counted, not acted on.** Identifying *which address* bounced
   means parsing the delivery-status part of the message body, which this
   doesn't fetch. So a bounce is reported as "there are N of these, go look"
@@ -28,20 +27,27 @@ Two deliberate limits:
 A third limit was relaxed 2026-08-10: **the body is now fetched, but only
 for messages already confirmed to be a genuine, matched, non-auto reply** —
 bounces, auto-replies, and unmatched mail never trigger the second fetch.
-Still `BODY.PEEK`, so nothing is ever marked read, and the body is used for
-exactly one purpose (a local, offline VADER sentiment score) and then
-discarded — never stored, never sent anywhere external. This exists so a
-follow-up sequence can tell "replied, sounds interested" apart from
-"replied, said no" without a human re-reading every thread by hand.
+Still `BODY.PEEK`, so nothing is ever marked read, and the body is used for a
+local, offline VADER sentiment score and an explicit opt out check, never sent
+anywhere external. This exists so a follow-up sequence can tell "replied,
+sounds interested" apart from "replied, said no" without a human re-reading
+every thread by hand.
+
+Since schema v25 (2026-11-18, the outreach Replies inbox) one small part of
+the body IS stored: a snippet, the first 280 characters of the reply's own
+words with the quoted history dropped and whitespace collapsed (_snippet), so
+the inbox can show what was said. The rest of the body is still discarded.
 """
 
 import email
+import html
 import imaplib
 import re
 import sqlite3
 import ssl
 import time
 from datetime import datetime, timedelta, timezone
+from email.header import decode_header, make_header
 from email.utils import parseaddr
 
 from vaderSentiment.vaderSentiment import SentimentIntensityAnalyzer
@@ -59,7 +65,7 @@ SCAN_KEY_PREFIX = "reply_scan_ok_at:"
 _HEADER_FIELDS = (
     "MESSAGE-ID IN-REPLY-TO REFERENCES FROM SUBJECT DATE "
     "AUTO-SUBMITTED PRECEDENCE X-AUTOREPLY X-AUTORESPOND CONTENT-TYPE RETURN-PATH "
-    "X-FAILED-RECIPIENTS"
+    "X-FAILED-RECIPIENTS CONTENT-TRANSFER-ENCODING"
 )
 # An incremental scan (the follow-up's pre send scan) looks back from the
 # mailbox's last successful scan minus this margin.
@@ -243,7 +249,8 @@ def _match_by_lead_domain(sender: str) -> dict | None:
         return None
     lead = leads[0]
     return {"target_email": lead.get("email") or "", "message_id": lead.get("touch1_message_id") or "",
-            "domain_emails": [l.get("email") for l in leads if l.get("email")]}
+            "domain_emails": [l.get("email") for l in leads if l.get("email")],
+            "outreach_lead_id": lead.get("id")}
 
 
 def _headers_from_raw(raw: bytes) -> dict:
@@ -277,6 +284,76 @@ def _strip_quoted_reply(body_text: str) -> str:
     return "\n".join(kept).strip()
 
 
+# Lines where the quoted history of a reply starts (the snippet stops there):
+# a ">" quote, Outlook's "-----Original Message-----" or underscore rule, a
+# quoted "From:" header block, and the "On <date>, <name> wrote:" line, which
+# Gmail often wraps onto two lines. A bare "--" is the signature delimiter.
+_ORIGINAL_MESSAGE_RE = re.compile(r"^-{2,}\s*original message", re.IGNORECASE)
+_UNDERSCORE_RULE_RE = re.compile(r"^_{8,}$")
+
+
+def _quote_starts(lines: list[str], i: int) -> bool:
+    stripped = lines[i].strip()
+    lowered = stripped.lower()
+    if stripped.startswith(">") or stripped == "--":
+        return True
+    if _ORIGINAL_MESSAGE_RE.match(stripped) or _UNDERSCORE_RULE_RE.match(stripped):
+        return True
+    if lowered.startswith("from:"):
+        return True
+    if lowered.startswith("on "):
+        if "wrote:" in lowered:
+            return True
+        following = next((line.strip().lower() for line in lines[i + 1:] if line.strip()), "")
+        if following.startswith("wrote:") or (following.endswith("wrote:") and len(following) < 120):
+            return True
+    return False
+
+
+def _snippet(body_text) -> str:
+    """
+    What the inbox shows of a reply: the reply's own words up to where its
+    quoted history starts (_quote_starts), HTML entities decoded, every run of
+    whitespace collapsed to one space, cut to db.REPLY_SNIPPET_CHARS (280)
+    characters. "" for an empty or unreadable body.
+    """
+    lines = str(body_text or "").splitlines()
+    kept = []
+    for i in range(len(lines)):
+        if _quote_starts(lines, i):
+            break
+        kept.append(lines[i])
+    text = html.unescape("\n".join(kept))
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[:db.REPLY_SNIPPET_CHARS].rstrip()
+
+
+def _display_name(from_header: str) -> str:
+    """The sender's display name from a From header (RFC 2047 encoded words
+    decoded), or ""."""
+    name = parseaddr(from_header or "")[0]
+    try:
+        name = str(make_header(decode_header(name)))
+    except Exception:
+        pass
+    return re.sub(r"\s+", " ", name).strip().strip('"').strip()[:200]
+
+
+def _message_from_text(headers: dict, raw: bytes) -> "email.message.Message":
+    """Parse a BODY.PEEK[TEXT] fetch. The TEXT section carries no headers, so
+    the message's own Content-Type (and Content-Transfer-Encoding) from the
+    header fetch go in front: without them a multipart reply (most of them)
+    would read as raw MIME boundaries and part headers."""
+    content_type = re.sub(r"\s+", " ", headers.get("content-type") or "").strip()
+    if not content_type:
+        return email.message_from_bytes(raw)
+    prefix = f"MIME-Version: 1.0\r\nContent-Type: {content_type}\r\n"
+    encoding = re.sub(r"\s+", " ", headers.get("content-transfer-encoding") or "").strip()
+    if encoding:
+        prefix += f"Content-Transfer-Encoding: {encoding}\r\n"
+    return email.message_from_bytes(prefix.encode("utf-8", errors="replace") + b"\r\n" + raw)
+
+
 def _plain_text_body(message: "email.message.Message") -> str:
     """
     Best-effort plain text from a possibly-multipart message.
@@ -294,8 +371,10 @@ def _plain_text_body(message: "email.message.Message") -> str:
             for part in message.walk():
                 if part.get_content_type() == "text/html" and not part.get_filename():
                     charset = part.get_content_charset() or "utf-8"
-                    html = part.get_payload(decode=True).decode(charset, errors="replace")
-                    return re.sub(r"<[^>]+>", " ", html)
+                    markup = part.get_payload(decode=True).decode(charset, errors="replace")
+                    markup = re.sub(r"(?is)<(style|script|head)\b.*?</\1>", " ", markup)
+                    markup = re.sub(r"(?i)<br\s*/?>|</p>|</div>", "\n", markup)
+                    return re.sub(r"<[^>]+>", " ", markup)
             return ""
         charset = message.get_content_charset() or "utf-8"
         payload = message.get_payload(decode=True)
@@ -441,8 +520,25 @@ def _mark_outreach_lead(target_email: str, *, bounce: bool, auto: bool, hard: bo
         print(f"[Replies] {changed} outreach lead(s) for {target_email} marked {label}.")
 
 
+def _outreach_lead_id(matched: dict) -> int | None:
+    """The outreach lead a matched send belongs to: the lead a domain match
+    found, else the lead whose day 1 or day 4 is that History row. None for a
+    send that is not an outreach touch (or when the lookup fails)."""
+    if matched.get("outreach_lead_id") is not None:
+        return matched["outreach_lead_id"]
+    if matched.get("id") is None:
+        return None
+    try:
+        from outreach import store as outreach_store
+
+        return outreach_store.lead_id_for_history(matched["id"])
+    except Exception as e:
+        print(f"[Replies] Could not look up the outreach lead of a reply (non-fatal): {e}")
+        return None
+
+
 def _record_message(reply_message_id: str, matched: dict, sender: str, headers: dict, *, auto: bool,
-                    bounce: bool, hard: bool, sentiment: str) -> None:
+                    bounce: bool, hard: bool, sentiment: str, snippet: str = "", mailbox: str = "") -> None:
     """Store one matched message and update its outreach leads. Raises when a
     write fails after the lock retries."""
     _with_lock_retry(
@@ -457,6 +553,10 @@ def _record_message(reply_message_id: str, matched: dict, sender: str, headers: 
         # A delayed delivery notice is not a bounce for the follow-up
         # (db.has_bounce_for skips it); it is still counted as a bounce here.
         sentiment="delayed" if (bounce and not hard) else sentiment,
+        from_name=_display_name(headers.get("from") or ""),
+        snippet=snippet,
+        mailbox=mailbox,
+        outreach_lead_id=_outreach_lead_id(matched),
     )
     for address in matched.get("domain_emails") or [matched.get("target_email") or ""]:
         _mark_outreach_lead(address, bounce=bounce, auto=auto, hard=hard)
@@ -676,7 +776,7 @@ def _scan_mailbox(box: dict, since: str, sent_by_msgid: dict, sent_by_address: d
         for number in message_numbers:
             try:
                 _handle_message(connection, number, sent_by_msgid, sent_by_address, own_addresses, summary,
-                                seen_ids)
+                                seen_ids, mailbox=box.get("label") or "")
             except Exception as e:
                 failed += 1
                 print(f"[Replies] A message in the {box.get('label')} mailbox could not be read or recorded: {e}")
@@ -705,7 +805,8 @@ def _fetch_text(connection, number) -> str:
 
 
 def _handle_message(connection, number, sent_by_msgid: dict, sent_by_address: dict,
-                    own_addresses: set, summary: dict, seen_ids: set | None = None) -> None:
+                    own_addresses: set, summary: dict, seen_ids: set | None = None, *,
+                    mailbox: str = "") -> None:
     """Classify and record one message. Raises when the message cannot be
     fetched, parsed or recorded: the caller counts it and the mailbox scan is
     then not ok. A Message-ID already handled in this scan (the same reply in
@@ -748,6 +849,7 @@ def _handle_message(connection, number, sent_by_msgid: dict, sent_by_address: di
         return
 
     sentiment = ""
+    snippet = ""
     if bounce:
         summary["bounces"] += 1
     elif auto:
@@ -757,14 +859,16 @@ def _handle_message(connection, number, sent_by_msgid: dict, sent_by_address: di
         body_text = ""
 
         # Second, separate fetch, only for a confirmed genuine reply. Still
-        # BODY.PEEK: read only, nothing marked read. The body is used only to
-        # compute `sentiment` / an explicit opt out below and is never stored.
+        # BODY.PEEK: read only, nothing marked read. The body is used to
+        # compute `sentiment` / an explicit opt out below and the stored
+        # 280 character snippet; the rest of it is never stored.
         try:
             body_status, body_fetched = connection.fetch(number, "(BODY.PEEK[TEXT])")
             if body_status == "OK" and body_fetched and isinstance(body_fetched[0], tuple):
-                message = email.message_from_bytes(body_fetched[0][1])
+                message = _message_from_text(headers, body_fetched[0][1])
                 body_text = _plain_text_body(message)
                 sentiment = classify_sentiment(body_text)
+                snippet = _snippet(body_text)
         except Exception as e:
             print(f"[Replies] Could not read body for sentiment (non-fatal): {e}")
 
@@ -782,6 +886,6 @@ def _handle_message(connection, number, sent_by_msgid: dict, sent_by_address: di
             _mark_replied_in_sheet(target, sentiment=sentiment)
 
     _record_message(reply_message_id, matched, sender, headers, auto=auto, bounce=bounce, hard=hard,
-                    sentiment=sentiment)
+                    sentiment=sentiment, snippet=snippet, mailbox=mailbox)
     if reply_message_id and seen_ids is not None:
         seen_ids.add(reply_message_id)

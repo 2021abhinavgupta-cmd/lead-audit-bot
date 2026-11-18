@@ -498,6 +498,27 @@ def init_db():
                 cursor.execute(f"ALTER TABLE outreach_leads ADD COLUMN {name} TEXT")
         cursor.execute("PRAGMA user_version = 24")
 
+    # Schema v25 (2026-11-18): the Replies inbox (outreach Task 10). The reply
+    # checker now stores the sender's display name, a 280 character de-quoted
+    # snippet of the reply text, the mailbox label and the outreach lead it
+    # matched; the owner's tag and the seen time are set from the inbox and a
+    # rescan never touches them (log_reply). Replies recorded before the inbox
+    # existed were already visible in History, so they start out seen (only
+    # when seen_at is being added, so a rerun never marks new replies seen).
+    # Same skip-if-present rule as v17.
+    if schema_version < 25:
+        existing = {row[1] for row in cursor.execute("PRAGMA table_info(email_replies)")}
+        adding_seen = "seen_at" not in existing
+        for name, kind in (("from_name", "TEXT"), ("snippet", "TEXT"), ("tag", "TEXT DEFAULT ''"),
+                           ("tagged_at", "DATETIME"), ("seen_at", "DATETIME"),
+                           ("outreach_lead_id", "INTEGER"), ("mailbox", "TEXT")):
+            if name not in existing:
+                cursor.execute(f"ALTER TABLE email_replies ADD COLUMN {name} {kind}")
+        if adding_seen:
+            cursor.execute("UPDATE email_replies SET seen_at = COALESCE(timestamp, CURRENT_TIMESTAMP)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_email_replies_lead ON email_replies (outreach_lead_id)")
+        cursor.execute("PRAGMA user_version = 25")
+
     conn.commit()
     conn.close()
 
@@ -786,15 +807,21 @@ def get_open_summary() -> dict:
 
 
 def log_reply(reply_message_id: str, in_reply_to: str, from_email: str, target_email: str,
-              subject: str = "", is_auto: bool = False, is_bounce: bool = False, sentiment: str = ""):
+              subject: str = "", is_auto: bool = False, is_bounce: bool = False, sentiment: str = "",
+              from_name: str = "", snippet: str = "", mailbox: str = "",
+              outreach_lead_id: int | None = None):
     """
     Record one inbound message matched to something we sent.
 
-    INSERT OR REPLACE, keyed on the reply's own Message-ID, because the
-    checker re-scans a rolling window and will see the same reply on every
-    run. A reply that carries no Message-ID at all gets a synthetic key
-    derived from its own content, so those stay idempotent too instead of
-    all colliding on the empty string.
+    An upsert keyed on the reply's own Message-ID, because the checker
+    re-scans a rolling window and will see the same reply on every run. A
+    rescan updates only the scan fields: the owner's tag, tagged_at and
+    seen_at (the Replies inbox) and the first recorded timestamp are never
+    touched, and an empty sentiment, snippet, name, mailbox or lead id (a body
+    fetch that failed this time) keeps the value an earlier scan stored. A
+    reply that carries no Message-ID at all gets a synthetic key derived from
+    its own content, so those stay idempotent too instead of all colliding on
+    the empty string.
     """
     init_db()
     key = (reply_message_id or "").strip()
@@ -804,16 +831,226 @@ def log_reply(reply_message_id: str, in_reply_to: str, from_email: str, target_e
         key = f"<synthetic-{hashlib.blake2s(seed, digest_size=12).hexdigest()}>"
 
     conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute(
-        """INSERT OR REPLACE INTO email_replies
-           (reply_message_id, in_reply_to, from_email, target_email, subject, is_auto, is_bounce, sentiment)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-        (key, in_reply_to, (from_email or "").strip().lower(), (target_email or "").strip().lower(),
-         subject[:300], 1 if is_auto else 0, 1 if is_bounce else 0, sentiment or "")
-    )
-    conn.commit()
-    conn.close()
+    try:
+        conn.execute(
+            """INSERT INTO email_replies
+               (reply_message_id, in_reply_to, from_email, target_email, subject, is_auto, is_bounce, sentiment,
+                from_name, snippet, mailbox, outreach_lead_id)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(reply_message_id) DO UPDATE SET
+                 in_reply_to = excluded.in_reply_to,
+                 from_email = excluded.from_email,
+                 target_email = excluded.target_email,
+                 subject = excluded.subject,
+                 is_auto = excluded.is_auto,
+                 is_bounce = excluded.is_bounce,
+                 sentiment = COALESCE(NULLIF(excluded.sentiment, ''), email_replies.sentiment),
+                 from_name = COALESCE(NULLIF(excluded.from_name, ''), email_replies.from_name),
+                 snippet = COALESCE(NULLIF(excluded.snippet, ''), email_replies.snippet),
+                 mailbox = COALESCE(NULLIF(excluded.mailbox, ''), email_replies.mailbox),
+                 outreach_lead_id = COALESCE(excluded.outreach_lead_id, email_replies.outreach_lead_id)""",
+            (key, in_reply_to, (from_email or "").strip().lower(), (target_email or "").strip().lower(),
+             (subject or "")[:300], 1 if is_auto else 0, 1 if is_bounce else 0, sentiment or "",
+             (from_name or "")[:200], (snippet or "")[:REPLY_SNIPPET_CHARS], mailbox or "",
+             int(outreach_lead_id) if outreach_lead_id is not None else None),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------- Replies inbox (schema v25)
+
+REPLY_SNIPPET_CHARS = 280
+# Owner tags on a genuine reply, in display order. "" means untagged.
+REPLY_TAGS = ("hot", "follow_up", "not_now", "unsubscribe", "meeting_booked")
+REPLY_TAG_LABELS = {"hot": "Hot", "follow_up": "Follow-up", "not_now": "Not Now",
+                    "unsubscribe": "Unsubscribe", "meeting_booked": "Meeting booked"}
+# Tags that count as a positive reply in the weekly analytics.
+POSITIVE_REPLY_TAGS = ("hot", "follow_up", "meeting_booked")
+REPLY_FILTERS = ("all", "unread", "untagged", *REPLY_TAGS)
+_GENUINE = "COALESCE(is_auto, 0) = 0 AND COALESCE(is_bounce, 0) = 0"
+
+
+def _now_utc_sql() -> str:
+    from datetime import timezone
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _inbox_rows(where: str = "", params=()) -> list[dict]:
+    """Genuine replies (no auto replies, no bounces), newest first, each with
+    the company and outreach lead it belongs to: the matched outreach lead's
+    company first, else the company of the History row it answered (by
+    Message-ID, else the newest send to the address it matched)."""
+    init_db()
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    try:
+        replies = [dict(r) for r in conn.execute(
+            f"SELECT * FROM email_replies WHERE {_GENUINE}{' AND ' + where if where else ''} "
+            "ORDER BY timestamp DESC, reply_message_id", params)]
+        lead_ids = sorted({r["outreach_lead_id"] for r in replies if r.get("outreach_lead_id") is not None})
+        leads = {}
+        if lead_ids:
+            leads = {row["id"]: dict(row) for row in conn.execute(
+                f"SELECT id, company, status, email FROM outreach_leads WHERE id IN ({', '.join('?' * len(lead_ids))})",
+                lead_ids)}
+        history = conn.execute(
+            "SELECT company, message_id, lower(trim(COALESCE(target_email, ''))) AS target "
+            "FROM email_history ORDER BY timestamp DESC, id DESC").fetchall()
+    finally:
+        conn.close()
+    by_msgid, by_address = {}, {}
+    for row in history:
+        if row["message_id"]:
+            by_msgid.setdefault(row["message_id"], row["company"])
+        if row["target"]:
+            by_address.setdefault(row["target"], row["company"])
+
+    rows = []
+    for r in replies:
+        lead = leads.get(r.get("outreach_lead_id"))
+        company = (lead or {}).get("company") or by_msgid.get(r.get("in_reply_to") or "") \
+            or by_address.get((r.get("target_email") or "").strip().lower()) or ""
+        tag = r.get("tag") or ""
+        rows.append({
+            "id": r["reply_message_id"],
+            "timestamp": r.get("timestamp"),
+            "from_name": r.get("from_name") or "",
+            "from_email": r.get("from_email") or "",
+            "target_email": r.get("target_email") or "",
+            "subject": r.get("subject") or "",
+            "snippet": r.get("snippet") or "",
+            "sentiment": r.get("sentiment") or "",
+            "tag": tag,
+            "tag_label": REPLY_TAG_LABELS.get(tag, ""),
+            "tagged_at": r.get("tagged_at"),
+            "seen_at": r.get("seen_at"),
+            "unread": r.get("seen_at") is None,
+            "mailbox": r.get("mailbox") or "",
+            "company": company,
+            "outreach_lead_id": r.get("outreach_lead_id") if lead else None,
+            "lead_status": (lead or {}).get("status"),
+        })
+    return rows
+
+
+def list_reply_inbox(filter: str = "all") -> list[dict]:
+    """The Replies inbox: genuine replies only, newest first (see _inbox_rows
+    for the row shape). `filter` is all, unread, untagged or one of
+    REPLY_TAGS; anything else raises ValueError."""
+    if filter not in REPLY_FILTERS:
+        raise ValueError(f"Unknown filter: {filter!r}")
+    if filter == "all":
+        return _inbox_rows()
+    if filter == "unread":
+        return _inbox_rows("seen_at IS NULL")
+    if filter == "untagged":
+        return _inbox_rows("COALESCE(tag, '') = ''")
+    return _inbox_rows("tag = ?", (filter,))
+
+
+def get_inbox_reply(reply_id: str) -> dict | None:
+    rows = _inbox_rows("reply_message_id = ?", (reply_id,))
+    return rows[0] if rows else None
+
+
+def set_reply_tag(reply_id: str, tag: str) -> dict | None:
+    """
+    Set (or with "" clear) the owner's tag on a genuine reply. Tagging also
+    marks the reply seen. Raises ValueError for a tag outside REPLY_TAGS;
+    returns None when no genuine reply has this id.
+
+    Tagging "unsubscribe" adds the reply's sender, the address we mailed and
+    everyone who shared a To line with either (get_co_recipients, as the
+    /unsubscribe link does) to the suppression list with reason
+    reply-tag-unsubscribe, and moves their outreach leads (and the matched
+    lead) to unsubscribed (outreach.store.UNSUBSCRIBE_STOPS); every send path checks the
+    suppression list, so no further touch goes out. Removing or changing the
+    tag later does NOT remove the suppression or restore the lead: an opt out
+    is only ever undone by hand.
+
+    Returns the inbox row plus `suppressed` (addresses added) and
+    `leads_unsubscribed` (leads changed).
+    """
+    tag = (tag or "").strip()
+    if tag and tag not in REPLY_TAGS:
+        raise ValueError(f"Unknown tag: {tag!r}")
+    init_db()
+    now = _now_utc_sql()
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        row = conn.execute(
+            f"SELECT reply_message_id, from_email, target_email, outreach_lead_id FROM email_replies "
+            f"WHERE reply_message_id = ? AND {_GENUINE}", (reply_id,)).fetchone()
+        if row is None:
+            return None
+        conn.execute(
+            "UPDATE email_replies SET tag = ?, tagged_at = ?, seen_at = COALESCE(seen_at, ?) "
+            "WHERE reply_message_id = ?", (tag, now if tag else None, now, reply_id))
+        conn.commit()
+    finally:
+        conn.close()
+    _, from_email, target_email, lead_id = row
+
+    suppressed: list[str] = []
+    changed = 0
+    if tag == "unsubscribe":
+        addresses: list[str] = []
+        for address in (from_email, target_email):
+            address = (address or "").strip().lower()
+            if not address:
+                continue
+            for a in [address, *get_co_recipients(address)]:
+                if a and a not in addresses:
+                    addresses.append(a)
+        for address in addresses:
+            add_suppression(address, "reply-tag-unsubscribe")
+        suppressed = addresses
+        from outreach import store as outreach_store
+
+        for address in addresses:
+            changed += outreach_store.mark_unsubscribed(address)
+        if lead_id is not None:
+            changed += outreach_store.mark_unsubscribed_by_id(int(lead_id))
+        print(f"[Replies] Unsubscribe tag on {reply_id}: suppressed {len(addresses)} address(es), "
+              f"{changed} outreach lead(s) unsubscribed.")
+
+    result = get_inbox_reply(reply_id) or {}
+    result["suppressed"] = suppressed
+    result["leads_unsubscribed"] = changed
+    return result
+
+
+def mark_replies_seen(ids: list[str]) -> int:
+    """Set seen_at on these replies (those not seen yet). Returns how many changed."""
+    ids = [str(i) for i in (ids or []) if i]
+    if not ids:
+        return 0
+    init_db()
+    now = _now_utc_sql()
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        changed = 0
+        for start in range(0, len(ids), 500):
+            chunk = ids[start:start + 500]
+            changed += conn.execute(
+                f"UPDATE email_replies SET seen_at = ? WHERE seen_at IS NULL "
+                f"AND reply_message_id IN ({', '.join('?' * len(chunk))})", (now, *chunk)).rowcount
+        conn.commit()
+        return changed
+    finally:
+        conn.close()
+
+
+def unread_reply_count() -> int:
+    """Genuine replies not yet seen in the Replies inbox (the navbar badge)."""
+    init_db()
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        return conn.execute(f"SELECT COUNT(*) FROM email_replies WHERE seen_at IS NULL AND {_GENUINE}").fetchone()[0]
+    finally:
+        conn.close()
 
 
 def get_replies():

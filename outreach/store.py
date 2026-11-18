@@ -323,6 +323,41 @@ def mark_bounced(email: str) -> int:
     return _set_status_by_email(email, "bounced", BOUNCE_STOPS, {})
 
 
+# Statuses the Replies inbox's Unsubscribe tag moves to unsubscribed (Task 10).
+# A lead mid send (sending_1 / sending_2) is left to its sender, whose last
+# moment suppression check stops it; one already unsubscribed stays as it is.
+UNSUBSCRIBE_STOPS = ("needs_research", "ready", "queued", "sent_1", "inactive", "replied_manual",
+                     "bounced", "failed", "check_delivery")
+
+
+def mark_unsubscribed(email: str) -> int:
+    """Every lead with this address in UNSUBSCRIBE_STOPS becomes unsubscribed.
+    Returns the number of leads changed."""
+    return _set_status_by_email(email, "unsubscribed", UNSUBSCRIBE_STOPS, {})
+
+
+def mark_unsubscribed_by_id(lead_id: int) -> int:
+    """This lead becomes unsubscribed when its status is in UNSUBSCRIBE_STOPS
+    (1), else nothing changes (0)."""
+    return 1 if update_lead(lead_id, only_if_status=UNSUBSCRIBE_STOPS, status="unsubscribed") else 0
+
+
+def lead_id_for_history(history_id) -> int | None:
+    """The outreach lead whose day 1 or day 4 send is this email_history row
+    (newest first), or None."""
+    if history_id is None:
+        return None
+    conn = _connect()
+    try:
+        row = conn.execute(
+            "SELECT id FROM outreach_leads WHERE touch1_history_id = ? OR touch2_history_id = ? "
+            "ORDER BY id DESC LIMIT 1", (history_id, history_id),
+        ).fetchone()
+        return row["id"] if row else None
+    finally:
+        conn.close()
+
+
 # A lead is "in its sequence" from its day 1 send until it is settled.
 SEQUENCE_STATUSES = ("sent_1", "sending_2", "inactive", "check_delivery")
 
