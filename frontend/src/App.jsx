@@ -4,8 +4,10 @@ import { createPdfReport, downloadReportPdf, reportErrorMessage, blobErrorMessag
 import { parseInstagramUsername, normaliseWebsite, defaultCompany } from './fullAudit';
 import ImportView from './ImportView.jsx';
 import SendingBanner from './SendingBanner.jsx';
+import OutreachView from './OutreachView.jsx';
+import { createLead } from './outreachApi';
 import { errText, errCode, isReviewWarning, stopsTheRun } from './apiErrors';
-import { Search, Zap, Send, Loader2, X, Check, Activity, BarChart, FileText, Home, Clock, DollarSign, LayoutDashboard, Calendar, FileEdit, MapPin, Eye, EyeOff, MessageSquare, MessageCircle, AlertTriangle, RefreshCw, Sprout, Shirt, HelpCircle, Bot, FileSpreadsheet, Layers } from 'lucide-react';
+import { Search, Zap, Send, Loader2, X, Check, Activity, BarChart, FileText, Home, Clock, DollarSign, LayoutDashboard, Calendar, FileEdit, MapPin, Eye, EyeOff, MessageSquare, MessageCircle, Megaphone, AlertTriangle, RefreshCw, Sprout, Shirt, HelpCircle, Bot, FileSpreadsheet, Layers } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { NICHES, CITIES } from './searchOptions';
 import { AGRI_NICHES } from './agriNiches';
@@ -111,6 +113,19 @@ const HELP_CONTENT = {
       'If one audit fails, the other still finishes and keeps its result. With only one of the two filled in, only that audit runs.',
       'Download combined PDF puts the website audit and the long Instagram audit in one client facing file. The edited email, lead score and audience quality are never in it.',
       'Nothing here is saved: the last result stays until you reload the page.',
+    ],
+  },
+  outreach: {
+    title: 'Outreach: researched leads, one geography per batch',
+    tips: [
+      'Add leads with "Add to outreach" on an Instagram result in Social or Full Audit, with "Send to outreach" in Import, or by hand at the bottom of this page.',
+      'Open a lead to fill in the email, industry, geography and the two checkboxes. The score needs 4 of 5 to send; the list under Queue says exactly what still blocks it.',
+      'Write the manual audit after looking at their Instagram in a real browser: one brand observation (35 words at most, no dashes), the numbers you counted, and 3 to 8 findings with why and fix. Only numbers you recorded can appear in the emails.',
+      'Queue renders the day 1 email, the day 4 follow-up and the client PDF exactly as they will go out. Read them in the lead. Editing the lead or its audit puts it back to Ready.',
+      'To send, choose one geography, tick the queued leads and click Send. Leads go out one at a time a few minutes apart, within the weekly cap, and you can Stop at any time.',
+      'Follow-ups go out by themselves on day 4 and 5 if there is no reply. A reply moves the lead to Replied - Manual and nothing more is sent.',
+      'Check delivery means it is not certain an email went out: look at History and the outreach mailbox Sent folder, then record what you found in the lead.',
+      'Archive off target shows leads that look like B2B, agriculture, textile or IT businesses and the word that matched. Only the ones you tick are archived, and they can be unarchived.',
     ],
   },
   import: {
@@ -315,6 +330,8 @@ function App() {
   const [socialActiveChannel, setSocialActiveChannel] = useState({});
   // Which "<index>-<platform>" Social PDF is being made right now.
   const [socialPdfBusy, setSocialPdfBusy] = useState({});
+  // Per Instagram result: { busy, ok, text } for the "Add to outreach" button.
+  const [outreachAdd, setOutreachAdd] = useState({});
   const [socialDrafts, setSocialDrafts] = useState([]);
   const [socialDraftsGroupBy, setSocialDraftsGroupBy] = useState('day');
   // Full Audit page (2026-11-03): one Instagram account + one website audited
@@ -2939,11 +2956,44 @@ function App() {
     }
   };
 
+  // "Add to outreach": the business and its automatic Instagram audit become an
+  // outreach lead (needs research until it has an email and a manual audit).
+  // Only the audit itself goes over, never the AI email drafted here.
+  // Keyed by the handle, not the result's position, so a new search never
+  // shows another business as added.
+  const outreachAddKey = (biz, view) => `ig-${biz.audit?.instagram?.profile?.handle || view.key}`;
+  const addToOutreach = async (biz, view) => {
+    const data = biz.audit?.instagram;
+    if (!data?.profile) return;
+    const key = outreachAddKey(biz, view);
+    setOutreachAdd(prev => ({ ...prev, [key]: { busy: true, ok: false, text: '' } }));
+    const auto_snapshot = { platform: 'instagram' };
+    ['profile', 'issues', 'lead_score', 'audience_quality', 'engagement', 'note'].forEach(k => {
+      if (data[k] !== undefined && data[k] !== null) auto_snapshot[k] = data[k];
+    });
+    try {
+      const lead = await createLead({
+        company: (biz.company || '').slice(0, 200),
+        website: (biz.website || '').slice(0, 500),
+        instagram_handle: data.profile.handle || '',
+        source: view.source || 'social',
+        auto_snapshot,
+      });
+      setOutreachAdd(prev => ({ ...prev, [key]: {
+        busy: false, ok: true,
+        text: `Added to Outreach as lead ${lead.id} (score ${lead.score ?? 0} of 5). Open the Outreach tab to add the email and write the audit.`,
+      } }));
+    } catch (err) {
+      setOutreachAdd(prev => ({ ...prev, [key]: { busy: false, ok: false, text: errText(err) } }));
+    }
+  };
+
   // The Social tab's view of result `i` in socialBusinesses. renderSocialAuditResult
   // takes any business object plus such a view, so the Full Audit page can render
   // a business it holds in its own state with the same block.
   const socialResultView = (i) => ({
     key: String(i),
+    source: 'social',
     setCopy: (platform, channel, field, value) => setSocialCopy(i, platform, channel, field, value),
     onCombined: (biz, platform) => handleSocialCombinedPdf(biz, i, platform),
   });
@@ -3007,6 +3057,22 @@ function App() {
                 </select>
               )}
             </div>
+            {platform === 'instagram' && data.profile && (
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', margin: '0 0 6px' }}>
+                <button
+                  type="button"
+                  disabled={!!outreachAdd[outreachAddKey(biz, view)]?.busy || !!outreachAdd[outreachAddKey(biz, view)]?.ok}
+                  onClick={() => addToOutreach(biz, view)}
+                  title="Add this business and its Instagram audit to the Outreach tab. Nothing is sent."
+                  style={{ fontSize: '12px', padding: '4px 12px', borderRadius: '8px', border: '1px solid #2563eb', background: 'transparent', color: '#2563eb', fontWeight: 600, cursor: outreachAdd[outreachAddKey(biz, view)]?.busy || outreachAdd[outreachAddKey(biz, view)]?.ok ? 'default' : 'pointer' }}
+                >
+                  {outreachAdd[outreachAddKey(biz, view)]?.busy ? 'Adding...' : (outreachAdd[outreachAddKey(biz, view)]?.ok ? 'Added to outreach' : 'Add to outreach')}
+                </button>
+                {outreachAdd[outreachAddKey(biz, view)]?.text && (
+                  <span style={{ fontSize: '12px', color: outreachAdd[outreachAddKey(biz, view)].ok ? '#059669' : '#dc2626' }}>{outreachAdd[outreachAddKey(biz, view)].text}</span>
+                )}
+              </div>
+            )}
             {data.lead_score && (data.lead_score.reasons || []).length > 0 && (
               <ul style={{ margin: '0 0 6px', paddingLeft: '18px', color: '#64748b', fontSize: '12px' }}>
                 {data.lead_score.reasons.map((r, k) => <li key={k}>{r}</li>)}
@@ -3381,6 +3447,7 @@ function App() {
     const siteDone = run?.site.state === 'done';
     const fullView = {
       key: 'full',
+      source: 'full_audit',
       setCopy: setFullCopy,
       onCombined: () => handleFullCombinedPdf(),
       combinedReady: !blocker,
@@ -4283,7 +4350,7 @@ function App() {
           <h1 style={{ margin: 0, fontSize: '20px', letterSpacing: '-0.5px' }}>Lead Audit AI</h1>
         </div>
         
-        <div style={{ display: 'flex', alignItems: 'center', gap: '16px', marginLeft: 'auto' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', marginLeft: 'auto', flexWrap: 'wrap', justifyContent: 'flex-end' }}>
           <button 
             onClick={() => setCurrentView('home')}
             style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '10px 16px', background: currentView === 'home' ? 'rgba(255,255,255,0.15)' : 'transparent', border: 'none', borderRadius: '8px', color: currentView === 'home' ? '#fff' : '#94a3b8', cursor: 'pointer', fontSize: '15px', fontWeight: currentView === 'home' ? 'bold' : 'normal', transition: 'all 0.2s' }}
@@ -4325,6 +4392,12 @@ function App() {
             style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '10px 16px', background: currentView === 'history' ? 'rgba(255,255,255,0.15)' : 'transparent', border: 'none', borderRadius: '8px', color: currentView === 'history' ? '#fff' : '#94a3b8', cursor: 'pointer', fontSize: '15px', fontWeight: currentView === 'history' ? 'bold' : 'normal', transition: 'all 0.2s' }}
           >
             <Clock size={18} /> History
+          </button>
+          <button
+            onClick={() => setCurrentView('outreach')}
+            style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '10px 16px', background: currentView === 'outreach' ? 'rgba(255,255,255,0.15)' : 'transparent', border: 'none', borderRadius: '8px', color: currentView === 'outreach' ? '#fff' : '#94a3b8', cursor: 'pointer', fontSize: '15px', fontWeight: currentView === 'outreach' ? 'bold' : 'normal', transition: 'all 0.2s' }}
+          >
+            <Megaphone size={18} /> Outreach
           </button>
           <button
             onClick={() => setCurrentView('import')}
@@ -4387,6 +4460,7 @@ function App() {
         {currentView === 'history' && renderHistory()}
         {currentView === 'cost' && renderCost()}
         {currentView === 'import' && <ImportView />}
+        {currentView === 'outreach' && <OutreachView />}
       </main>
     </div>
   );
