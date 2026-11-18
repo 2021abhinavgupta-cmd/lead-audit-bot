@@ -5,7 +5,7 @@ import base64
 import importlib.util
 import os
 import sqlite3
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from io import BytesIO
 
 import pytest
@@ -20,7 +20,8 @@ from reporting import social_pdf
 from storage import db
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
-TODAY = date.today()
+# The audit date rules use the IST date (audits.IST), not the machine's.
+TODAY = datetime.now(audits.IST).date()
 LAST_POST = TODAY - timedelta(days=35)
 
 
