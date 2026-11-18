@@ -471,8 +471,43 @@ def init_db():
                 cursor.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
         cursor.execute("PRAGMA user_version = 22")
 
+    # Schema v23 (2026-11-18): backfill outreach_leads.reached_transport for
+    # failures recorded before v22 existed (they all read 0). A failed lead
+    # whose error is not one of the known "certainly not delivered" errors
+    # (emailer/smtp_sender.NotDeliveredError's messages) may have reached the
+    # mail server, so retrying it needs the owner's confirmation again. Data
+    # only; rerunning it is harmless.
+    if schema_version < 23:
+        rows = cursor.execute(
+            "SELECT id, last_error FROM outreach_leads WHERE status = 'failed' AND COALESCE(reached_transport, 0) = 0"
+        ).fetchall()
+        for lead_id, last_error in rows:
+            if not known_not_delivered(last_error):
+                cursor.execute("UPDATE outreach_leads SET reached_transport = 1 WHERE id = ?", (lead_id,))
+        cursor.execute("PRAGMA user_version = 23")
+
     conn.commit()
     conn.close()
+
+
+# Message fragments of emailer/smtp_sender.NotDeliveredError (and its
+# RecipientRefusedError): failures that certainly delivered nothing. Used only
+# to backfill reached_transport on old failures (schema v23). "SMTP error
+# 5xx" is deliberately not here: the same text is used for a failure after
+# the message data, which may have delivered.
+KNOWN_NOT_DELIVERED_MARKERS = (
+    "SMTP transport is not configured",
+    "rejected the login for",
+    "does not support STARTTLS",
+    "TLS with ",
+    "refused the sender address",
+    "refused the recipient",
+)
+
+
+def known_not_delivered(last_error) -> bool:
+    text = str(last_error or "")
+    return any(marker in text for marker in KNOWN_NOT_DELIVERED_MARKERS)
 
 
 def get_setting(key: str, default: str | None = None) -> str | None:
@@ -585,6 +620,10 @@ def count_emails_sent_since(utc_iso: str) -> int:
     return row[0] if row else 0
 
 
+# Any character outside printable ASCII (space to tilde).
+_NON_ASCII_GLOB = "*[^ -~]*"
+
+
 def has_been_emailed(email: str, *, exclude_history_ids=()) -> bool:
     """True when email_history holds any send (any variant, including a
     "delivery unknown" one) to this address, as the main recipient or as a
@@ -599,14 +638,21 @@ def has_been_emailed(email: str, *, exclude_history_ids=()) -> bool:
     if not address:
         return False
     excluded = sorted({int(i) for i in (exclude_history_ids or ()) if i is not None})
-    not_in = f" WHERE id NOT IN ({', '.join('?' * len(excluded))})" if excluded else ""
+    not_in = f" AND id NOT IN ({', '.join('?' * len(excluded))})" if excluded else ""
     init_db()
     conn = sqlite3.connect(DB_PATH)
     try:
-        # Compared in Python: SQLite's lower() folds ASCII only, so a non ASCII
-        # address typed in another case would slip past an SQL comparison.
+        # SQL narrows the table to candidate rows: the address as a substring
+        # of either column (ASCII case folded by lower()), plus every row
+        # holding a non ASCII character or a JSON backslash-u escape, which SQLite's
+        # ASCII only lower() cannot fold. The exact comparison is in Python.
         rows = conn.execute(
-            f"SELECT target_email, extra_emails FROM email_history{not_in}", excluded
+            "SELECT target_email, extra_emails FROM email_history WHERE ("
+            "instr(lower(COALESCE(target_email, '')), ?) > 0 "
+            "OR instr(lower(COALESCE(extra_emails, '')), ?) > 0 "
+            "OR COALESCE(target_email, '') GLOB ? OR COALESCE(extra_emails, '') GLOB ? "
+            "OR instr(COALESCE(extra_emails, ''), '\\u') > 0)" + not_in,
+            [address, address, _NON_ASCII_GLOB, _NON_ASCII_GLOB, *excluded],
         ).fetchall()
     finally:
         conn.close()

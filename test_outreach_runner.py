@@ -936,3 +936,211 @@ def test_has_been_emailed_compares_non_ascii_addresses_in_python(env):
     assert db.has_been_emailed("ünal@shop.example")
     assert db.has_been_emailed("çetin@shop.example")
     assert not db.has_been_emailed("nal@shop.example")
+
+
+# ---------------------------------------------------------------- Task 8 re-review carry-overs
+
+def _mark_batch(batch_id, status="interrupted"):
+    conn = sqlite3.connect(db.DB_PATH)
+    try:
+        conn.execute("UPDATE outreach_batches SET status = ? WHERE id = ?", (status, batch_id))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+async def test_heartbeat_returns_the_rowcount(env):
+    batch_id = _set_batch(heartbeat=_fresh())
+    assert runner._heartbeat(batch_id) == 1
+    _mark_batch(batch_id)
+    assert runner._heartbeat(batch_id) == 0
+
+
+async def test_a_lost_lease_stops_the_batch_before_the_next_send(env):
+    ids = await _queued(3)
+
+    async def sleep(delay):
+        # another process decided this batch was gone and marked it interrupted
+        _mark_batch(runner.progress()["batch_id"])
+
+    sender = RecordingSender()
+    await _run(ids, sender, sleep=sleep)
+    assert len(sender.sent) == 1
+    prog = runner.progress()
+    assert prog["stopped"] == "lease_lost" and "lease" in prog["message"].lower()
+    assert [store.get_lead(i)["status"] for i in ids] == ["sent_1", "queued", "queued"]
+
+
+async def test_the_heartbeat_task_cancels_the_batch_when_the_lease_is_lost(env, monkeypatch):
+    ids = await _queued(2)
+    monkeypatch.setattr(runner, "_heartbeat_every", lambda: 0.01)
+
+    async def sleep(delay):
+        _mark_batch(runner.progress()["batch_id"])
+        await asyncio.sleep(3600)  # woken by the heartbeat task seeing the lost lease
+
+    sender = RecordingSender()
+    await runner.start_batch(ids, sender=sender, sleep=sleep)
+    await asyncio.wait_for(asyncio.shield(runner._task), timeout=5)
+    assert len(sender.sent) == 1
+    assert runner.progress()["stopped"] == "lease_lost"
+    assert store.get_lead(ids[1])["status"] == "queued"
+
+
+async def test_a_future_stamped_heartbeat_is_stale(env):
+    ids = await _queued(1)
+    future = (datetime.now(timezone.utc) + timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S.%f")
+    foreign = _set_batch(heartbeat=future)
+    runner.reset_interrupted()
+    assert _batch(foreign)["status"] == "interrupted"
+    sender = RecordingSender()
+    await _run(ids, sender)  # not blocked by a clock far ahead
+    assert len(sender.sent) == 1
+
+
+async def test_a_lead_settled_elsewhere_mid_send_still_ends_sent_1(env):
+    ids = await _queued(1)
+
+    def settled_by_another_process(_to):
+        _force_status(ids[0], status="failed", last_error=runner.INTERRUPTED_ERROR)
+
+    sender = RecordingSender(on_send=settled_by_another_process)
+    assert runner._send_one(ids[0], 1, sender) == "sent"
+    lead = store.get_lead(ids[0])
+    assert lead["status"] == "sent_1" and lead["touch1_message_id"] == sender.sent[0]["message_id"]
+    assert lead["touch1_history_id"] and lead["touch2_due_at"] and lead["last_error"] is None
+
+
+async def test_a_lead_settled_elsewhere_during_delivery_unknown_ends_check_delivery(env):
+    ids = await _queued(1)
+
+    class Settling(RecordingSender):
+        def _transport_send(self, msg, to_email):
+            _force_status(ids[0], status="failed", last_error=runner.INTERRUPTED_ERROR)
+            raise DeliveryUnknownError("Delivery unknown: dropped")
+
+    assert runner._send_one(ids[0], 1, Settling()) == "stopped:delivery_unknown"
+    lead = store.get_lead(ids[0])
+    assert lead["status"] == "check_delivery" and lead["touch1_history_id"]
+    assert lead["touch1_message_id"]
+
+
+async def test_a_lead_settled_elsewhere_when_history_fails_ends_check_delivery(env, monkeypatch):
+    ids = await _queued(1)
+
+    def broken(*a, **k):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    def settled(_to):
+        _force_status(ids[0], status="failed", last_error=runner.INTERRUPTED_ERROR)
+
+    monkeypatch.setattr(db, "log_email", broken)
+    sender = RecordingSender(on_send=settled)
+    assert runner._send_one(ids[0], 1, sender) == "stopped:history_failed"
+    lead = store.get_lead(ids[0])
+    assert lead["status"] == "check_delivery" and lead["touch1_message_id"] == sender.sent[0]["message_id"]
+
+
+def test_has_been_emailed_fast_path_stays_exact_on_a_large_table(env):
+    rows = [("C", "", f"lead{i}@shop{i % 50}.example", FROM, "s", "b") for i in range(5000)]
+    conn = sqlite3.connect(db.DB_PATH)
+    conn.executemany("INSERT INTO email_history (company, website, target_email, sender_email, subject, body) "
+                     "VALUES (?, ?, ?, ?, ?, ?)", rows)
+    conn.execute("INSERT INTO email_history (company, website, target_email, sender_email, subject, body, "
+                 "extra_emails) VALUES ('C', '', '  Mixed@Case.example ', ?, 's', 'b', ?)",
+                 (FROM, '["Other@Co.example"]'))
+    conn.commit()
+    conn.close()
+    db.log_email("A", "", "ÜNAL@Shop.example", FROM, "s", "b", extra_emails=["ÇETIN@shop.example"])
+    assert db.has_been_emailed("lead4999@shop49.example")
+    assert not db.has_been_emailed("lead4999@shop48.example")
+    assert not db.has_been_emailed("ead4999@shop49.example")  # a substring is not a match
+    assert db.has_been_emailed("mixed@case.example")
+    assert db.has_been_emailed("other@co.example")
+    assert not db.has_been_emailed("her@co.example")
+    assert db.has_been_emailed("ünal@shop.example") and db.has_been_emailed("çetin@shop.example")
+    hid = db.log_email("B", "", "solo@x.example", FROM, "s", "b")
+    assert not db.has_been_emailed("solo@x.example", exclude_history_ids=[hid])
+    assert db.has_been_emailed("solo@x.example", exclude_history_ids=[hid - 1])
+    started = _time.perf_counter()
+    for _ in range(20):
+        db.has_been_emailed("nobody@nowhere.example")
+    assert _time.perf_counter() - started < 5
+
+
+async def test_batch_running_message_says_when_the_lease_expires(env):
+    ids = await _queued(1)
+    _set_batch(heartbeat=_fresh())
+    with pytest.raises(service.FlowError) as raised:
+        await runner.start_batch(ids, sender=RecordingSender(), sleep=FakeSleep())
+    detail = raised.value.detail
+    assert detail["code"] == "batch_running" and detail["lease_expires_at"]
+    assert "IST" in detail["message"]
+
+
+async def test_progress_counts_a_crashed_lead_by_its_real_status(env, monkeypatch):
+    ids = await _queued(1)
+    real = runner._send_one
+
+    def sent_then_crash(*a, **k):
+        real(*a, **k)
+        raise RuntimeError("crash after recording")
+
+    monkeypatch.setattr(runner, "_send_one", sent_then_crash)
+    await _run(ids, RecordingSender())
+    prog = runner.progress()
+    assert store.get_lead(ids[0])["status"] == "sent_1"
+    assert prog["sent"] == 1 and prog["pending"] == 0 and prog["failed"] == 0
+    assert "still queued" not in (prog["message"] or "")
+
+
+async def test_progress_reports_an_unsubscribed_lead_as_skipped_not_pending(env, monkeypatch):
+    ids = await _queued(2)
+
+    def suppress_then_crash(lead_id, *a, **k):
+        _force_status(lead_id, status="unsubscribed")
+        raise RuntimeError("crash")
+
+    monkeypatch.setattr(runner, "_send_one", suppress_then_crash)
+    await _run(ids, RecordingSender())
+    prog = runner.progress()
+    assert prog["skipped"] == 1 and prog["pending"] == 1
+    assert "1 lead not sent yet is still queued" in prog["message"]
+
+
+async def test_progress_shows_a_lead_left_sending_as_in_flight(env, monkeypatch):
+    ids = await _queued(1)
+
+    def claim_then_crash(lead_id, *a, **k):
+        _force_status(lead_id, status="sending_1")
+        raise RuntimeError("crash")
+
+    monkeypatch.setattr(runner, "_send_one", claim_then_crash)
+    monkeypatch.setattr(runner, "_settle_interrupted", lambda lead: False)
+    await _run(ids, RecordingSender())
+    prog = runner.progress()
+    assert prog["in_flight"] == [ids[0]] and prog["pending"] == 0
+    assert "still queued" not in prog["message"]
+
+
+def test_v23_backfills_reached_transport_on_old_failures(env):
+    a = store.create_lead({"email": "a@x.in", "status": "failed",
+                           "last_error": "smtp.example rejected the login for u: 535. Check OUTREACH_SMTP_PASSWORD"})
+    b = store.create_lead({"email": "b@x.in", "status": "failed", "last_error": "SMTP error 554: rejected"})
+    c = store.create_lead({"email": "c@x.in", "status": "failed", "last_error": runner.INTERRUPTED_ERROR})
+    d = store.create_lead({"email": "d@x.in", "status": "failed",
+                           "last_error": "smtp.example refused the recipient d@x.in: {'d@x.in': (550, 'no')}"})
+    e = store.create_lead({"email": "e@x.in", "status": "queued", "instagram_handle": "e"})
+    conn = sqlite3.connect(db.DB_PATH)
+    conn.execute("UPDATE outreach_leads SET reached_transport = 0")
+    conn.execute("PRAGMA user_version = 22")
+    conn.commit()
+    conn.close()
+    db.init_db()
+    got = {i: store.get_lead(i)["reached_transport"] for i in (a, b, c, d, e)}
+    assert got == {a: False, b: True, c: True, d: False, e: False}
+    conn = sqlite3.connect(db.DB_PATH)
+    try:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] >= 23
+    finally:
+        conn.close()
