@@ -131,7 +131,10 @@ The goal of the first email is a reply, not a sale or a call.
 ## Owner decisions that refine this brief (2026-11-17)
 
 - **D1 Proof:** no proof line and no "2 to 3x" or other benchmark/result claims in any email until the owner supplies a real, checkable result (a config setting, empty by default, used word for word).
-- **D2 Length:** short Day 1 email (100 words max). Day 4 to 5 follow-up carries the breakdown; attaching the long client-facing Instagram audit PDF versus pasting 3 findings as text is still open (pasting is recommended for deliverability; the brief allows either).
+- **D2 Length:** short Day 1 email (100 words max). Day 4 to 5 follow-up carries the breakdown as 3 to 5 numbered findings in the body (100 words max) AND attaches the long client-facing Instagram audit PDF (owner decided 2026-11-18: keep the PDF attached).
+- **D6 Weekly cap:** not a hard 30. Owner-editable setting (default 30, range 1 to 500), warning at about 83% of the cap.
+- **D7 Follow-up window:** touch 2 goes from 10:00 IST on day 4 through the end of day 5 (weekdays, 09:00 to 19:00 IST). If it cannot go by then, the lead becomes Inactive without it (owner decided 2026-11-18).
+- **D8 AI switch:** a global switch turns off every paid AI API call; the outreach flow works without AI.
 - **D3 Old leads:** archive, never delete. Off-target leads are marked "Archived: off target", excluded from sending and default lists; the Agriculture tab stays but is excluded from cold sends.
 - **D4 Domain:** sending is paused (global switch, on by default) until the outreach domain's mailbox and IMAP are configured. Nothing goes out from mmga.agency.
 - **D5 Audits:** quality over automation. For the weekly 20 to 30 leads the audit is done by hand by Claude (Opus) in a real browser (website + public Instagram, screenshots, measured numbers, the brand_observation). The automatic audit is only a first filter. The target operating model is a weekly scheduled Claude Code run on the always-on server laptop that prepares a batch for the owner's approval; the app sends.
