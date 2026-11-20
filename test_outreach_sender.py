@@ -771,23 +771,6 @@ class _Recorder:
         return record
 
 
-def test_run_followups_refuses_without_a_fresh_outreach_scan(fresh_db, monkeypatch, capsys):
-    import asyncio
-    import main as main_module
-    from emailer import reply_checker
-    sheets, ses = _Recorder(), _Recorder()
-    monkeypatch.setattr(main_module, "sheets", sheets)
-    monkeypatch.setattr(main_module, "ses", ses)
-    monkeypatch.setattr(reply_checker, "outreach_replies_fresh", lambda max_age_hours=6: False)
-    asyncio.run(main_module.run_followups())
-    assert sheets.calls == [] and ses.calls == []
-    assert "reply" in capsys.readouterr().out.lower()
-
-    monkeypatch.setattr(reply_checker, "outreach_replies_fresh", lambda max_age_hours=6: True)
-    asyncio.run(main_module.run_followups())
-    assert sheets.calls == ["get_leads_for_followup"]
-
-
 # ---- readiness survives restarts -------------------------------------------------
 
 class _Recording(BaseSender):
@@ -944,10 +927,12 @@ def _log_email_calls(tree):
 
 
 def test_log_email_uses_real_sender_address():
+    # main.py's only log_email call was in run_followups, deleted in the final
+    # review; any it gains later must use the real sender too.
     for rel in ("app.py", "main.py"):
         tree = ast.parse((ROOT / rel).read_text(encoding="utf-8"))
         calls = list(_log_email_calls(tree))
-        assert calls, rel
+        assert calls or rel == "main.py", rel
         for args, keywords in calls:
             assert len(args) >= 4, f"{rel}: {ast.unparse(args[0]) if args else ''}"
             sender_arg = ast.unparse(args[3])

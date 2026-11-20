@@ -37,8 +37,6 @@ except Exception as e:
 
 YOUR_NAME = os.getenv("YOUR_NAME", "Kshitij Gupta")
 emails_sent = 0
-# Follow-ups need a successful outreach reply scan at most this old.
-FOLLOWUP_REPLY_SCAN_MAX_AGE_HOURS = 6
 
 # ==============================================================================
 # Core Pipeline
@@ -266,83 +264,11 @@ async def run_batch():
     stats = sheets.get_stats()
     print(f"\nBatch done! Current CRM stats: {stats}")
 
-async def run_followups():
-    """Run follow-up drip campaigns."""
-    if send_guard.is_paused():
-        print("[Batch] Sending is paused; nothing to do.")
-        return
-    # A follow-up to someone who already replied is the worst email this app
-    # can send. Without a recent successful scan of the outreach mailbox we do
-    # not know who replied, so no follow-up goes out at all.
-    from emailer import reply_checker
-    if not reply_checker.outreach_replies_fresh(max_age_hours=FOLLOWUP_REPLY_SCAN_MAX_AGE_HOURS):
-        print(
-            "[Batch] Follow-ups skipped: the outreach mailbox has not been scanned for replies "
-            f"successfully in the last {FOLLOWUP_REPLY_SCAN_MAX_AGE_HOURS} hours. Run a reply check "
-            "(and fix the IMAP settings if it fails), then try again."
-        )
-        return
-    print("--- Starting Follow-up Batch ---")
-
-    leads = sheets.get_leads_for_followup(max_stage=2)
-    print(f"Leads ready for follow-up: {len(leads)}")
-
-    for lead in leads:
-        company = lead.get("Company", "")
-        website = lead.get("Website", "")
-        contact = lead.get("Contact Name", "")
-        email = lead.get("Email", "")
-        subject = lead.get("Email Subject", "")
-        stage = lead.get("Follow-up Stage", 0)
-        original_message_id = lead.get("Message ID", "")
-
-        if not email or not subject:
-            continue
-
-        # The Sheets drip is a legacy route: it may only write to someone who
-        # replied, unless LEGACY_COLD_SENDS is on (never agriculture/textile).
-        # The sector comes from the original send's history row (Sheets has none).
-        try:
-            first = await asyncio.to_thread(db.get_email_history_by_message_id, original_message_id)
-            send_guard.check_legacy_route(email, sector=((first or {}).get("sector") or ""))
-        except send_guard.SendRefused as e:
-            print(f"  Skipping follow-up to {company} ({email}): {e.message}")
-            continue
-
-        new_stage = int(stage) + 1
-        print(f"Sending Follow-up {new_stage} to {company} ({email})")
-
-        body = ses.generate_followup(contact, new_stage, YOUR_NAME)
-        success = ses.send_followup(email, subject, body, in_reply_to=original_message_id)
-
-        if success and "row_number" in lead:
-            sheets.increment_followup(lead["row_number"], new_stage)
-
-        if success:
-            # Previously never logged at all — this whole automated path
-            # only bumped the Sheets stage counter, so a follow-up sent
-            # this way was invisible in the History tab and its content
-            # unrecoverable (live-reported 2026-09-25: "i wasnt able to
-            # see the follow ups mail that i sent"). Now matches what
-            # /api/send-followup already does for a manually-sent
-            # follow-up: log the real send, and where the original is
-            # findable by its Message-ID, link followup_of and inherit
-            # sector/niche so it lands in the right History category too.
-            # send_followup() swallows its own message_id and doesn't
-            # return it (see its docstring), so this row's message_id
-            # stays blank — a second follow-up off THIS one won't have
-            # anything to thread against, same limitation the manual path
-            # already has.
-            original = await asyncio.to_thread(db.get_email_history_by_message_id, original_message_id)
-            await asyncio.to_thread(
-                db.log_email, company, website, email, getattr(ses, "from_email", "") or "", subject, body,
-                variant="followup-auto",
-                followup_of=(original.get("id") if original else None),
-                sector=(original.get("sector") or "") if original else "",
-                niche=(original.get("niche") or "") if original else "",
-            )
-
-    print("--- Follow-up Batch Complete ---")
+# run_followups() (the old Sheets drip, stage 1 and 2 follow-ups after any
+# first touch) was deleted in the outreach rework's final review: nothing
+# called it (the scheduler stopped running it, there is no CLI entry point)
+# and it could send a third email to an outreach lead. The only automated
+# follow-up is the outreach day 4 one (outreach/sequence.py).
 
 
 if __name__ == "__main__":

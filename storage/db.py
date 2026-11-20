@@ -781,6 +781,35 @@ def has_genuine_reply_from(email: str) -> bool:
     return row is not None
 
 
+# Outreach lead statuses that mean a touch has happened or may have happened
+# (send_guard.check_legacy_route). Other statuses count only with a day 1 on
+# record (touch1_sent_at / touch1_history_id) or a send that reached the
+# transport (reached_transport).
+OUTREACH_TOUCHED_STATUSES = ("sending_1", "sent_1", "sending_2", "inactive", "check_delivery")
+
+
+def outreach_touched_lead_ids(email: str) -> list[int]:
+    """Ids of outreach leads (archived ones too) with this address that have
+    had a touch: a status in OUTREACH_TOUCHED_STATUSES, or a day 1 on record,
+    or a send that reached the transport. [] for an unknown address."""
+    address = (email or "").strip().lower()
+    if not address:
+        return []
+    init_db()
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        rows = conn.execute(
+            "SELECT id, email FROM outreach_leads WHERE (email = ? OR lower(trim(email)) = ?) AND ("
+            f"status IN ({', '.join('?' * len(OUTREACH_TOUCHED_STATUSES))}) "
+            "OR touch1_sent_at IS NOT NULL OR touch1_history_id IS NOT NULL "
+            "OR COALESCE(reached_transport, 0) = 1) ORDER BY id",
+            (address, address, *OUTREACH_TOUCHED_STATUSES),
+        ).fetchall()
+    finally:
+        conn.close()
+    return [r[0] for r in rows if (r[1] or "").strip().lower() == address]
+
+
 def has_bounce_for(email: str) -> bool:
     """True when a bounce notification was matched to a send to `email`
     (email_replies.target_email is the address of the matched send). A

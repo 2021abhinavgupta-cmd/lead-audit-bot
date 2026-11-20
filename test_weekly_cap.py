@@ -277,30 +277,6 @@ def test_legacy_cold_sends_defaults_off():
     assert re.search(r'LEGACY_COLD_SENDS = .*"false"', inspect.getsource(config))
 
 
-def test_scheduler_followups_skip_cold_recipients(ready, monkeypatch):
-    """main.run_followups (the Sheets drip) is a legacy route too."""
-    import asyncio
-    import main as main_module
-    from emailer import reply_checker
-
-    db.log_email("Farm", "farm.com", "cold@farm.com", OUTREACH, "Hello", "Body",
-                 message_id="<farm@x>", sector="agriculture")
-    db.log_email("Shop", "shop.com", "warm@shop.com", OUTREACH, "Hello", "Body", message_id="<shop@x>")
-    _insert_reply("warm@shop.com")
-    sender = _RecordingSender()
-    monkeypatch.setattr(main_module, "ses", sender)
-    monkeypatch.setattr(reply_checker, "outreach_replies_fresh", lambda **k: True)
-    monkeypatch.setattr(sender, "generate_followup", lambda contact, stage, name: "Following up", raising=False)
-    monkeypatch.setattr(main_module.sheets, "get_leads_for_followup", lambda max_stage=2: [
-        {"Company": "Farm", "Email": "cold@farm.com", "Email Subject": "Hello",
-         "Follow-up Stage": 0, "Message ID": "<farm@x>"},
-        {"Company": "Shop", "Email": "warm@shop.com", "Email Subject": "Hello",
-         "Follow-up Stage": 0, "Message ID": "<shop@x>"},
-    ])
-    asyncio.run(main_module.run_followups())
-    assert sender.transport_calls == ["warm@shop.com"]
-
-
 class _FakeSheets:
     def __init__(self, leads):
         self.leads = leads
@@ -615,3 +591,88 @@ def test_send_error_alerts_render_object_details():
         assert f"alert(`{prefix}${{errText(err)}}`)" in app_src, prefix
     helper = _src("apiErrors.js")
     assert "d.message" in helper and "Array.isArray(d)" in helper
+
+
+# ---- final review fixes: main domain always refused, no third email ----------
+
+def test_main_domain_from_or_reply_to_refused_even_without_outreach_required(ready, monkeypatch):
+    """OUTREACH_REQUIRED=false only relaxes "must equal the outreach domain";
+    nothing ever goes out From (or with replies to) a main domain."""
+    monkeypatch.setattr(config, "OUTREACH_REQUIRED", False)
+    for sender in ("kshitij@mmga.agency", "Kshitij <k@mail.mmga.agency>"):
+        with pytest.raises(SendRefused) as exc:
+            send_guard.check(sender, "x@y.com")
+        assert exc.value.code == "main_domain_sender" and exc.value.http_status == 409
+    with pytest.raises(SendRefused) as exc:
+        send_guard.check("k@other-domain.com", "x@y.com", reply_to="k@mmga.agency")
+    assert exc.value.code == "main_domain_sender"
+    # any other From is allowed without OUTREACH_REQUIRED (it is not the outreach domain)
+    send_guard.check("k@other-domain.com", "x@y.com", reply_to="k@other-domain.com")
+
+
+def test_main_domain_sender_never_reaches_the_transport_without_outreach_required(ready, monkeypatch):
+    monkeypatch.setattr(config, "OUTREACH_REQUIRED", False)
+    sender = _RecordingSender(from_email="kshitij@mmga.agency")
+    with pytest.raises(SendRefused):
+        sender.send_email("x@y.com", "Hello", "Body")
+    assert sender.send_followup("x@y.com", "Hello", "Body", in_reply_to="<a@b>") is False
+    assert sender.transport_calls == []
+
+
+def _touched_outreach_lead(email, status="sent_1", **extra):
+    from outreach import store
+    fields = {"company": "Glow Co", "email": email, "instagram_handle": "glowco",
+              "industry": "d2c_ecommerce", "geography": "india", "status": status}
+    fields.update(extra)
+    return store.create_lead(fields)
+
+
+@pytest.mark.parametrize("status,extra", [
+    ("sent_1", {"touch1_sent_at": "2026-11-16 04:30:00"}),
+    ("sending_2", {"touch1_sent_at": "2026-11-16 04:30:00"}),
+    ("inactive", {"touch1_sent_at": "2026-11-16 04:30:00", "touch2_sent_at": "2026-11-19 05:00:00"}),
+    ("check_delivery", {}),
+    ("sending_1", {}),
+    ("replied_manual", {"touch1_sent_at": "2026-11-16 04:30:00"}),
+    ("unsubscribed", {"touch1_sent_at": "2026-11-16 04:30:00"}),
+    ("failed", {"reached_transport": True}),
+])
+def test_legacy_route_refuses_a_touched_outreach_lead_whatever_legacy_cold_sends(ready, monkeypatch, status, extra):
+    _touched_outreach_lead("Founder@GlowCo.in", status=status, **extra)
+    _insert_reply("founder@glowco.in")   # even a reply does not open the legacy routes
+    for legacy in (False, True):
+        monkeypatch.setattr(config, "LEGACY_COLD_SENDS", legacy)
+        with pytest.raises(SendRefused) as exc:
+            send_guard.check_legacy_route(" founder@glowco.in ")
+        assert exc.value.code == "outreach_lead_touched" and exc.value.http_status == 409
+
+
+def test_legacy_route_ignores_untouched_outreach_leads(ready):
+    _touched_outreach_lead("founder@glowco.in", status="ready")
+    _touched_outreach_lead("founder@glowco.in", status="replied_manual")   # replied before any touch
+    _insert_reply("founder@glowco.in")
+    send_guard.check_legacy_route("founder@glowco.in")
+
+
+def test_no_third_email_via_the_legacy_send_routes(routes, monkeypatch):
+    """An outreach lead that had day 1 and day 4 (or replied) can never get a
+    third email from /api/send or /api/send-followup."""
+    client, sender = routes
+    monkeypatch.setattr(config, "LEGACY_COLD_SENDS", True)
+    _touched_outreach_lead("founder@glowco.in", status="inactive",
+                           touch1_sent_at="2026-11-16 04:30:00", touch2_sent_at="2026-11-19 05:00:00")
+    _insert_reply("founder@glowco.in")
+    r = client.post("/api/send", json={
+        "email": "founder@glowco.in", "subject": "Your site", "body": "Hello there",
+        "company": "Glow Co", "website": "glowco.in",
+    })
+    assert r.status_code == 409, r.text
+    assert r.json()["detail"]["code"] == "outreach_lead_touched"
+    db.log_email("Glow Co", "glowco.in", "founder@glowco.in", OUTREACH, "Hello", "Body", message_id="<g@x>")
+    history_id = db.get_email_history_by_message_id("<g@x>")["id"]
+    r = client.post("/api/send-followup", json={
+        "history_id": history_id, "subject": "Re: Hello", "body": "Just following up",
+    })
+    assert r.status_code == 409, r.text
+    assert r.json()["detail"]["code"] == "outreach_lead_touched"
+    assert sender.transport_calls == []

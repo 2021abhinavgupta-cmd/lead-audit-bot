@@ -784,7 +784,7 @@ def test_scheduler_no_longer_registers_old_drip_or_batch():
     start = inspect.getsource(scheduler.start_scheduler)
     assert start.index("check_replies_weekdays") < start.index("outreach_followups_weekdays")
     import main
-    assert callable(main.run_batch) and callable(main.run_followups)
+    assert callable(main.run_batch) and not hasattr(main, "run_followups")
 
 
 def test_scheduler_followup_job_never_raises(monkeypatch):

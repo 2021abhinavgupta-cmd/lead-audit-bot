@@ -222,6 +222,10 @@ def check(from_email: str, to_email: str, *, kind: str = "first_touch",
     (423), sender (409), weekly cap (429), daily cap (429)."""
     if is_paused():
         raise SendRefused("sending_paused", PAUSED_MESSAGE, 423)
+    # Nothing ever goes out From (or with replies to) a main domain, whatever
+    # OUTREACH_REQUIRED says; turning it off only drops the "must be the
+    # outreach domain" rule.
+    _check_main_domain(from_email, reply_to)
     if config.OUTREACH_REQUIRED:
         _check_sender(from_email, reply_to)
     _check_caps()
@@ -347,8 +351,25 @@ def check_legacy_route(to_email: str, *, sector: str = "") -> None:
     """The old Dashboard, Import, Social and manual follow-up routes may not
     start a cold conversation: raise SendRefused(409 legacy_cold_disabled)
     unless the recipient has genuinely replied. LEGACY_COLD_SENDS=true allows
-    cold sends again, except to agriculture and textile leads."""
-    if db.has_genuine_reply_from(bare_address(to_email) or to_email):
+    cold sends again, except to agriculture and textile leads.
+
+    First, whatever LEGACY_COLD_SENDS says and even after a reply: an address
+    that belongs to an outreach lead which has had a touch (day 1 sent or
+    possibly sent, the follow-up, a reply or opt out after day 1) is refused
+    with 409 outreach_lead_touched, so those routes can never send a third
+    email (owner rule: at most two touches, a reply stops everything)."""
+    address = bare_address(to_email) or to_email
+    touched = db.outreach_touched_lead_ids(address)
+    if touched:
+        raise SendRefused(
+            "outreach_lead_touched",
+            f"{to_email or 'This recipient'} is an outreach lead that has already been emailed "
+            "by the Outreach tab, so no other tab may email them (never more than two emails; "
+            "answer a reply from the outreach mailbox).",
+            409,
+            extra={"lead_ids": touched},
+        )
+    if db.has_genuine_reply_from(address):
         return
     if (sector or "").strip().lower() in NEVER_COLD_SECTORS:
         raise SendRefused(
@@ -366,7 +387,9 @@ def check_legacy_route(to_email: str, *, sector: str = "") -> None:
         )
 
 
-def _check_sender(from_email: str, reply_to: str | None) -> None:
+def _check_main_domain(from_email: str, reply_to: str | None) -> None:
+    """409 main_domain_sender for a From or Reply-To on MAIN_SENDING_DOMAINS
+    (or a subdomain). Runs for every send, with or without OUTREACH_REQUIRED."""
     from_domain = domain_of(from_email)
     if is_main_domain(from_domain):
         raise SendRefused(
@@ -375,19 +398,25 @@ def _check_sender(from_email: str, reply_to: str | None) -> None:
             "domain. Cold outreach must come from the separate outreach domain.",
             409,
         )
-    if is_idn(from_domain):
-        raise SendRefused(
-            "outreach_sender_missing",
-            f"Refusing to send from {from_email}: internationalised (non ASCII) sender "
-            "domains are refused, so a look-alike of another domain can never send.",
-            409,
-        )
     reply_domain = domain_of(reply_to) if reply_to else ""
     if reply_domain and is_main_domain(reply_domain):
         raise SendRefused(
             "main_domain_sender",
             f"Refusing to send: replies would go to {reply_to}, on the main domain "
             f"({reply_domain}). Replies to cold outreach must go to the outreach mailbox.",
+            409,
+        )
+
+
+def _check_sender(from_email: str, reply_to: str | None) -> None:
+    """OUTREACH_REQUIRED: the From must be the configured outreach domain
+    (the main domain check has already run)."""
+    from_domain = domain_of(from_email)
+    if is_idn(from_domain):
+        raise SendRefused(
+            "outreach_sender_missing",
+            f"Refusing to send from {from_email}: internationalised (non ASCII) sender "
+            "domains are refused, so a look-alike of another domain can never send.",
             409,
         )
     outreach_domain = domain_of(config.OUTREACH_FROM_EMAIL)

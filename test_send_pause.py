@@ -469,13 +469,12 @@ class _Recorder:
         return record
 
 
-def test_run_batch_and_run_followups_do_nothing_while_paused(fresh_db, monkeypatch):
+def test_run_batch_does_nothing_while_paused(fresh_db, monkeypatch):
     import main as main_module
     sheets, ses = _Recorder(), _Recorder()
     monkeypatch.setattr(main_module, "sheets", sheets)
     monkeypatch.setattr(main_module, "ses", ses)
     asyncio.run(main_module.run_batch())
-    asyncio.run(main_module.run_followups())
     assert sheets.calls == []
     assert ses.calls == []
 
