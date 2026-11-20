@@ -36,10 +36,6 @@ def test_tag_options_match_backend_tags():
 
 def test_unsubscribe_tag_confirms_first():
     panel = _read("RepliesPanel.jsx")
-    idx_confirm = panel.index("window.confirm(")
-    idx_call = panel.index("tagReply(")
-    # the confirm is inside the tag handler, before the API call
-    assert idx_confirm < idx_call or "tagReply(" in panel[idx_confirm:]
     handler = panel[panel.index("const changeTag"):]
     assert handler.index("window.confirm(") < handler.index("tagReply(")
     assert "unsubscribe" in handler[:handler.index("tagReply(")]
@@ -69,3 +65,29 @@ def test_snippets_rendered_as_text_only():
 def test_outreach_view_has_replies_and_analytics_subtabs():
     view = _read("OutreachView.jsx")
     assert "RepliesPanel" in view and "AnalyticsTable" in view
+
+
+def test_last_page_offset_is_clamped_and_pager_stays():
+    panel = _read("RepliesPanel.jsx")
+    assert "Math.max(0, (Math.ceil(d.total / PAGE) - 1) * PAGE)" in panel
+    assert "d.total > 0 && offset >= d.total" in panel
+    assert "offset > 0 || total > PAGE" in panel
+
+
+def test_badge_poll_skips_hidden_tab_and_logs_failures():
+    app = _read("App.jsx")
+    assert "document.hidden" in app and "visibilitychange" in app
+    assert "console.warn" in app[app.index("unreadReplyCount()"):app.index("unreadReplyCount()") + 400]
+
+
+def test_first_poll_toasts_existing_unread():
+    app = _read("App.jsx")
+    assert "waiting in Outreach" in app
+
+
+def test_batch_progress_visible_on_other_subtabs_and_analytics_refresh():
+    view = _read("OutreachView.jsx")
+    assert "tab !== 'leads'" in view and "progress?.running" in view[view.index("tab !== 'leads'"):]
+    panel = _read("RepliesPanel.jsx")
+    assert panel.count("Refresh") >= 2
+    assert ">n/a<" in panel

@@ -272,6 +272,14 @@ export default function OutreachView({ unreadReplies = 0, onUnreadChange }) {
         ))}
       </div>
 
+      {tab !== 'leads' && progress?.running && (
+        <div style={{ ...warnBox, display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', fontSize: 13 }}>
+          <Loader2 size={14} className="spin" />
+          <b>Sending ({label(geographies, progress.geography)}):</b> {counts}
+          <button type="button" style={btn('#dc2626')} onClick={stopBatch}><X size={13} /> Stop</button>
+        </div>
+      )}
+
       {tab === 'replies' && <RepliesPanel onUnreadChange={onUnreadChange} />}
       {tab === 'analytics' && <AnalyticsTable />}
 

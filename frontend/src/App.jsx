@@ -162,15 +162,22 @@ function App() {
       const fresh = count - lastUnread.current;
       setReplyToast(`${fresh} new repl${fresh === 1 ? 'y' : 'ies'} in Outreach`);
     }
+    if (lastUnread.current === null && count > 0) setReplyToast(`${count} unread repl${count === 1 ? 'y' : 'ies'} waiting in Outreach`);
     lastUnread.current = count;
     setUnreadReplies(count);
   }, []);
   useEffect(() => {
     let alive = true;
-    const poll = () => { unreadReplyCount().then((n) => { if (alive) applyUnread(n); }).catch(() => {}); };
+    const poll = () => {
+      if (document.hidden) return;
+      unreadReplyCount().then((n) => { if (alive) applyUnread(n); })
+        .catch((err) => console.warn('Reply badge poll failed:', err?.message || err));
+    };
+    const onVisible = () => { if (!document.hidden) poll(); };
     poll();
     const t = setInterval(poll, 60000);
-    return () => { alive = false; clearInterval(t); };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => { alive = false; clearInterval(t); document.removeEventListener('visibilitychange', onVisible); };
   }, [applyUnread]);
   useEffect(() => {
     if (!replyToast) return undefined;

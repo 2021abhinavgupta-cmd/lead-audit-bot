@@ -37,12 +37,18 @@ export default function RepliesPanel({ onUnreadChange }) {
   const mounted = useRef(true);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
 
-  const load = useCallback((f, o) => {
+  const load = useCallback((f, offset) => {
     const mine = ++seq.current;
     setLoading(true);
-    return listReplies({ filter: f, limit: PAGE, offset: o })
+    return listReplies({ filter: f, limit: PAGE, offset })
       .then((d) => {
         if (!mounted.current || mine !== seq.current) return;
+        // Tagging or marking seen can empty the last page of a filter: go back to the last page that has rows.
+        if (d.total > 0 && offset >= d.total) {
+          setOffset(Math.max(0, (Math.ceil(d.total / PAGE) - 1) * PAGE));
+          return;
+        }
+        if (d.total === 0 && offset > 0) { setOffset(0); return; }
         setData(d); setError('');
         if (onUnreadChange) onUnreadChange(d.unread || 0);
       })
@@ -149,7 +155,7 @@ export default function RepliesPanel({ onUnreadChange }) {
         </div>
       ))}
 
-      {total > PAGE && (
+      {(offset > 0 || total > PAGE) && (
         <div style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 13 }}>
           <button type="button" style={btn('#2563eb', offset === 0 || loading)} disabled={offset === 0 || loading}
             onClick={() => setOffset(Math.max(0, offset - PAGE))}>Previous</button>
@@ -169,8 +175,13 @@ const head = { ...cell, fontSize: 12, color: '#64748b', borderBottom: '1px solid
 export function AnalyticsTable() {
   const [data, setData] = useState(null);
   const [error, setError] = useState('');
-  const load = useCallback(() => weeklyAnalytics(12).then((d) => { setData(d); setError(''); })
-    .catch((err) => setError(errText(err))), []);
+  const [loading, setLoading] = useState(false);
+  const load = useCallback(() => {
+    setLoading(true);
+    return weeklyAnalytics(12).then((d) => { setData(d); setError(''); })
+      .catch((err) => setError(errText(err)))
+      .finally(() => setLoading(false));
+  }, []);
   useEffect(() => { load(); }, [load]);
 
   const weeks = data?.weeks || [];
@@ -180,6 +191,11 @@ export function AnalyticsTable() {
         Each row is a sending week (Monday to Sunday, India time) of day 1 emails. Replies count the leads that replied at any time.
         Scale up only after a reply rate above 10%. Open rates are directional only.
       </p>
+      <div>
+        <button type="button" style={btn('#64748b', loading)} disabled={loading} onClick={load}>
+          {loading ? <Loader2 size={13} className="spin" /> : <RefreshCw size={13} />} Refresh
+        </button>
+      </div>
       {error && <div style={errorBox}>{error}</div>}
       {data && data.open_tracking === false && (
         <div style={{ fontSize: 12, color: '#92400e' }}>Open tracking is off, so new sends will show open rate as not tracked.</div>
@@ -216,7 +232,7 @@ export function AnalyticsTable() {
                   </td>
                   <td style={cell}>{w.meetings_booked}</td>
                   <td style={cell}>
-                    {pct(w.reply_rate)}
+                    {w.reply_rate == null ? <span style={{ color: '#64748b' }}>n/a</span> : pct(w.reply_rate)}
                     {above && <span style={{ color: '#059669', fontWeight: 700 }}> above 10%</span>}
                   </td>
                 </tr>
