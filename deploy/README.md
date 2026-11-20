@@ -72,7 +72,8 @@ Isolation (three layers; know which one is the real guard):
   TERM, HUP). If the lock cannot be turned on, the run does not start. While the lock is
   on, every route that sends, starts sending or changes sending, cap or delivery state
   answers 423 `prep_running` for any key: resume (pausing still works), the weekly cap,
-  day 1 batches, the follow-up run, retry, resolve delivery, reply tags, the confirmed
+  day 1 batches, the follow-up run, retry, resolve delivery, reply tags (tagging
+  Unsubscribe is always allowed, since it only stops sending), the confirmed
   off target archive, `/api/send` (including import sends), `/api/send-followup` and
   `/api/social/send`. Only the prep key can set or clear it (the main key gets 403
   `prep_key_only`), and it expires on its own after `OUTREACH_PREP_LOCK_HOURS` (default
