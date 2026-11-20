@@ -102,6 +102,7 @@ export default function SendingBanner() {
             {error && <div style={{ marginTop: 6, fontWeight: 600 }}>{error}</div>}
             {connectionLine}
             <WeeklyCounter weekly={status?.weekly} onSaved={setStatus} />
+            <AiOffNote status={status} />
           </div>
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
@@ -131,11 +132,30 @@ export default function SendingBanner() {
         {error && <span style={{ marginLeft: 8, color: '#b91c1c' }}>{error}</span>}
         {connectionLine}
         <WeeklyCounter weekly={status?.weekly} onSaved={setStatus} />
+        <AiOffNote status={status} />
       </div>
       <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
         <BannerButton label="Test connection" icon={PlugZap} busy={testing} onClick={testConnection} disabled={testing} onLight />
         <BannerButton label="Pause now" icon={Pause} busy={busy} onClick={() => setPaused(true)} disabled={busy} onLight />
       </div>
+    </div>
+  );
+}
+
+// Global AI switch (AI_CALLS_ENABLED, off by default): AI audits, AI drafts
+// and AI copy answer "AI is off"; the Outreach tab needs no AI.
+function AiOffNote({ status }) {
+  // Unknown (no status yet) shows nothing rather than guess.
+  if (status?.ai_enabled !== false) return null;
+  return (
+    <div style={{ marginTop: 6, fontSize: 13 }}>
+      <span style={{
+        display: 'inline-block', padding: '2px 10px', borderRadius: 999, fontWeight: 600,
+        background: 'rgba(100, 116, 139, 0.25)',
+      }}>
+        AI is off
+      </span>
+      {' '}AI audits and AI drafting are disabled (AI_CALLS_ENABLED=false). Outreach works without AI.
     </div>
   );
 }

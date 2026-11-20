@@ -284,6 +284,7 @@ export default function ImportView() {
         }
         let attempt = 0;
         let abandoned = false;
+        let halted = false;
         while (attempt < 2) {
           try { await axios.post(`${API_BASE}/api/import/leads/${id}/draft`); break; } catch (err) {
             if (err.response?.status === 429 && attempt === 0) {
@@ -294,11 +295,14 @@ export default function ImportView() {
               continue;
             }
             failed += 1; note = errText(err);
+            // AI is off: every remaining draft would be refused the same way.
+            if (stopsTheRun(err)) { halted = true; break; }
             if (err.response?.status === 429) { await sleep(15000); }
             break;
           }
         }
         if (abandoned) { note = 'Stopped.'; break; }
+        if (halted) break;
         done += 1; setJobSafe({ kind: 'Drafting', done, total: ids.length, failed, note });
       }
       setJobSafe({ kind: 'Drafting', done, total: ids.length, failed, note: note || 'Finished.', finished: true });

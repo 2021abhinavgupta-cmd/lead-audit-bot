@@ -315,6 +315,7 @@ def test_send_below_the_cap_is_not_blocked(monkeypatch):
     assert res.status_code == 200, res.text
 
 
+@pytest.mark.live_ai  # the AI step is real (not mocked): a paid provider call
 def test_audit_proceeds_when_playwright_cannot_access_the_site(monkeypatch):
     """
     If Playwright can't render the page, the audit should proceed with httpx

@@ -1295,7 +1295,8 @@ function App() {
       // before showing "failed" and sending the human on a wasted, paid-for
       // retry of an audit that in fact already succeeded.
       let recovered = null;
-      if (lead.Website) {
+      // A definite refusal (AI is off) never ran anything, so there is nothing to recover.
+      if (lead.Website && errCode(err) !== 'ai_disabled') {
         try {
           const r = await axios.get(`${API_BASE}/api/audit/recover`, { params: { website: lead.Website } });
           recovered = r.data?.draft || null;
@@ -1320,7 +1321,7 @@ function App() {
           recoveredAfterDroppedConnection: true,
         });
       } else {
-        finishAudit({ error: err.response?.data?.detail || err.message });
+        finishAudit({ error: errText(err) });
       }
     }
   };
@@ -3181,6 +3182,11 @@ function App() {
                     </div>
                   </div>
                 )}
+                {data.outreach_status === 'ai_disabled' && (
+                  <div role="note" style={{ marginTop: '10px', fontSize: '12px', color: '#92400e' }}>
+                    AI is off, so no outreach copy was written. The Outreach tab writes its emails without AI.
+                  </div>
+                )}
               </>
             )}
           </div>
@@ -3840,7 +3846,7 @@ function App() {
       }));
     } catch (err) {
       console.error('Generate follow-up failed:', err);
-      alert(`Could not draft a follow-up: ${err.response?.data?.detail || err.message}`);
+      alert(`Could not draft a follow-up: ${errText(err)}`);
       setFollowupDrafts(prev => ({ ...prev, [logId]: { ...prev[logId], loading: false } }));
     }
   };

@@ -128,6 +128,7 @@ Both Python and Node.js are required. `requirements.txt` is version-pinned (as o
 | `OPENAI_API_KEY`     | OpenAI API                    |
 | `ANTHROPIC_API_KEY`  | Anthropic Claude API — also powers `decision_maker.py`'s last-resort `web_fetch` contact-discovery strategy, see §5.5/§8 |
 | `OPENROUTER_API_KEY` | Free-tier 4th AI-audit fallback (openrouter.ai, no card needed) — only reached if Claude/Gemini/OpenAI all fail or run out of quota. Optional; `_call_openrouter` no-ops if unset. |
+| `AI_CALLS_ENABLED`   | **Global AI switch, default off** (owner decision D8, docs/outreach-brief.md). Only `true`/`1`/`yes` turns it on. Off: no AI provider request is made anywhere (Anthropic, Gemini, OpenAI, OpenRouter, the vision gates, contact-discovery web_fetch), keys or not. Every provider call helper is wrapped by `analyzer/ai_switch.py` (`@guarded` / `ai_enabled()`); AI routes answer 409 `{"code":"ai_disabled"}` (`/api/audit`, `/api/generate-followup`, `/api/import/leads/{id}/draft`), the Social audit still returns the profile audit with `outreach_status: "ai_disabled"`, vision gates fail closed (no shot is verified), `main.py`'s batch stops. `/api/sending/status` reports `ai_enabled`; the banner shows "AI is off". The outreach flow needs no AI. Tests: conftest turns it on (mocked AI); `live_ai` tests are skipped while the machine's switch is off. |
 | `AWS_ACCESS_KEY`     | AWS IAM for SES               |
 | `AWS_SECRET_KEY`     | AWS IAM for SES               |
 | `AWS_REGION`         | AWS region (default ap-south-1) |

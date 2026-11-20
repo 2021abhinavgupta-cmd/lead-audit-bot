@@ -13,6 +13,7 @@ import re
 from pathlib import Path
 
 from analyzer import design_review, visuals
+from analyzer.ai_switch import ai_enabled
 from importer import email_images
 from analyzer.visuals import generate_audit_screenshot
 from urllib.parse import urlparse
@@ -31,6 +32,7 @@ _CHROME_SELECTOR = re.compile(
     r"|onetrust|cookiebot|cookieconsent|intercom|tawk|livechat|zendesk|hubspot-messages"
 )
 _NO_VERIFIED = "no flaw with a verified screenshot"
+_AI_OFF_REASON = "vision check skipped: AI is off (AI_CALLS_ENABLED=false), so the screenshot is not verified"
 _ERROR_MAX = 300
 
 _task: asyncio.Task | None = None
@@ -115,6 +117,10 @@ async def verify_shots(shots: list[dict], judge) -> tuple[list[dict], list[dict]
             continue
         except Exception as exc:
             drop(f"the image could not be prepared for email ({type(exc).__name__}), so no box can be shown")
+            continue
+        if not ai_enabled():
+            # Fail closed: the paid vision check is off, so nothing is verified.
+            drop(_AI_OFF_REASON)
             continue
         try:
             confirmed = await asyncio.to_thread(judge, image, desc)

@@ -6,11 +6,16 @@ export function errDetail(err) {
   return err?.response?.data?.detail;
 }
 
+// The 409 every AI route answers while AI_CALLS_ENABLED is off (owner decision D8).
+export const AI_OFF_TEXT = 'AI is off (AI_CALLS_ENABLED=false), so this step was not run. '
+  + 'Do it by hand (the Outreach tab needs no AI), or turn AI on in the server settings.';
+
 // Readable text for any API error.
 export function errText(err) {
   const d = errDetail(err);
   if (d == null || d === '') return err?.message || 'Request failed.';
   if (typeof d === 'string') return d;
+  if (!Array.isArray(d) && d.code === 'ai_disabled') return AI_OFF_TEXT;
   if (Array.isArray(d)) {
     const msgs = d.map((item) => (item && typeof item === 'object' ? item.msg : String(item))).filter(Boolean);
     return msgs.length ? msgs.join('; ') : 'Request failed.';
@@ -38,6 +43,8 @@ export function isReviewWarning(err) {
 const RUN_STOPPING_CODES = new Set([
   'sending_paused', 'legacy_cold_disabled', 'main_domain_sender',
   'outreach_sender_missing', 'outreach_not_ready', 'weekly_cap', 'daily_cap',
+  // every later AI draft in a run is refused the same way
+  'ai_disabled',
 ]);
 
 export function stopsTheRun(err) {

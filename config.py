@@ -15,6 +15,11 @@ ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY")
 # paid providers above all fail or run out of quota.
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
 
+# Global AI switch (owner decision D8). OFF unless explicitly "true"/"1"/"yes":
+# no AI provider request is made anywhere in the app, keys or not. AI routes
+# answer 409 ai_disabled; the outreach flow needs no AI. See analyzer/ai_switch.py.
+AI_CALLS_ENABLED = os.getenv("AI_CALLS_ENABLED", "false").strip().lower() in ("true", "1", "yes")
+
 # === AWS Credentials (SES) ===
 AWS_ACCESS_KEY = os.getenv("AWS_ACCESS_KEY")
 AWS_SECRET_KEY = os.getenv("AWS_SECRET_KEY")

@@ -25,7 +25,9 @@ from scrapers.krishi_maharashtra import KrishiMaharashtraScraper
 from scrapers.apollo_free import ApolloFreeScraper, ApolloError
 from scrapers.website import WebsiteScraper
 from scrapers.instagram import InstagramScraper
+from analyzer import ai_switch
 from analyzer.ai_audit import AIAuditor
+from analyzer.ai_switch import AIDisabled
 from emailer import get_sender
 from emailer import send_guard
 from emailer.tracking import TRANSPARENT_GIF, hash_ip, looks_automated
@@ -142,6 +144,15 @@ async def _reply_poller(*, check=None, sleep=asyncio.sleep) -> None:
 
 
 app = FastAPI(title="Lead Audit Bot Web App", lifespan=_lifespan)
+
+
+@app.exception_handler(AIDisabled)
+async def _ai_disabled_handler(request: Request, exc: AIDisabled):
+    """AI_CALLS_ENABLED is off (owner decision D8): any route whose work needs a
+    paid AI call answers 409 ai_disabled instead of a 500 or a silent empty
+    result. The refusal comes from the provider call helpers (analyzer/ai_switch.py)."""
+    from fastapi.responses import JSONResponse
+    return JSONResponse(status_code=409, content={"detail": exc.to_detail()})
 
 
 # Request body size limits, checked before the body is read: by Content-Length
@@ -1044,6 +1055,9 @@ async def audit_lead(
     _auth: None = Depends(require_api_key),
     _rl: None = Depends(rate_limit(5, 60)),
 ):
+    # The audit always ends in an AI draft: refuse before the minutes long
+    # capture rather than after it (the provider helpers refuse too).
+    ai_switch.require_ai()
     if req.async_mode and req.website:
         # Fire the real work as a detached task and return immediately —
         # see AuditRequest.async_mode's docstring for why. A fresh,
@@ -1380,6 +1394,8 @@ async def _audit_lead_impl(req: AuditRequest, background_tasks: BackgroundTasks)
         if req.website:
             _audit_cache_set(req.website, result)
         return result
+    except AIDisabled:
+        raise  # 409 ai_disabled (the app handler), not a 500
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
     finally:
@@ -2215,13 +2231,20 @@ class SendingPauseIn(BaseModel):
     paused: bool
 
 
+def _sending_status(live_from) -> dict:
+    """send_guard.status plus the global AI switch, so the banner shown on
+    every tab can say "AI is off" without another request."""
+    return {**send_guard.status(live_from), "ai_enabled": ai_switch.ai_enabled()}
+
+
 @app.get("/api/sending/status")
 async def sending_status(
     _auth: None = Depends(require_api_key),
     _rl: None = Depends(rate_limit(120, 60)),
 ):
-    """Global sending pause state, what blocks resuming, and the outreach From."""
-    return await asyncio.to_thread(send_guard.status, _sender_address(ses))
+    """Global sending pause state, what blocks resuming, the outreach From,
+    and whether AI calls are on (ai_enabled, AI_CALLS_ENABLED)."""
+    return await asyncio.to_thread(_sending_status, _sender_address(ses))
 
 
 @app.post("/api/sending/pause")
@@ -2238,7 +2261,7 @@ async def sending_pause(
         await asyncio.to_thread(send_guard.set_paused, req.paused, live_from=live_from)
     except send_guard.SendRefused as e:
         raise HTTPException(status_code=409, detail=e.to_detail())
-    return await asyncio.to_thread(send_guard.status, live_from)
+    return await asyncio.to_thread(_sending_status, live_from)
 
 
 class WeeklyCapIn(BaseModel):
@@ -2258,7 +2281,7 @@ async def sending_weekly_cap(
         await asyncio.to_thread(send_guard.set_weekly_cap, req.cap)
     except ValueError as e:
         raise HTTPException(status_code=422, detail={"message": str(e), "code": "invalid_weekly_cap"})
-    return await asyncio.to_thread(send_guard.status, _sender_address(ses))
+    return await asyncio.to_thread(_sending_status, _sender_address(ses))
 
 
 @app.post("/api/sending/test-connection")
@@ -2598,15 +2621,22 @@ async def _social_audit_impl(req: SocialAuditIn, progress_key: str | None = None
             issues.append(reach)
         issue_dicts = [_dataclass_asdict(i) for i in issues]
         outreach = {}
+        outreach_skip = {}
         total_cost = 0.0
-        for channel in ("email", "dm", "whatsapp"):
-            if progress_key:
-                _social_progress_set(_social_audit_progress, progress_key, f"Writing {platform} {channel}")
-            copy = await asyncio.to_thread(
-                generate_social_outreach, req.company, profile, issues, channel
-            )
-            outreach[channel] = {"subject": copy["subject"], "body": copy["body"]}
-            total_cost += copy.get("cost", 0.0)
+        try:
+            for channel in ("email", "dm", "whatsapp"):
+                if progress_key:
+                    _social_progress_set(_social_audit_progress, progress_key, f"Writing {platform} {channel}")
+                copy = await asyncio.to_thread(
+                    generate_social_outreach, req.company, profile, issues, channel
+                )
+                outreach[channel] = {"subject": copy["subject"], "body": copy["body"]}
+                total_cost += copy.get("cost", 0.0)
+        except AIDisabled as e:
+            # The profile audit needs no AI and is still returned; the copy is
+            # skipped and says so (no partial set of channels).
+            outreach = {}
+            outreach_skip = {"outreach_status": e.code, "outreach_note": e.message}
         if total_cost > 0:
             await asyncio.to_thread(
                 db.log_cost, "Social Outreach", total_cost,
@@ -2619,6 +2649,7 @@ async def _social_audit_impl(req: SocialAuditIn, progress_key: str | None = None
             "audience_quality": audience,
             # the typical (median) post, for the Social tab and its PDFs
             "engagement": engagement_summary(profile),
+            **outreach_skip,
         }
 
     return {"results": results}

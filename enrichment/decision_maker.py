@@ -23,6 +23,7 @@ from googlesearch import search as google_search
 from email_validator import validate_email, EmailNotValidError, EmailUndeliverableError
 
 import config
+from analyzer.ai_switch import ai_enabled
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -836,7 +837,13 @@ class DecisionMaker:
         this still won't help on a fully client-rendered contact page — it's
         a targeted patch for the "static HTML but regex-unfriendly" gap, not
         a general scraping upgrade.
+
+        Skipped (returns {}, the same "found nothing" as a missing key) when
+        AI_CALLS_ENABLED is off: the free strategies above already ran.
         """
+        if not ai_enabled():
+            print(f"[DecisionMaker] Claude web_fetch skipped for {company_name}: AI is off (AI_CALLS_ENABLED=false).")
+            return {}
         if not self._anthropic_client:
             return {}
 

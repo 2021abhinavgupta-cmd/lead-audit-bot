@@ -8,6 +8,7 @@ import random
 import sys
 
 import config
+from analyzer import ai_switch
 from analyzer.ai_audit import AIAuditor
 from analyzer.budget_signal import estimate_budget_fit, clears_min_tier
 from emailer import get_sender
@@ -211,6 +212,11 @@ async def run_batch():
     global emails_sent
     if send_guard.is_paused():
         print("[Batch] Sending is paused; nothing to do.")
+        return
+    if not ai_switch.ai_enabled():
+        # Every lead in this batch needs an AI draft; stop before touching any
+        # of them rather than marking each one failed in the CRM.
+        print(f"[Batch] {ai_switch.MESSAGE} The batch needs AI; nothing to do.")
         return
     emails_sent = 0
 

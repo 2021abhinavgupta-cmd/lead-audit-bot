@@ -3,6 +3,21 @@ import pytest
 
 import config
 
+# The machine's real AI switch (env / .env), read before any test patches it.
+_REAL_AI_CALLS_ENABLED = getattr(config, "AI_CALLS_ENABLED", False) is True
+
+
+@pytest.fixture(autouse=True)
+def _ai_switch_for_tests(request, monkeypatch):
+    # AI_CALLS_ENABLED defaults off (owner decision D8). The suite's AI paths
+    # are mocked, so they run with the switch on; test_ai_switch.py turns it
+    # off again to test the off state. Tests marked live_ai make real, paid
+    # provider calls: they follow the machine's real switch and are skipped
+    # (with this reason) while it is off, never run as if AI were allowed.
+    if request.node.get_closest_marker("live_ai") and not _REAL_AI_CALLS_ENABLED:
+        pytest.skip("live AI test: AI_CALLS_ENABLED is off; set AI_CALLS_ENABLED=true to run it")
+    monkeypatch.setattr(config, "AI_CALLS_ENABLED", True, raising=False)
+
 
 @pytest.fixture(autouse=True)
 def _no_bcc_copy_from_the_real_env(monkeypatch):

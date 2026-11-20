@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from statistics import median
 
 from analyzer import social_link
+from analyzer.ai_switch import AIDisabled
 from scrapers.social.base import SocialProfile
 
 _SEVERITY_RANK = {"high": 0, "medium": 1, "low": 2}
@@ -677,11 +678,14 @@ def _default_ai_call(prompt: str) -> tuple[str, float]:
 def generate_social_outreach(company, profile, issues, channel, your_name="Kshitij", ai_call=None) -> dict:
     """One AI call producing outreach copy for *channel*, grounded entirely in
     *issues*. Returns {"subject", "body", "cost"}; body is "" if the model's
-    reply could not be parsed (caller surfaces that, never crashes)."""
+    reply could not be parsed (caller surfaces that, never crashes). Raises
+    AIDisabled when AI_CALLS_ENABLED is off (the provider helpers refuse)."""
     call = ai_call or _default_ai_call
     prompt = _build_outreach_prompt(company, profile, issues, channel, your_name)
     try:
         text, cost = call(prompt)
+    except AIDisabled:
+        raise  # AI is off: the caller records it, never an empty "success"
     except Exception as e:  # noqa: BLE001
         print(f"[SocialOutreach] provider call failed: {e}")
         return {"subject": "", "body": "", "cost": 0.0}
@@ -706,6 +710,8 @@ def generate_social_outreach(company, profile, issues, channel, your_name="Kshit
                     subject, body = subject2, body2
                 else:
                     subject, body = "", ""
+            except AIDisabled:
+                raise
             except Exception as e:  # noqa: BLE001
                 print(f"[SocialOutreach] retry failed: {e}")
                 subject, body = "", ""
