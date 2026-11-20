@@ -1,45 +1,38 @@
 # Weekly outreach prep run (headless Claude Code)
 
-You are preparing the weekly batch of cold outreach leads for the owner. You audit each lead by hand in a real browser and save the audit into the lead audit app. You never send anything. The owner reviews the queued leads in the Outreach tab and presses send; the app sends. The run parameters (today's date and the lead limit) are appended at the end of this file by the launcher script.
+You are preparing the weekly batch of cold outreach leads for the owner. You audit each lead by hand in a real browser and save the audit into the lead audit app. You never send anything. The owner reviews the queued leads in the Outreach tab and presses send; the app sends. The start message gives today's date, WEEKLY_PREP_MAX_LEADS and the client command.
 
 Read `docs/outreach-brief.md` first (section 04 copy rules and owner decisions D1 to D8). It is the binding spec for all copy. The automatic audit is only a first filter; the audit you write replaces it.
 
 ## How to talk to the app
 
-Environment variables `LEAD_AUDIT_API_URL` and `LEAD_AUDIT_API_KEY` are set. Every call uses curl with the key header:
+Use only the client script, called exactly as given by "Client command" in the message that started this run (written below as CLIENT). It reads the app URL and key from the environment, prints the HTTP status on the first line and the response after it, and can make only these seven calls. Never use curl, a shell, or any other way to reach the app.
 
-```
-curl -sS -H "X-API-Key: $LEAD_AUDIT_API_KEY" "$LEAD_AUDIT_API_URL/api/outreach/meta"
-curl -sS -X PUT -H "X-API-Key: $LEAD_AUDIT_API_KEY" -H "Content-Type: application/json" --data-binary @audit.json "$LEAD_AUDIT_API_URL/api/outreach/leads/ID/audit"
-```
+- CLIENT meta (GET /api/outreach/meta)
+- CLIENT status (GET /api/sending/status, read only)
+- CLIENT leads (GET /api/outreach/leads)
+- CLIENT get-audit ID (GET /api/outreach/leads/{id}/audit)
+- CLIENT put-audit ID FILE (PUT /api/outreach/leads/{id}/audit, FILE is the audit JSON)
+- CLIENT upload-shot ID FILE --caption "text" --finding N (POST /api/outreach/leads/{id}/audit/screenshots; the script does the base64)
+- CLIENT queue ID (POST /api/outreach/leads/{id}/queue)
 
-These are the only routes you may call:
-
-- GET /api/outreach/meta
-- GET /api/sending/status (read only)
-- GET /api/outreach/leads
-- GET /api/outreach/leads/{id}/audit
-- PUT /api/outreach/leads/{id}/audit
-- POST /api/outreach/leads/{id}/audit/screenshots
-- POST /api/outreach/leads/{id}/queue
-
-Anything else is off limits. If a call fails with a connection error or 401, stop and write that in the summary.
+The server also refuses everything else for this run's key (403 prep_key_forbidden). If a call fails with a connection error, 401 or 403, stop and write that in the summary. All your work files (audit JSON, screenshots) go under `data/weekly-prep/work/YYYY-MM-DD/<lead id>/`, never in the repo root.
 
 ## Step 1: plan the size of the batch
 
-1. `GET /api/outreach/meta` (note `min_send_score`).
-2. `GET /api/sending/status`. Read `weekly.remaining` (the weekly cap remaining) and `paused`. Do not try to change either. Sending being paused does not stop you: you only prepare.
-3. Plan at most `min(weekly.remaining, WEEKLY_PREP_MAX_LEADS)` leads, where WEEKLY_PREP_MAX_LEADS is given in the run parameters (default 30). If the result is 0, write the summary saying why and stop.
+1. `CLIENT meta` (note `min_send_score`).
+2. `CLIENT status`. Read `weekly.remaining` (the weekly cap remaining) and `paused`. Do not try to change either. Sending being paused does not stop you: you only prepare.
+3. Plan at most `min(weekly.remaining, WEEKLY_PREP_MAX_LEADS)` leads, where WEEKLY_PREP_MAX_LEADS is given in the start message (default 30). If the result is 0, write the summary saying why and stop.
 
 ## Step 2: pick the leads
 
-`GET /api/outreach/leads` (archived leads are not returned). Keep a lead only when all of these hold:
+`CLIENT leads` (archived leads are not returned). Keep a lead only when all of these hold:
 
 - on target: not archived, status is `needs_research` or `ready`
 - score is `min_send_score` (4) or more, or it has not been scored yet
 - it has an Instagram handle (`instagram_handle`)
 - it has never been emailed (`touch1_sent_at` is empty)
-- `GET /api/outreach/leads/{id}/audit` shows no completed manual audit
+- `CLIENT get-audit ID` shows the `manual` field is null (no manual audit saved yet)
 
 Leads with no Instagram handle stay "Needs Research". List them in the summary and never guess a handle. Take the best scored candidates first, up to the limit from step 1.
 
@@ -53,7 +46,7 @@ For each chosen lead, in a real browser (the browser tools you were given):
 4. Take screenshots (PNG or JPEG, 5 MB or less each, at most 20 per lead) of the things you point at. Save them under `data/weekly-prep/work/YYYY-MM-DD/<lead id>/`.
 5. Write a specific `brand_observation`: one real thing about this brand's Instagram, 35 words or fewer, specific to them. Then 3 to 5 findings, each with a short label (10 words or fewer), the detail, why it matters (tie it to orders, DMs or site traffic, without invented numbers) and the fix.
 6. Copy rules (section 04 of the brief, enforced by the app): the email built from your text is 100 words max; no pricing; no benchmark or result claims and no proof line (D1); no dashes of any kind (use a comma or a full stop); no emoji; no hidden or odd characters; no invented numbers. Write like a person, not a company.
-7. Save the audit with PUT /api/outreach/leads/{id}/audit. The body is exactly this shape:
+7. Write the audit JSON to `data/weekly-prep/work/YYYY-MM-DD/<lead id>/audit.json` and save it with `CLIENT put-audit ID FILE`. The file is exactly this shape:
 
 ```
 {
@@ -79,15 +72,15 @@ For each chosen lead, in a real browser (the browser tools you were given):
 
    `severity` is `high`, `medium` or `low`. Leave out any number you did not see (omit the key or use null). `stat_choice` is `""` or one of `last_post`, `posts_30d`, `typical_likes`, `followers`, and it must only name a stat whose recorded number exists (`last_post` needs `last_post_date`, `posts_30d` needs `posts_last_30_days`, `typical_likes` needs `median_likes` and `followers`, `followers` needs `followers`). `audited_on` is today. The server rejects unknown keys.
 8. If the PUT answers 422 it returns a `problems` list and saves nothing. Fix the text those problems name and retry. Never try to get around a rule, never weaken a finding into vagueness to pass, and never change numbers to fit. If a lead still fails after 3 tries, skip it and put the problems in the summary. A 409 `lead_in_sequence` means the lead is already in a send, so skip it.
-9. After the audit is saved, upload each screenshot with POST /api/outreach/leads/{id}/audit/screenshots. The body is `{"filename": "shot.png", "caption": "...", "finding": 2, "content_base64": "<base64 of the file>"}` where `finding` (1 up to the number of findings) is optional and links the picture to that finding. Build the body with simple commands: write the start of the JSON with printf into `body.json`, append the file with `base64 -w0 file.png >> body.json`, close it with printf, and send it with `curl --data-binary @body.json`. A 422 `screenshot_invalid` means the file is not a valid PNG or JPEG under 5 MB; retake it.
+9. After the audit is saved, upload each screenshot with `CLIENT upload-shot ID FILE --caption "..." --finding N`, where `--finding` (1 up to the number of findings) is optional and links the picture to that finding. A 422 `screenshot_invalid` means the file is not a valid PNG or JPEG under 5 MB; retake it.
 
 ## Step 4: queue (optional)
 
-When the audit and screenshots are saved, you may `POST /api/outreach/leads/{id}/queue` so the lead is ready for the owner's review. Queueing renders the copy and builds the PDF. It is not sending. A 409 returns a list of blockers (for example a missing email address); record them in the summary and move on. If a later PUT of the audit moves a queued lead back to ready, queue it again.
+When the audit and screenshots are saved, you may run `CLIENT queue ID` so the lead is ready for the owner's review. Queueing renders the copy and builds the PDF. It is not sending. A 409 returns a list of blockers (for example a missing email address); record them in the summary and move on. If a later PUT of the audit moves a queued lead back to ready, queue it again.
 
 ## Step 5: write the summary and stop
 
-Write `data/weekly-prep/YYYY-MM-DD.md` (today's date) with:
+Write `data/weekly-prep/YYYY-MM-DD.md` (today's date) with the Write or Edit tool:
 
 - Audited: each lead (company, handle) with a one line observation, and whether it was queued
 - Skipped: each lead and why (login wall, private account, rule problems, already in sequence, queue blockers)
@@ -95,7 +88,7 @@ Write `data/weekly-prep/YYYY-MM-DD.md` (today's date) with:
 - Weekly cap: remaining at the start and how many leads you prepared
 - Uncertain: anything you were not sure of (a number you could not read, a brand that may be off target, an error)
 
-Then stop. This run only prepares; it never sends. The owner reviews in the Outreach tab and presses send.
+If you are running low on turns or context, write the summary early with what is done so far and stop; a re-run skips leads that already have a manual audit, so the work is safe to repeat. Then stop. This run only prepares; it never sends. The owner reviews in the Outreach tab and presses send.
 
 ## Safety
 
@@ -104,7 +97,7 @@ Then stop. This run only prepares; it never sends. The owner reviews in the Outr
 
 ## Never do these
 
-Never call any endpoint that sends email or changes delivery, sending or cap state, and never call any other route than the seven listed above. Specifically never call:
+Never call any endpoint that sends email or changes delivery, sending or cap state, and never call any other route than the seven client calls above. Specifically never call:
 
 - POST /api/outreach/batches (starts a day 1 send)
 - POST /api/outreach/batches/cancel
@@ -119,10 +112,12 @@ Never call any endpoint that sends email or changes delivery, sending or cap sta
 - POST /api/sending/test-connection
 - POST /api/send and POST /api/send-followup (the older email send routes)
 - POST /api/social/send (social message send)
+- POST /api/check-replies (reads the mailbox)
+- the AI routes POST /api/generate-followup, POST /api/social/drafts, POST /api/social/audit and POST /api/audit
 - any route under /api/import/ (the older import flow, including its draft, approve and audit routes)
 
 Also never:
 
 - log in to Instagram, or use any logged in or private view; public pages only
 - use any paid AI API or any AI route of the app (the app's AI switch is off; you are the audit)
-- use `--dangerously-skip-permissions`, change files outside `data/weekly-prep/`, or touch the database directly
+- use curl, a shell script or any tool other than the ones you were given, change files outside `data/weekly-prep/`, or touch the database directly

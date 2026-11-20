@@ -3,6 +3,7 @@ import functools
 import html as _html
 import os
 import random
+import hmac
 import re
 import time
 import sqlite3
@@ -245,11 +246,37 @@ if not config.API_KEY:
     )
 
 
-async def require_api_key(x_api_key: str | None = Header(default=None)) -> None:
+# The weekly prep job's key (config.OUTREACH_PREP_API_KEY) may call only these
+# method and path pairs. Anything else is 403, so a leaked or prompt-injected
+# run still cannot send, change the cap or pause state, or reach other routes.
+PREP_KEY_ROUTES = (
+    ("GET", re.compile(r"^/api/outreach/meta$")),
+    ("GET", re.compile(r"^/api/sending/status$")),
+    ("GET", re.compile(r"^/api/outreach/leads$")),
+    ("GET", re.compile(r"^/api/outreach/leads/[0-9]+/audit$")),
+    ("PUT", re.compile(r"^/api/outreach/leads/[0-9]+/audit$")),
+    ("POST", re.compile(r"^/api/outreach/leads/[0-9]+/audit/screenshots$")),
+    ("POST", re.compile(r"^/api/outreach/leads/[0-9]+/queue$")),
+)
+
+
+def _prep_key_allows(method: str, path: str) -> bool:
+    return any(method == m and rx.match(path) for m, rx in PREP_KEY_ROUTES)
+
+
+async def require_api_key(request: Request, x_api_key: str | None = Header(default=None)) -> None:
     """
     Gate on X-API-Key. No-op (open) if API_KEY isn't configured, so local dev
     without a .env still works — but that means auth is OFF until you set it.
+    The optional prep key is accepted on PREP_KEY_ROUTES only (403 elsewhere).
     """
+    prep = config.OUTREACH_PREP_API_KEY
+    if prep and prep != config.API_KEY and x_api_key and hmac.compare_digest(x_api_key.encode(), prep.encode()):
+        if _prep_key_allows(request.method, request.url.path):
+            return
+        raise HTTPException(status_code=403, detail={
+            "message": "This key can only read leads and save audits; it cannot do that.",
+            "code": "prep_key_forbidden"})
     if not config.API_KEY:
         return
     if x_api_key != config.API_KEY:

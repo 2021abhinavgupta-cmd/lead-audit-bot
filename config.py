@@ -423,6 +423,11 @@ VERIFY_EMAIL_SMTP = os.getenv("VERIFY_EMAIL_SMTP", "false").strip().lower() in (
 # Required header (X-API-Key) for all /api/* routes. If unset, the API is
 # wide open — set this before deploying anywhere reachable from the internet.
 API_KEY = os.getenv("API_KEY")
+# A second, narrow key for the weekly headless outreach prep job (deploy/README.md).
+# It is accepted only on the seven read/audit/queue routes in app.py
+# PREP_KEY_ROUTES and answers 403 everywhere else, so it can never send.
+# Empty (the default) disables it.
+OUTREACH_PREP_API_KEY = (os.getenv("OUTREACH_PREP_API_KEY") or "").strip()
 
 # === CORS ===
 # Comma-separated list of allowed origins, e.g. "https://myapp.up.railway.app".

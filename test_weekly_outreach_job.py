@@ -24,6 +24,11 @@ FORBIDDEN = [
     "/api/send",
     "/api/social/send",
     "/api/outreach/archive-off-target",
+    "/api/check-replies",
+    "/api/generate-followup",
+    "/api/social/drafts",
+    "/api/social/audit",
+    "/api/audit",
     "/api/import/",
 ]
 
@@ -50,10 +55,10 @@ def test_prompt_forbids_send_endpoints():
 def test_prompt_allows_only_the_intake_routes():
     for route in ("GET /api/outreach/meta", "GET /api/sending/status", "GET /api/outreach/leads",
                   "PUT /api/outreach/leads/{id}/audit", "POST /api/outreach/leads/{id}/audit/screenshots",
-                  "POST /api/outreach/leads/{id}/queue", "X-API-Key"):
+                  "POST /api/outreach/leads/{id}/queue", "CLIENT"):
         assert route in PROMPT
     for field in ("brand_observation", "findings", "severity", "label", "detail", "why", "fix",
-                  "numbers", "audited_on", "auditor", "stat_choice", "content_base64"):
+                  "numbers", "audited_on", "auditor", "stat_choice"):
         assert field in PROMPT
     assert "WEEKLY_PREP_MAX_LEADS" in PROMPT and "min(" in PROMPT
 
@@ -75,10 +80,12 @@ def test_prompt_requires_summary_file():
 def test_ps1_uses_claude_print_mode_with_opus_and_allowlist():
     assert "claude" in PS1 and "-p" in PS1 and "opus" in PS1 and "--allowedTools" in PS1
     assert "dangerously-skip-permissions" not in PS1
-    assert "Bash(curl:*)" in PS1
+    assert "curl" not in PS1 and "printf" not in PS1 and "base64" not in PS1
+    assert "outreach_prep_client.py" in PS1 and "--max-turns" in PS1
     assert "LEAD_AUDIT_API_URL" in PS1 and "LEAD_AUDIT_API_KEY" in PS1
     assert "Get-Command claude" in PS1
     assert "weekly-outreach-prompt.md" in PS1
+    assert "-ExecutionTimeLimit" in PS1 and "-StartWhenAvailable" in PS1 and "-Force" in PS1
     assert "Invoke-RestMethod" not in PS1 and "Invoke-WebRequest" not in PS1
 
 
@@ -96,7 +103,7 @@ def test_sh_parity():
     assert SH.startswith("#!/bin/sh")
     assert "claude -p" in SH and "--model opus" in SH and "--allowedTools" in SH
     assert "dangerously-skip-permissions" not in SH
-    assert "Bash(curl:*)" in SH
+    assert "curl" not in SH and "outreach_prep_client.py" in SH and "--max-turns" in SH
     assert "--install" in SH and "--uninstall" in SH and "crontab" in SH
     assert "LEAD_AUDIT_API_URL" in SH and "LEAD_AUDIT_API_KEY" in SH
     assert "command -v claude" in SH
@@ -106,5 +113,55 @@ def test_sh_parity():
 
 def test_readme_documents_job():
     for needle in ("weekly-outreach-prep", "-Install", "--install", "-Uninstall", "LEAD_AUDIT_API_URL",
-                   "LEAD_AUDIT_API_KEY", "claude login", "data/weekly-prep", "Playwright", "never sends"):
+                   "LEAD_AUDIT_API_KEY", "claude login", "data/weekly-prep", "Playwright", "never sends", "OUTREACH_PREP_API_KEY", "chmod +x"):
         assert needle in README, needle
+
+
+def test_prompt_uses_client_not_curl():
+    assert "curl -" not in PROMPT and "body.json" not in PROMPT
+    assert "put-audit" in PROMPT and "upload-shot" in PROMPT and "manual` field is null" in PROMPT
+
+
+def test_gitattributes_line_endings():
+    text = (ROOT / ".gitattributes").read_text()
+    assert "*.sh text eol=lf" in text and "*.ps1 text eol=crlf" in text
+
+
+def test_cron_line_quotes_path():
+    assert 'CRON_LINE="0 7 * * 1 \\"$REPO/$MARK\\""' in SH
+
+
+def _client():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("outreach_prep_client", ROOT / "deploy" / "outreach_prep_client.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_client_route_table_has_only_the_seven_calls():
+    client = _client()
+    assert sorted(client.ROUTES.values()) == sorted([
+        ("GET", "/api/outreach/meta"), ("GET", "/api/sending/status"), ("GET", "/api/outreach/leads"),
+        ("GET", "/api/outreach/leads/{id}/audit"), ("PUT", "/api/outreach/leads/{id}/audit"),
+        ("POST", "/api/outreach/leads/{id}/audit/screenshots"), ("POST", "/api/outreach/leads/{id}/queue")])
+
+
+def test_client_builds_requests_and_refuses_other_commands(tmp_path, monkeypatch):
+    import base64
+    import json
+    import pytest
+    client = _client()
+    shot = tmp_path / "a.png"
+    shot.write_bytes(b"\x89PNG-data")
+    args = client._parser().parse_args(["upload-shot", "7", str(shot), "--caption", "hi", "--finding", "2"])
+    method, url, body = client.build_request("upload-shot", args, "http://x:1")
+    payload = json.loads(body)
+    assert (method, url) == ("POST", "http://x:1/api/outreach/leads/7/audit/screenshots")
+    assert base64.b64decode(payload["content_base64"]) == b"\x89PNG-data"
+    assert payload["finding"] == 2 and payload["caption"] == "hi"
+    monkeypatch.delenv("LEAD_AUDIT_API_KEY", raising=False)
+    with pytest.raises(SystemExit):
+        client.main(["meta"])
+    with pytest.raises(SystemExit):
+        client._parser().parse_args(["batches"])

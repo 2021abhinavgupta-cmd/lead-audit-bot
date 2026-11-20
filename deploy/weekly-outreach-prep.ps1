@@ -6,10 +6,12 @@
 #   .\deploy\weekly-outreach-prep.ps1 -Install     register the weekly Task Scheduler task
 #   .\deploy\weekly-outreach-prep.ps1 -Uninstall   remove it
 #
-# Needs (see deploy/README.md): Claude Code logged in, a browser MCP for Claude Code
-# (Playwright by default), and the user environment variables LEAD_AUDIT_API_URL and
-# LEAD_AUDIT_API_KEY. Optional: WEEKLY_PREP_MAX_LEADS (default 30),
-# WEEKLY_PREP_BROWSER_MCP (default playwright).
+# Needs (see deploy/README.md): Claude Code logged in, Python 3 on PATH (python), a
+# browser MCP for Claude Code (Playwright by default), and the user environment
+# variables LEAD_AUDIT_API_URL and LEAD_AUDIT_API_KEY (the server's
+# OUTREACH_PREP_API_KEY, never the main key). Optional: WEEKLY_PREP_MAX_LEADS
+# (default 30), WEEKLY_PREP_MAX_TURNS (default 400), WEEKLY_PREP_BROWSER_MCP
+# (default playwright).
 param(
     [switch]$Install,
     [switch]$Uninstall,
@@ -32,9 +34,11 @@ if ($Install) {
     $action  = New-ScheduledTaskAction -Execute "powershell.exe" `
         -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$Script`""
     $trigger = New-ScheduledTaskTrigger -Weekly -DaysOfWeek $Day -At $At
-    Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger `
+    $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries `
+        -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 8)
+    Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings -Force `
         -Description "Weekly headless Claude Code outreach prep (audits and queues, never sends)" | Out-Null
-    Write-Output "Registered ${TaskName}: every $Day at $At (local time), as the current user."
+    Write-Output "Registered ${TaskName}: every $Day at $At (local time), as the current user, only while that user is logged on."
     exit 0
 }
 
@@ -55,27 +59,48 @@ if ($max -notmatch '^\d+$') {
     Write-Error "WEEKLY_PREP_MAX_LEADS must be a whole number, got '$max'."
     exit 1
 }
+$turns = $env:WEEKLY_PREP_MAX_TURNS
+if (-not $turns) { $turns = "400" }
+if ($turns -notmatch '^\d+$') {
+    Write-Error "WEEKLY_PREP_MAX_TURNS must be a whole number, got '$turns'."
+    exit 1
+}
 $browser = $env:WEEKLY_PREP_BROWSER_MCP
 if (-not $browser) { $browser = "playwright" }
+if (-not (Get-Command python -ErrorAction SilentlyContinue)) {
+    Write-Error "python is not on PATH (the prep client deploy/outreach_prep_client.py needs Python 3)."
+    exit 1
+}
+$py = "python"
+$client = "$py deploy/outreach_prep_client.py"
 
 Set-Location $Repo
 $today = Get-Date -Format "yyyy-MM-dd"
 $logDir = Join-Path $Repo "data\logs"
 New-Item -ItemType Directory -Force $logDir | Out-Null
-New-Item -ItemType Directory -Force (Join-Path $Repo "data\weekly-prep") | Out-Null
+New-Item -ItemType Directory -Force (Join-Path $Repo "data\weekly-prep\work") | Out-Null
 $log = Join-Path $logDir "weekly-outreach-$today.log"
 
-$prompt = (Get-Content (Join-Path $PSScriptRoot "weekly-outreach-prompt.md") -Raw) +
-    "`n`n## Run parameters`n`nToday is $today. WEEKLY_PREP_MAX_LEADS = $max.`n"
+# A short single line prompt (no quotes, no newlines) survives claude.cmd and
+# Windows PowerShell 5.1 native argument passing. The long instructions are in the
+# prompt file, which the run reads itself.
+$prompt = "Follow deploy/weekly-outreach-prompt.md exactly. Today is $today. WEEKLY_PREP_MAX_LEADS = $max. Client command: $client"
 
-# Permissions are never skipped: only these tools can run. Bash is limited to
-# curl (app API) plus printf and base64 (to build the screenshot upload body).
-$allowed = "Read,Write(data/weekly-prep/**),mcp__$browser,Bash(curl:*),Bash(printf:*),Bash(base64:*)"
+# Permissions are never skipped: only these tools can run. The only shell command is
+# the locked down API client; nothing else can reach the app. Each entry is one argument.
+$allowed = @(
+    "Read(docs/**)", "Read(deploy/weekly-outreach-prompt.md)", "Read(data/weekly-prep/**)",
+    "Write(data/weekly-prep/**)", "Edit(data/weekly-prep/**)",
+    "mcp__$browser", "Bash(${client}:*)"
+)
 
-"$(Get-Date -Format s) weekly outreach prep start (max $max leads)" | Tee-Object -FilePath $log -Append
-& claude -p $prompt --model opus --allowedTools $allowed 2>&1 |
+"$(Get-Date -Format s) weekly outreach prep start (max $max leads, max $turns turns)" | Tee-Object -FilePath $log -Append
+# claude writes progress to stderr; do not let that stop the script.
+$ErrorActionPreference = "Continue"
+& claude -p $prompt --model opus --max-turns $turns --allowedTools $allowed 2>&1 |
     ForEach-Object { "$_" } | Tee-Object -FilePath $log -Append
 $code = $LASTEXITCODE
-"$(Get-Date -Format s) weekly outreach prep end (exit $code). Summary: data\weekly-prep\$today.md" |
+$ErrorActionPreference = "Stop"
+"$(Get-Date -Format s) weekly outreach prep end (claude exit code $code). Summary: data\weekly-prep\$today.md" |
     Tee-Object -FilePath $log -Append
 exit $code

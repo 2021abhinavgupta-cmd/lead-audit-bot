@@ -764,3 +764,42 @@ def test_routes_require_api_key(env, method, path, body):
     kwargs = {"json": body} if body is not None else {}
     r = getattr(anon, method)(path, **kwargs)
     assert r.status_code == 401, (path, r.status_code)
+
+
+# ---------------------------------------------------------------- prep key (Task 14)
+
+def _prep_client(monkeypatch, key="prep-" + "k" * 24):
+    from fastapi.testclient import TestClient
+    monkeypatch.setattr(app_module.config, "OUTREACH_PREP_API_KEY", key)
+    return TestClient(app_module.app, raise_server_exceptions=False, headers={"X-API-Key": key})
+
+
+def test_prep_key_reaches_only_the_seven_routes(env, monkeypatch):
+    prep = _prep_client(monkeypatch)
+    for path in ("/api/outreach/meta", "/api/sending/status", "/api/outreach/leads"):
+        assert prep.get(path).status_code == 200, path
+    assert prep.get("/api/outreach/leads/999/audit").status_code == 404
+    assert prep.post("/api/outreach/leads/999/queue").status_code in (404, 409)
+    for method, path in (("post", "/api/outreach/batches"), ("post", "/api/sending/pause"),
+                         ("post", "/api/send"), ("post", "/api/sending/weekly-cap"),
+                         ("post", "/api/outreach/followups/run"), ("post", "/api/outreach/leads/1/retry"),
+                         ("post", "/api/social/send"), ("get", "/api/outreach/leads/1/pdf"),
+                         ("patch", "/api/outreach/leads/1")):
+        r = getattr(prep, method)(path)
+        assert r.status_code == 403, (path, r.status_code)
+        assert r.json()["detail"]["code"] == "prep_key_forbidden"
+
+
+def test_prep_key_does_not_change_the_main_key(env, monkeypatch):
+    _prep_client(monkeypatch)
+    assert env.get("/api/outreach/meta").status_code == 200
+    assert env.get("/api/outreach/leads/1/pdf").status_code != 403
+
+
+def test_empty_prep_key_is_disabled(env, monkeypatch):
+    from fastapi.testclient import TestClient
+    monkeypatch.setattr(app_module.config, "OUTREACH_PREP_API_KEY", "")
+    blank = TestClient(app_module.app, raise_server_exceptions=False, headers={"X-API-Key": ""})
+    assert blank.get("/api/outreach/meta").status_code == 401
+    wrong = TestClient(app_module.app, raise_server_exceptions=False, headers={"X-API-Key": "nope"})
+    assert wrong.post("/api/outreach/batches").status_code == 401
