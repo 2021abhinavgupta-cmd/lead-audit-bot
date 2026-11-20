@@ -1238,3 +1238,144 @@ def test_dockerfile_comment_describes_the_new_scheduler_jobs():
     text = open("Dockerfile", encoding="utf-8").read()
     assert "daily send batch" not in text
     assert "outreach" in text.lower() and "follow-up" in text.lower()
+
+
+# ---- in-app follow-up job (final review item 3): the default laptop deploy
+# runs no scheduler container, so the web process runs the follow-ups too.
+
+class _FakeClock:
+    """now() and an async sleep that moves it forward."""
+
+    def __init__(self, start):
+        self.t = start
+        self.sleeps = []
+
+    def now(self):
+        return self.t
+
+    async def sleep(self, s):
+        self.sleeps.append(s)
+        self.t = self.t + timedelta(seconds=s)
+
+
+def test_next_followup_run_times():
+    nxt = sequence.next_followup_run
+    tue = lambda h, m=0: datetime(2026, 11, 17, h, m, tzinfo=sequence.IST)  # noqa: E731
+    assert nxt(tue(9)) == tue(10, 30)
+    assert nxt(tue(10, 30)) == tue(15, 30)        # strictly after
+    assert nxt(tue(16)) == datetime(2026, 11, 18, 10, 30, tzinfo=sequence.IST)
+    fri_evening = datetime(2026, 11, 20, 16, 0, tzinfo=sequence.IST)
+    assert nxt(fri_evening) == datetime(2026, 11, 23, 10, 30, tzinfo=sequence.IST)   # Monday
+    assert sequence.FOLLOWUP_RUN_TIMES_IST == ((10, 30), (15, 30))
+    import scheduler
+    assert scheduler.FOLLOWUP_RUN_TIMES_IST is sequence.FOLLOWUP_RUN_TIMES_IST
+
+
+async def test_in_app_followup_job_runs_at_1030_and_1530_weekdays(monkeypatch):
+    import asyncio
+    monkeypatch.setattr(config, "OUTREACH_FOLLOWUPS_IN_APP", True, raising=False)
+    clock = _FakeClock(datetime(2026, 11, 19, 8, 0, tzinfo=sequence.IST))   # Thursday
+    runs = []
+
+    def run():
+        runs.append(clock.now())
+        if len(runs) == 3:
+            raise asyncio.CancelledError
+        return {"skipped": None}
+
+    with pytest.raises(asyncio.CancelledError):
+        await app_module._followup_job(run=run, now=clock.now, sleep=clock.sleep)
+    assert runs == [datetime(2026, 11, 19, 10, 30, tzinfo=sequence.IST),
+                    datetime(2026, 11, 19, 15, 30, tzinfo=sequence.IST),
+                    datetime(2026, 11, 20, 10, 30, tzinfo=sequence.IST)]
+    assert max(clock.sleeps) <= 300   # sleeps in slices, so a laptop wake up is noticed
+
+
+async def test_in_app_followup_job_retries_busy_runs_until_18(monkeypatch):
+    import asyncio
+    monkeypatch.setattr(config, "OUTREACH_FOLLOWUPS_IN_APP", True, raising=False)
+    clock = _FakeClock(datetime(2026, 11, 19, 15, 0, tzinfo=sequence.IST))
+    runs = []
+
+    def run():
+        runs.append(clock.now())
+        if clock.now() >= datetime(2026, 11, 20, 10, 30, tzinfo=sequence.IST):
+            raise asyncio.CancelledError
+        return {"skipped": "busy"}
+
+    with pytest.raises(asyncio.CancelledError):
+        await app_module._followup_job(run=run, now=clock.now, sleep=clock.sleep)
+    times = [t.strftime("%d %H:%M") for t in runs]
+    assert times[0] == "19 15:30" and times[1] == "19 15:45"
+    assert "19 18:00" in times and "19 18:15" not in times
+    assert times[-1] == "20 10:30"
+
+
+async def test_in_app_followup_job_off_or_never_raises(monkeypatch):
+    import asyncio
+    monkeypatch.setattr(config, "OUTREACH_FOLLOWUPS_IN_APP", False, raising=False)
+
+    async def no_sleep(_s):
+        raise AssertionError("must not wait when disabled")
+
+    await app_module._followup_job(run=lambda: 1 / 0, sleep=no_sleep)
+    monkeypatch.setattr(config, "OUTREACH_FOLLOWUPS_IN_APP", True, raising=False)
+    clock = _FakeClock(datetime(2026, 11, 19, 10, 0, tzinfo=sequence.IST))
+    calls = []
+
+    def run():
+        calls.append(1)
+        if len(calls) == 2:
+            raise asyncio.CancelledError
+        raise RuntimeError("imap down")
+
+    with pytest.raises(asyncio.CancelledError):
+        await app_module._followup_job(run=run, now=clock.now, sleep=clock.sleep)
+    assert len(calls) == 2
+
+
+def test_followups_in_app_defaults_on_and_lifespan_starts_it():
+    assert config.OUTREACH_FOLLOWUPS_IN_APP is True
+    src = inspect.getsource(app_module._lifespan)
+    assert "_followup_job()" in src
+
+
+async def test_in_app_followup_job_respects_the_lease(env, monkeypatch):
+    """A scheduler container (or a day 1 batch) holding the outreach lease:
+    the in-app run sends nothing and retries in 15 minutes."""
+    import asyncio
+    lead = await _sent_1()
+    conn = sqlite3.connect(db.DB_PATH)
+    conn.execute("INSERT INTO outreach_batches (geography, lead_ids_json, status, heartbeat_at) "
+                 "VALUES ('followup', '[]', 'running', ?)", (runner._stamp(),))
+    conn.commit()
+    conn.close()
+    monkeypatch.setattr(config, "OUTREACH_FOLLOWUPS_IN_APP", True, raising=False)
+    clock = _FakeClock(datetime(2026, 11, 19, 10, 0, tzinfo=sequence.IST))
+    sender = MimeSender()
+    results = []
+
+    def run():
+        results.append(_run(sender, now=clock.now()))
+        if len(results) == 2:
+            raise asyncio.CancelledError
+        return results[-1]
+
+    with pytest.raises(asyncio.CancelledError):
+        await app_module._followup_job(run=run, now=clock.now, sleep=clock.sleep)
+    assert [r["skipped"] for r in results] == ["busy", "busy"]
+    assert clock.now() == datetime(2026, 11, 19, 10, 45, tzinfo=sequence.IST)
+    assert sender.sent == [] and store.get_lead(lead["id"])["status"] == "sent_1"
+
+
+def test_default_followup_run_uses_the_shared_function_with_the_app_sender(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(sequence, "run_due_followups", lambda **k: seen.update(k) or {"skipped": None})
+    assert app_module._run_followups_in_app() == {"skipped": None}
+    assert seen["sender"] is app_module.ses
+
+
+def test_docker_compose_comment_mentions_the_in_app_followups():
+    from pathlib import Path
+    text = (Path(__file__).parent / "docker-compose.yml").read_text(encoding="utf-8")
+    assert "OUTREACH_FOLLOWUPS_IN_APP" in text and "lease" in text.lower()

@@ -102,10 +102,12 @@ async def _lifespan(_app: FastAPI):
     except Exception as e:
         print(f"[Outreach] Could not move legacy audit screenshots: {e}")
     poller = asyncio.get_running_loop().create_task(_reply_poller())
+    followups = asyncio.get_running_loop().create_task(_followup_job())
     try:
         yield
     finally:
         poller.cancel()
+        followups.cancel()
 
 
 def _reply_poll_minutes() -> int:
@@ -142,6 +144,63 @@ async def _reply_poller(*, check=None, sleep=asyncio.sleep) -> None:
             raise
         except Exception as e:
             print(f"[Replies] In-app reply poll failed (will retry): {e}")
+
+
+def _run_followups_in_app() -> dict:
+    """One follow-up run with the app's own sender (blocking; the job runs it
+    in a thread). Holds the shared outreach lease like every run."""
+    return outreach_sequence.run_due_followups(sender=ses)
+
+
+def _now_ist() -> datetime:
+    return datetime.now(outreach_sequence.IST)
+
+
+# The longest single wait of the follow-up job: it re-reads the clock at least
+# this often, so a laptop that slept through 10:30 runs as soon as it wakes.
+FOLLOWUP_JOB_MAX_SLEEP_S = 300
+
+
+async def _followup_job(*, run=None, now=None, sleep=asyncio.sleep) -> None:
+    """The outreach day 4 follow-up job inside the web process
+    (OUTREACH_FOLLOWUPS_IN_APP, default on), because the default laptop deploy
+    runs no scheduler container. Same times as scheduler.py: 10:30 and 15:30
+    IST on weekdays, and a run skipped as busy (another process holds the
+    outreach lease: a day 1 batch, the Send due follow-ups button, or a
+    scheduler container doing the same job) is retried every 15 minutes
+    until 18:00 IST. run_due_followups itself refuses while paused, outside
+    sending hours and when the reply scan fails, and the lease means it can
+    never double send. Never raises except when cancelled (shutdown)."""
+    if not getattr(config, "OUTREACH_FOLLOWUPS_IN_APP", True):
+        print("[Outreach] In-app follow-up job is off (OUTREACH_FOLLOWUPS_IN_APP); "
+              "only the scheduler or the Send due follow-ups button sends them.")
+        return
+    run = run or _run_followups_in_app
+    now = now or _now_ist
+    retry_at = None
+    print("[Outreach] In-app follow-up job: weekdays at 10:30 and 15:30 IST.")
+    while True:
+        target = outreach_sequence.next_followup_run(now())
+        if retry_at is not None and retry_at < target:
+            target = retry_at
+        while True:
+            left = (target - now()).total_seconds()
+            if left <= 0:
+                break
+            await sleep(min(left, FOLLOWUP_JOB_MAX_SLEEP_S))
+        retry_at = None
+        try:
+            summary = await asyncio.to_thread(run)
+            print(f"[Outreach] In-app follow-up run: {summary}")
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            print(f"[Outreach] In-app follow-up run failed (will run again at the next time): {e}")
+            continue
+        if isinstance(summary, dict) and summary.get("skipped") == "busy":
+            retry_at = outreach_sequence.busy_retry_at(now())
+            if retry_at is None:
+                print("[Outreach] Follow-ups were busy; no retry after 18:00 IST, the next run picks them up.")
 
 
 app = FastAPI(title="Lead Audit Bot Web App", lifespan=_lifespan)

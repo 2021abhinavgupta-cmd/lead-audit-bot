@@ -11,7 +11,7 @@ functions stay in main.py for manual use.
 
 import asyncio
 import functools
-from datetime import datetime, timedelta
+from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from apscheduler.schedulers.blocking import BlockingScheduler
@@ -47,9 +47,12 @@ def _safe_check_replies():
 
 # Outreach follow-up runs: twice a weekday; a run skipped because another
 # process held the outreach lease is retried every 15 minutes until 18:00 IST.
-FOLLOWUP_RUN_TIMES_IST = ((10, 30), (15, 30))
-FOLLOWUP_RETRY_MINUTES = 15
-FOLLOWUP_RETRY_UNTIL_IST = (18, 0)
+# The times live in outreach/sequence.py because the web app runs the same
+# job in process (app._followup_job, OUTREACH_FOLLOWUPS_IN_APP); the shared
+# lease means only one of the two ever sends a given follow-up.
+from outreach.sequence import (  # noqa: E402
+    FOLLOWUP_RETRY_MINUTES, FOLLOWUP_RETRY_UNTIL_IST, FOLLOWUP_RUN_TIMES_IST, busy_retry_at,
+)
 _IST = ZoneInfo("Asia/Kolkata")
 # A job that could not start on time (the process was busy or restarting)
 # still runs if it is at most this late, instead of being silently skipped
@@ -81,14 +84,11 @@ def _safe_outreach_followups(scheduler=None, now=_now_ist):
     if scheduler is None or not isinstance(summary, dict) or summary.get("skipped") != "busy":
         return
     try:
-        current = now()
-        retry_at = current + timedelta(minutes=FOLLOWUP_RETRY_MINUTES)
-        local = retry_at.astimezone(_IST)
-        until = local.replace(hour=FOLLOWUP_RETRY_UNTIL_IST[0], minute=FOLLOWUP_RETRY_UNTIL_IST[1],
-                              second=0, microsecond=0)
-        if local.date() != current.astimezone(_IST).date() or local > until:
+        retry_at = busy_retry_at(now())
+        if retry_at is None:
             print("[Outreach] Follow-ups were busy; no retry after 18:00 IST, the next scheduled run picks them up.")
             return
+        local = retry_at.astimezone(_IST)
         scheduler.add_job(
             functools.partial(_safe_outreach_followups, scheduler, now),
             DateTrigger(run_date=retry_at),

@@ -181,6 +181,45 @@ def _past_window(lead: dict, now: datetime) -> bool:
     return last is not None and now.astimezone(IST).date() > last
 
 
+# ---------------------------------------------------------------- run times
+
+# When the follow-up run is started automatically, by scheduler.py and by
+# the web app's own job (app._followup_job, OUTREACH_FOLLOWUPS_IN_APP): twice
+# a weekday; a run skipped because another process held the lease ("busy")
+# is retried every FOLLOWUP_RETRY_MINUTES until 18:00 IST. Both may run at
+# once: the shared lease means only one of them ever sends.
+FOLLOWUP_RUN_TIMES_IST = ((10, 30), (15, 30))
+FOLLOWUP_RETRY_MINUTES = 15
+FOLLOWUP_RETRY_UNTIL_IST = (18, 0)
+
+
+def next_followup_run(now: datetime) -> datetime:
+    """The first weekday FOLLOWUP_RUN_TIMES_IST moment strictly after `now`
+    (aware), in IST."""
+    local = _utc(now).astimezone(IST)
+    day = local.date()
+    for _ in range(8):
+        if day.weekday() < 5:
+            for hour, minute in FOLLOWUP_RUN_TIMES_IST:
+                at = datetime(day.year, day.month, day.day, hour, minute, tzinfo=IST)
+                if at > local:
+                    return at
+        day += timedelta(days=1)
+    raise RuntimeError("no follow-up run time found")   # unreachable: a week has weekdays
+
+
+def busy_retry_at(now: datetime) -> datetime | None:
+    """When to retry a run skipped as busy at `now`: FOLLOWUP_RETRY_MINUTES
+    later, or None when that is past 18:00 IST or on another day."""
+    current = _utc(now).astimezone(IST)
+    retry = current + timedelta(minutes=FOLLOWUP_RETRY_MINUTES)
+    until = retry.replace(hour=FOLLOWUP_RETRY_UNTIL_IST[0], minute=FOLLOWUP_RETRY_UNTIL_IST[1],
+                          second=0, microsecond=0)
+    if retry.date() != current.date() or retry > until:
+        return None
+    return retry
+
+
 # ---------------------------------------------------------------- capacity
 
 def _utcnow() -> datetime:

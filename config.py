@@ -399,6 +399,13 @@ OUTREACH_FOLLOWUP_LAST_DAY = max(4, _env_int("OUTREACH_FOLLOWUP_LAST_DAY", 5) or
 # (the scheduler's 08:55 scan and the scan before every follow-up still run).
 REPLY_POLL_MINUTES = _env_int("REPLY_POLL_MINUTES", 15)
 
+# The web app also runs the outreach day 4 follow-up job itself (app.py
+# _followup_job), at the scheduler's times (10:30 and 15:30 IST weekdays, busy
+# runs retried every 15 minutes until 18:00), because the default laptop deploy
+# (docker compose up -d) leaves the scheduler container off. The shared outreach
+# lease means a scheduler running too can never double send. Default on.
+OUTREACH_FOLLOWUPS_IN_APP = os.getenv("OUTREACH_FOLLOWUPS_IN_APP", "true").strip().lower() not in ("false", "0", "no")
+
 # Probe a guessed contact address against its mail server before trusting it
 # (enrichment/decision_maker.py). When a name comes from LinkedIn but no
 # published address does, the tool builds "first.last@domain" and flags it
