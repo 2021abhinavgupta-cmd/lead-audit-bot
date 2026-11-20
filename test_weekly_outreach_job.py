@@ -211,7 +211,7 @@ def test_scripts_lock_around_claude_and_always_unlock():
     # PowerShell: released in a finally block after the claude call
     assert PS1.index("try {") < PS1.index("& claude -p") < PS1.index("finally {") < PS1.rindex("lock off")
     # sh: released by an EXIT trap set before the lock is taken
-    assert SH.index("trap release_lock EXIT") < SH.index("lock on >>")
+    assert SH.index("trap release_lock EXIT") < SH.index('"$LAUNCHER" lock on 2>&1')
     assert "INT TERM" in SH
     # if the lock cannot be turned on, claude never starts
     assert "did not turn the prep lock on; the run did not start" in PS1
@@ -267,14 +267,17 @@ def test_launcher_lock_call(monkeypatch):
     def fake_open(req, timeout=None):
         sent.update(url=req.full_url, method=req.get_method(), body=json.loads(req.data),
                     key=req.get_header("X-api-key"))
-        return _Resp(json.dumps({"on": sent["body"]["on"]}).encode())
+        body = {"on": sent["body"]["on"]}
+        if body["on"]:
+            body["token"] = "tok"
+        return _Resp(json.dumps(body).encode())
 
     monkeypatch.setattr(launcher._OPENER, "open", fake_open)
     env = {"LEAD_AUDIT_API_URL": "http://localhost:8000/", "LEAD_AUDIT_API_KEY": "prep-key"}
     assert launcher.set_lock(True, env) == 0
     assert sent == {"url": "http://localhost:8000/api/outreach/prep-lock", "method": "POST",
                     "body": {"on": True}, "key": "prep-key"}
-    assert launcher.set_lock(False, env) == 0 and sent["body"] == {"on": False}
+    assert launcher.set_lock(False, env, token="tok") == 0 and sent["body"] == {"on": False, "token": "tok"}
 
     def refused(req, timeout=None):
         import urllib.error

@@ -20,6 +20,9 @@
 #   also on failure or Ctrl+C. While it is on the app refuses, for any key, every
 #   route that sends or changes sending, cap or delivery state. It expires on its own
 #   (OUTREACH_PREP_LOCK_HOURS, default 10). If it cannot be turned on, nothing runs.
+# - Clearing the lock early needs the one time token "lock on" printed; this script
+#   keeps it in an unexported variable, so a run that read the prep key cannot unlock.
+# - --disallowedTools denies Grep, Glob and reads of .env files and the database.
 # - claude runs with --strict-mcp-config and a generated MCP config listing only the
 #   Playwright MCP with the app's own origins blocked: a soft layer (not a security
 #   boundary, redirects are not covered). Run the job under a dedicated OS user for
@@ -87,18 +90,27 @@ if ! "$PY" "$LAUNCHER" mcp-config --out "$MCP_CONFIG" --name "$BROWSER" >> "$LOG
 fi
 
 # The prep lock: on before claude starts, off when this script exits (also on
-# failure, Ctrl+C or kill). If the app refuses it, nothing runs.
+# failure, Ctrl+C or kill). If the app refuses it, nothing runs. The one time token
+# that clears it early lives in a shell variable only: unset first so an inherited
+# variable cannot carry it, never exported (claude does not inherit it), filtered
+# out of the log, never written to disk.
+unset LOCK_TOKEN LOCK_OUT
 LOCKED=0
 release_lock() {
   if [ "$LOCKED" = 1 ]; then
     LOCKED=0
-    "$PY" "$LAUNCHER" lock off >> "$LOG" 2>&1 \
+    "$PY" "$LAUNCHER" lock off --token "$LOCK_TOKEN" >> "$LOG" 2>&1 \
       || echo "$(date) could not turn the prep lock off; it expires on its own." >> "$LOG"
   fi
 }
 trap release_lock EXIT
 trap 'release_lock; exit 130' INT TERM HUP
-if ! "$PY" "$LAUNCHER" lock on >> "$LOG" 2>&1; then
+LOCK_OUT=$("$PY" "$LAUNCHER" lock on 2>&1)
+LOCK_RC=$?
+printf '%s\n' "$LOCK_OUT" | grep -v '^PREP_LOCK_TOKEN=' >> "$LOG"
+LOCK_TOKEN=$(printf '%s\n' "$LOCK_OUT" | sed -n 's/^PREP_LOCK_TOKEN=//p' | head -n 1)
+unset LOCK_OUT
+if [ "$LOCK_RC" != 0 ] || [ -z "$LOCK_TOKEN" ]; then
   echo "$(date) the app did not turn the prep lock on; the run did not start." >> "$LOG"
   exit 1
 fi
@@ -106,8 +118,17 @@ LOCKED=1
 
 # Permissions are never skipped: only these tools can run. The only shell command is
 # the locked down API client (the browser can still load pages; the prep lock is what
-# stops it sending).
-claude -p "$PROMPT" --model opus --max-turns "$TURNS" --strict-mcp-config --mcp-config "$MCP_CONFIG" --allowedTools   "Read(docs/**)" "Read(deploy/weekly-outreach-prompt.md)" "Read(data/weekly-prep/**)"   "Write(data/weekly-prep/**)" "Edit(data/weekly-prep/**)"   "mcp__$BROWSER" "Bash(${CLIENT}:*)" >> "$LOG" 2>&1
+# stops it sending). Deny rules win over every allow, including the default
+# no-approval reads in the working directory: no Grep or Glob, no reading .env files
+# or the database by the file tools or the read-only shell commands (gitignore-style
+# Read rules as Claude Code documents them). A dedicated OS user that cannot read the
+# repo .env is still the strongest guard.
+claude -p "$PROMPT" --model opus --max-turns "$TURNS" --strict-mcp-config --mcp-config "$MCP_CONFIG" --allowedTools   "Read(docs/**)" "Read(deploy/weekly-outreach-prompt.md)" "Read(data/weekly-prep/**)"   "Write(data/weekly-prep/**)" "Edit(data/weekly-prep/**)"   "mcp__$BROWSER" "Bash(${CLIENT}:*)" \
+  --disallowedTools "Grep" "Glob" "PowerShell" \
+  "Read(./.env)" "Read(./.env.*)" "Read(**/.env)" "Read(**/.env.*)" \
+  "Read(./data/*.db*)" "Read(./data/*.sqlite*)" \
+  "Bash(cat *)" "Bash(head *)" "Bash(tail *)" "Bash(grep *)" "Bash(find *)" \
+  "Bash(diff *)" "Bash(sed *)" "Bash(git *)" "Bash(echo *)" >> "$LOG" 2>&1
 CODE=$?
 release_lock
 echo "$(date) weekly outreach prep end (claude exit code $CODE). Summary: data/weekly-prep/$TODAY.md" >> "$LOG"

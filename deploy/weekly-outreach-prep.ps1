@@ -22,6 +22,10 @@
 #   a browser that loads the app (its bundle carries the main key) still cannot
 #   send. It expires on its own (OUTREACH_PREP_LOCK_HOURS, default 10). If the
 #   lock cannot be turned on, the run does not start.
+# - Clearing the lock early needs the one time token "lock on" printed; this script
+#   keeps it in a variable (not the environment claude inherits, not the log, not
+#   disk), so a run that read the prep key still cannot unlock.
+# - --disallowedTools denies Grep, Glob and reads of .env files and the database.
 # - claude runs with --strict-mcp-config and a generated MCP config that lists
 #   only the Playwright MCP, with the app's own origins blocked. That is a soft
 #   layer (not a security boundary, redirects are not covered). For the strongest
@@ -111,6 +115,19 @@ $allowed = @(
     "Write(data/weekly-prep/**)", "Edit(data/weekly-prep/**)",
     "mcp__$browser", "Bash(${client}:*)"
 )
+# Deny rules (they win over every allow, including the default no-approval reads
+# inside the working directory): no Grep or Glob at all, no reading of .env files
+# or the database by the file tools or by the read-only shell commands Claude Code
+# would otherwise run unprompted, and no PowerShell tool. Paths are gitignore-style
+# Read rules as Claude Code documents them. A dedicated OS user that cannot read the
+# repo .env is still the strongest guard (deploy/README.md).
+$denied = @(
+    "Grep", "Glob", "PowerShell",
+    "Read(./.env)", "Read(./.env.*)", "Read(**/.env)", "Read(**/.env.*)",
+    "Read(./data/*.db*)", "Read(./data/*.sqlite*)",
+    "Bash(cat *)", "Bash(head *)", "Bash(tail *)", "Bash(grep *)", "Bash(find *)",
+    "Bash(diff *)", "Bash(sed *)", "Bash(git *)", "Bash(echo *)"
+)
 
 "$(Get-Date -Format s) weekly outreach prep start (max $max leads, max $turns turns)" | Tee-Object -FilePath $log -Append
 $ErrorActionPreference = "Continue"
@@ -122,9 +139,18 @@ if ($LASTEXITCODE -ne 0) {
     exit 1
 }
 
-# The prep lock: on before claude starts; if the app refuses it, nothing runs.
-& $py $launcher lock on 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath $log -Append
-if ($LASTEXITCODE -ne 0) {
+# The prep lock: on before claude starts; if the app refuses it, nothing runs. The
+# one time token that clears it early stays in this script variable only: never in
+# $env: (claude inherits the environment), never in the log, never on disk.
+$lockToken = ""
+$lockOut = @(& $py $launcher lock on 2>&1 | ForEach-Object { "$_" })
+$lockRc = $LASTEXITCODE
+$lockOut | Where-Object { $_ -notlike "PREP_LOCK_TOKEN=*" } | Tee-Object -FilePath $log -Append
+foreach ($line in $lockOut) {
+    if ($line -like "PREP_LOCK_TOKEN=*") { $lockToken = $line.Substring("PREP_LOCK_TOKEN=".Length) }
+}
+$lockOut = $null
+if ($lockRc -ne 0 -or -not $lockToken) {
     "$(Get-Date -Format s) the app did not turn the prep lock on; the run did not start." | Tee-Object -FilePath $log -Append
     exit 1
 }
@@ -133,13 +159,13 @@ $code = 1
 try {
     # claude writes progress to stderr; that must not stop the script.
     & claude -p $prompt --model opus --max-turns $turns --strict-mcp-config --mcp-config $mcpConfig `
-        --allowedTools $allowed 2>&1 |
+        --allowedTools $allowed --disallowedTools $denied 2>&1 |
         ForEach-Object { "$_" } | Tee-Object -FilePath $log -Append
     $code = $LASTEXITCODE
 }
 finally {
     # Always, also when claude failed or the script was stopped.
-    & $py $launcher lock off 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath $log -Append
+    & $py $launcher lock off --token $lockToken 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath $log -Append
     if ($LASTEXITCODE -ne 0) {
         "$(Get-Date -Format s) could not turn the prep lock off; it expires on its own." | Tee-Object -FilePath $log -Append
     }

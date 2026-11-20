@@ -190,6 +190,12 @@ async def _followup_job(*, run=None, now=None, sleep=asyncio.sleep) -> None:
                 break
             await sleep(min(left, FOLLOWUP_JOB_MAX_SLEEP_S))
         retry_at = None
+        # The flag the follow-ups route reports ("running"), so the Outreach
+        # button shows this run and a click meanwhile answers 409. Cleared
+        # only when this job set it (a run the button started keeps its own).
+        mine = not outreach_sequence._route_running
+        if mine:
+            outreach_sequence._route_running = True
         try:
             summary = await asyncio.to_thread(run)
             print(f"[Outreach] In-app follow-up run: {summary}")
@@ -198,6 +204,9 @@ async def _followup_job(*, run=None, now=None, sleep=asyncio.sleep) -> None:
         except Exception as e:
             print(f"[Outreach] In-app follow-up run failed (will run again at the next time): {e}")
             continue
+        finally:
+            if mine:
+                outreach_sequence._route_running = False
         if isinstance(summary, dict) and summary.get("skipped") == "busy":
             retry_at = outreach_sequence.busy_retry_at(now())
             if retry_at is None:
@@ -2416,6 +2425,8 @@ async def sending_pause(
 
 class PrepLockIn(BaseModel):
     on: StrictBool
+    # The one time token "on" returned; needed to clear a live lock early.
+    token: str | None = Field(default=None, max_length=200)
 
 
 @app.post("/api/outreach/prep-lock")
@@ -2429,12 +2440,18 @@ async def set_prep_lock(
     or off. The prep key only, used by the launcher scripts around the claude
     run (deploy/prep_launcher.py); any other key gets 403 prep_key_only, so
     the main key in the frontend bundle can neither set nor clear it.
+    Turning it on returns a one time "token" (only its hash is kept);
+    clearing a live lock needs it (403 prep_lock_token), so the prep key
+    alone cannot unlock early; on while on is 409 prep_lock_active.
     Returns the lock state."""
     if not _is_prep_key(x_api_key):
         raise HTTPException(status_code=403, detail={
             "message": "Only the weekly prep launcher (the prep key) can set or clear the prep lock.",
             "code": "prep_key_only"})
-    return await asyncio.to_thread(prep_lock.set_lock, req.on)
+    try:
+        return await asyncio.to_thread(prep_lock.set_lock, req.on, req.token)
+    except prep_lock.PrepLockError as e:
+        raise HTTPException(status_code=e.http_status, detail=e.to_detail())
 
 
 class WeeklyCapIn(BaseModel):
@@ -3812,6 +3829,9 @@ async def archive_outreach_lead(
 async def unarchive_outreach_lead(
     lead_id: int = Path(ge=1),
     _auth: None = Depends(require_api_key),
+    # An archived sent_1 lead coming back is picked up by the in-app
+    # follow-up job, so this is locked while the weekly prep runs.
+    _prep: None = Depends(refuse_while_prep_locked),
     _rl: None = Depends(OUTREACH_WRITE_RATE_LIMIT),
 ):
     return {"lead": await _outreach_call(outreach_service.unarchive, lead_id)}

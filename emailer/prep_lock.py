@@ -16,9 +16,25 @@ the threat is HTTP from the browser, and a due follow-up must not be lost.
 State: the app_settings row `outreach_prep_lock_until`, the UTC expiry
 ("YYYY-MM-DD HH:MM:SS"), "" when off. It expires on its own after
 OUTREACH_PREP_LOCK_HOURS (default 10), so a crashed launcher cannot block the
-owner for long. A stored expiry later than now + that limit is treated as
-now + the limit. A read error counts as locked (fail closed).
+owner for long. A stored expiry later than now + that limit, or one that
+cannot be parsed, is rewritten to now + the limit when read, so it truly
+expires. A read error counts as locked (fail closed).
+
+One time token: turning the lock on returns a random token
+(secrets.token_urlsafe(32)); only its sha256 is stored (row
+`outreach_prep_lock_token_sha256`). Clearing the lock before it expires needs
+the prep key AND that token (constant time compare), so a run that got hold
+of the prep key still cannot unlock early: the launcher keeps the token in
+its own memory only. While the lock is on, turning it on again is refused
+(409 prep_lock_active) instead of handing out a new token.
+
+Manual recovery when a launcher died and its token is gone: wait for the
+expiry (the banner shows when); or, as a last resort, clear both rows inside
+the container (see deploy/README.md for the exact command).
 """
+import hashlib
+import hmac
+import secrets
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -26,6 +42,7 @@ import config
 from storage import db
 
 LOCK_KEY = "outreach_prep_lock_until"
+TOKEN_KEY = "outreach_prep_lock_token_sha256"
 _IST = ZoneInfo("Asia/Kolkata")
 _SQL_TIME = "%Y-%m-%d %H:%M:%S"
 DEFAULT_HOURS = 10.0
@@ -45,20 +62,41 @@ def lock_hours() -> float:
     return min(MAX_HOURS, max(0.25, hours))
 
 
+class PrepLockError(Exception):
+    """A refused lock change: http_status 403 prep_lock_token, 409 prep_lock_active."""
+
+    def __init__(self, code: str, message: str, http_status: int):
+        super().__init__(message)
+        self.code, self.message, self.http_status = code, message, http_status
+
+    def to_detail(self) -> dict:
+        return {"message": self.message, "code": self.code}
+
+
+def _hash(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
 def _until(now: datetime) -> datetime | None:
-    """The live expiry (aware UTC), or None when off or expired. Raises on a
-    read error (callers decide)."""
+    """The live expiry (aware UTC), or None when off or expired. An expiry
+    beyond now + the limit, or an unparseable one, is rewritten to now + the
+    limit (so it really expires). Raises on a read error (callers decide)."""
     raw = (db.get_setting(LOCK_KEY) or "").strip()
     if not raw:
         return None
+    limit = (now + timedelta(hours=lock_hours())).replace(microsecond=0)
     try:
         until = datetime.strptime(raw[:19], _SQL_TIME).replace(tzinfo=timezone.utc)
     except ValueError:
-        # Unparseable but present: treat as a fresh lock, capped as usual.
-        until = now + timedelta(hours=lock_hours())
+        until = None
+    if until is None or until > limit:
+        db.set_setting(LOCK_KEY, limit.strftime(_SQL_TIME))
+        print(f"[PrepLock] The stored prep lock expiry was unreadable or too far ahead; it now ends at "
+              f"{limit.astimezone(_IST).strftime('%H:%M')} IST.")
+        until = limit
     if until <= now:
         return None
-    return min(until, now + timedelta(hours=lock_hours()))
+    return until
 
 
 def is_on(now: datetime | None = None) -> bool:
@@ -85,17 +123,36 @@ def state(now: datetime | None = None) -> dict:
             "hours": lock_hours()}
 
 
-def set_lock(on: bool, now: datetime | None = None) -> dict:
-    """Turn the lock on (expiry now + lock_hours) or off. Returns state()."""
+def set_lock(on: bool, token: str | None = None, now: datetime | None = None) -> dict:
+    """Turn the lock on: returns state() plus "token", the one time token
+    that clears it early (only its sha256 is stored); 409 prep_lock_active
+    while a lock is already on. Turn it off: needs that token while the lock
+    is live (403 prep_lock_token otherwise); an expired or absent lock is
+    simply cleared. The token is never logged."""
     now = now or _now()
+    live = _until(now) is not None
     if on:
+        if live:
+            raise PrepLockError(
+                "prep_lock_active",
+                "The prep lock is already on; the launcher that set it clears it, or it expires.", 409)
+        token = secrets.token_urlsafe(32)
         until = now + timedelta(hours=lock_hours())
+        # The token hash first, so a live lock never exists without it.
+        db.set_setting(TOKEN_KEY, _hash(token))
         db.set_setting(LOCK_KEY, until.strftime(_SQL_TIME))
         print(f"[PrepLock] Weekly prep running: sending controls locked until "
               f"{until.astimezone(_IST).strftime('%H:%M')} IST.")
-    else:
-        db.set_setting(LOCK_KEY, "")
-        print("[PrepLock] Weekly prep finished: sending controls unlocked.")
+        return {**state(now), "token": token}
+    if live:
+        stored = (db.get_setting(TOKEN_KEY) or "").strip()
+        if not token or not stored or not hmac.compare_digest(_hash(token), stored):
+            raise PrepLockError(
+                "prep_lock_token",
+                "Clearing the prep lock early needs the token the launcher got when it set it.", 403)
+    db.set_setting(LOCK_KEY, "")
+    db.set_setting(TOKEN_KEY, "")
+    print("[PrepLock] Weekly prep finished: sending controls unlocked.")
     return state(now)
 
 

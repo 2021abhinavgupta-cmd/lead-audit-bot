@@ -74,12 +74,32 @@ Isolation (three layers; know which one is the real guard):
   answers 423 `prep_running` for any key: resume (pausing still works), the weekly cap,
   day 1 batches, the follow-up run, retry, resolve delivery, reply tags (tagging
   Unsubscribe is always allowed, since it only stops sending), the confirmed
-  off target archive, `/api/send` (including import sends), `/api/send-followup` and
-  `/api/social/send`. Only the prep key can set or clear it (the main key gets 403
-  `prep_key_only`), and it expires on its own after `OUTREACH_PREP_LOCK_HOURS` (default
-  10), so a launcher that crashed cannot lock you out for long. The banner shows
-  "Weekly prep running, sending controls locked until HH:MM IST". The app's own timed
-  follow-up job keeps running, so day 4 follow-ups due during the run are not lost.
+  off target archive, unarchiving a lead (an archived lead waiting for its follow-up
+  would otherwise be picked up by the app's follow-up job), `/api/send` (including
+  import sends), `/api/send-followup` and `/api/social/send`. Only the prep key can set
+  it (the main key gets 403 `prep_key_only`). **One time token:** `lock on` gets a
+  random token back (the app keeps only its sha256); clearing the lock before it
+  expires needs the prep key AND that token (403 `prep_lock_token` otherwise), and
+  turning it on again while it is on is refused (409 `prep_lock_active`). The launcher
+  keeps the token in a script variable only: not in the environment `claude` inherits
+  (the run does have the prep key there, for its client), not in the log, not on disk,
+  and passes it as `prep_launcher.py lock off --token ...`. So a run that gets hold of
+  the prep key still cannot unlock early. The lock expires on its own after
+  `OUTREACH_PREP_LOCK_HOURS` (default 10); a stored expiry that is unreadable or later
+  than now + that limit is rewritten to now + the limit, so it always ends. The banner
+  shows "Weekly prep running, sending controls locked until HH:MM IST". The app's own
+  timed follow-up job keeps running, so day 4 follow-ups due during the run are not
+  lost.
+- **Deny rules for secrets.** Both scripts pass `--disallowedTools` with `Grep`, `Glob`,
+  `PowerShell`, the Read rules `Read(./.env)`, `Read(./.env.*)`, `Read(**/.env)`,
+  `Read(**/.env.*)`, `Read(./data/*.db*)`, `Read(./data/*.sqlite*)` (the database is
+  `data/database.sqlite`) and the read-only shell commands Claude Code would otherwise
+  run unprompted (`cat`, `head`, `tail`, `grep`, `find`, `diff`, `sed`, `git`, `echo`).
+  Deny rules win over every allow, including the default no-approval reads inside the
+  working directory. The rule forms are the gitignore-style `Read(...)` patterns from
+  the Claude Code permissions documentation (`./path` relative to the working
+  directory, `**/name` at any depth); Claude Code applies Read denies to Grep and Glob
+  only on a best-effort basis, which is why those two tools are denied outright.
 - **Blocked origins (a soft layer).** The generated MCP config blocks the app's origins
   in the Playwright browser. Playwright MCP itself says `--blocked-origins` is not a
   security boundary and does not cover redirects, and a URL you did not list (another
@@ -88,9 +108,18 @@ Isolation (three layers; know which one is the real guard):
   sending; it does nothing about the main key in the bundle, which is why the prep lock
   exists.
 
-For the strongest isolation, run the job under a **dedicated OS user** whose Claude Code
-login, settings and files hold nothing else (no other MCP servers, no repo write access
-beyond `data/weekly-prep/`), and keep `API_KEY` set on the server.
+For the strongest isolation, run the job under a **dedicated OS user** that cannot read
+the repo's `.env` (or the database) at all and whose Claude Code login, settings and
+files hold nothing else (no other MCP servers, no repo write access beyond
+`data/weekly-prep/`); give that user only `LEAD_AUDIT_API_URL` and `LEAD_AUDIT_API_KEY`.
+Keep `API_KEY` set on the server.
+
+If the lock is stuck (the launcher was killed and its token is gone): wait for it to
+expire (the banner shows when; at most `OUTREACH_PREP_LOCK_HOURS`); or, if you still have
+the token from that run, `python deploy/prep_launcher.py lock off --token <token>`; or, as
+a last resort, clear it inside the container:
+
+    docker compose exec web python -c "from storage import db; db.set_setting('outreach_prep_lock_until', ''); db.set_setting('outreach_prep_lock_token_sha256', '')"
 
 Run once by hand (check it before scheduling it):
 

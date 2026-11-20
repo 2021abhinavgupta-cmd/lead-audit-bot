@@ -4,11 +4,18 @@ Run by deploy/weekly-outreach-prep.ps1 / .sh around the claude run, never by
 the Claude run itself: the run's Bash permission covers only
 deploy/outreach_prep_client.py, which has no prep lock call.
 
-  lock on | off            POST /api/outreach/prep-lock {"on": true|false}
-                           with the prep key (LEAD_AUDIT_API_KEY). While it is
-                           on the app refuses, for ANY key, every route that
-                           sends or changes sending, cap or delivery state
-                           (423 prep_running); it expires on its own.
+  lock on                  POST /api/outreach/prep-lock {"on": true} with the
+                           prep key (LEAD_AUDIT_API_KEY). While it is on the app
+                           refuses, for ANY key, every route that sends or
+                           changes sending, cap or delivery state (423
+                           prep_running); it expires on its own. Prints the one
+                           time token on its own line, PREP_LOCK_TOKEN=<token>:
+                           the launcher keeps it in a script variable (never in
+                           the environment claude inherits, never on disk or in
+                           the log) and drops that line from the log.
+  lock off --token TOKEN   {"on": false, "token": TOKEN}: clearing a live lock
+                           early needs that token, so the prep key alone (which
+                           the Claude run has in its environment) cannot.
   mcp-config --out FILE [--name NAME]
                            write the effective MCP config for the run from
                            deploy/weekly-outreach-mcp.json: only the Playwright
@@ -119,7 +126,10 @@ def write_mcp_config(out: str, name: str, env=None) -> dict:
     return config
 
 
-def set_lock(on: bool, env=None) -> int:
+TOKEN_PREFIX = "PREP_LOCK_TOKEN="
+
+
+def set_lock(on: bool, env=None, token: str | None = None) -> int:
     env = os.environ if env is None else env
     base = (env.get("LEAD_AUDIT_API_URL") or "").strip().rstrip("/")
     key = env.get("LEAD_AUDIT_API_KEY") or ""
@@ -128,7 +138,9 @@ def set_lock(on: bool, env=None) -> int:
     if not base.startswith(("http://", "https://")):
         _fail("LEAD_AUDIT_API_URL must start with http:// or https://.")
     req = urllib.request.Request(
-        base + "/api/outreach/prep-lock", data=json.dumps({"on": bool(on)}).encode(), method="POST",
+        base + "/api/outreach/prep-lock",
+        data=json.dumps({"on": bool(on)} if on else {"on": False, "token": token or ""}).encode(),
+        method="POST",
         headers={"X-API-Key": key, "Content-Type": "application/json", "Accept": "application/json"})
     try:
         with _OPENER.open(req, timeout=TIMEOUT_SECONDS) as resp:
@@ -138,14 +150,22 @@ def set_lock(on: bool, env=None) -> int:
     except (urllib.error.URLError, OSError) as e:
         print(f"prep lock {'on' if on else 'off'}: could not reach the app ({e})", file=sys.stderr)
         return 1
-    print(f"prep lock {'on' if on else 'off'}: HTTP {status}")
-    print(body)
-    if not 200 <= status < 300:
-        return 1
     try:
-        return 0 if json.loads(body).get("on") is bool(on) else 1
-    except (ValueError, AttributeError):
+        data = json.loads(body)
+    except ValueError:
+        data = None
+    issued = data.pop("token", None) if isinstance(data, dict) else None
+    # The response without the token (it is printed only on its own line below).
+    print(f"prep lock {'on' if on else 'off'}: HTTP {status}")
+    print(json.dumps(data) if data is not None else body[:500])
+    if not 200 <= status < 300 or not isinstance(data, dict) or data.get("on") is not bool(on):
         return 1
+    if on:
+        if not issued:
+            print("prep lock on: the app returned no token", file=sys.stderr)
+            return 1
+        print(TOKEN_PREFIX + issued)
+    return 0
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -153,6 +173,7 @@ def _parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="command", required=True)
     lock = sub.add_parser("lock")
     lock.add_argument("state", choices=("on", "off"))
+    lock.add_argument("--token", default="")
     mcp = sub.add_parser("mcp-config")
     mcp.add_argument("--out", required=True)
     mcp.add_argument("--name", default="playwright")
@@ -162,7 +183,7 @@ def _parser() -> argparse.ArgumentParser:
 def main(argv=None) -> int:
     args = _parser().parse_args(argv)
     if args.command == "lock":
-        return set_lock(args.state == "on")
+        return set_lock(args.state == "on", token=args.token)
     config = write_mcp_config(args.out, args.name)
     server = config["mcpServers"][args.name]
     print(f"MCP config written to {args.out}: {args.name} only, blocked origins "

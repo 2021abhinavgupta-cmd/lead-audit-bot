@@ -1380,3 +1380,36 @@ def test_docker_compose_comment_mentions_the_in_app_followups():
     from pathlib import Path
     text = (Path(__file__).parent / "docker-compose.yml").read_text(encoding="utf-8")
     assert "OUTREACH_FOLLOWUPS_IN_APP" in text and "lease" in text.lower()
+
+
+async def test_in_app_followup_run_shows_as_running(monkeypatch):
+    """The in-app job sets the flag the follow-ups route reports, so the
+    Outreach button shows a run in progress (and a click answers 409)."""
+    import asyncio
+    monkeypatch.setattr(config, "OUTREACH_FOLLOWUPS_IN_APP", True, raising=False)
+    sequence._reset_for_tests()
+    clock = _FakeClock(datetime(2026, 11, 19, 10, 0, tzinfo=sequence.IST))
+    seen = []
+
+    def run():
+        seen.append(sequence._route_running)
+        if len(seen) == 2:
+            raise asyncio.CancelledError
+        return {"skipped": None}
+
+    with pytest.raises(asyncio.CancelledError):
+        await app_module._followup_job(run=run, now=clock.now, sleep=clock.sleep)
+    assert seen == [True, True]
+    assert sequence._route_running is False
+
+    # a run the route already started keeps its flag
+    sequence._route_running = True
+    clock2 = _FakeClock(datetime(2026, 11, 19, 10, 0, tzinfo=sequence.IST))
+
+    def run_once():
+        raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        await app_module._followup_job(run=run_once, now=clock2.now, sleep=clock2.sleep)
+    assert sequence._route_running is True
+    sequence._reset_for_tests()
