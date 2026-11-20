@@ -1,11 +1,11 @@
-import { useState, useRef, useEffect, useMemo } from 'react';
+import { useState, useRef, useEffect, useMemo, useCallback } from 'react';
 import axios from 'axios';
 import { createPdfReport, downloadReportPdf, reportErrorMessage, blobErrorMessage } from './pdfReport';
 import { parseInstagramUsername, normaliseWebsite, defaultCompany } from './fullAudit';
 import ImportView from './ImportView.jsx';
 import SendingBanner from './SendingBanner.jsx';
 import OutreachView from './OutreachView.jsx';
-import { createLead } from './outreachApi';
+import { createLead, unreadReplyCount } from './outreachApi';
 import { errText, errCode, isReviewWarning, stopsTheRun } from './apiErrors';
 import { Search, Zap, Send, Loader2, X, Check, Activity, BarChart, FileText, Home, Clock, DollarSign, LayoutDashboard, Calendar, FileEdit, MapPin, Eye, EyeOff, MessageSquare, MessageCircle, Megaphone, AlertTriangle, RefreshCw, Sprout, Shirt, HelpCircle, Bot, FileSpreadsheet, Layers } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
@@ -152,6 +152,31 @@ if (import.meta.env.VITE_API_KEY) {
 
 function App() {
   const [currentView, setCurrentView] = useState('home');
+  // New reply badge on the Outreach nav button: unread genuine replies, polled once a minute.
+  const [unreadReplies, setUnreadReplies] = useState(0);
+  const [replyToast, setReplyToast] = useState('');
+  const lastUnread = useRef(null);
+  const applyUnread = useCallback((n) => {
+    const count = Number(n) || 0;
+    if (lastUnread.current !== null && count > lastUnread.current) {
+      const fresh = count - lastUnread.current;
+      setReplyToast(`${fresh} new repl${fresh === 1 ? 'y' : 'ies'} in Outreach`);
+    }
+    lastUnread.current = count;
+    setUnreadReplies(count);
+  }, []);
+  useEffect(() => {
+    let alive = true;
+    const poll = () => { unreadReplyCount().then((n) => { if (alive) applyUnread(n); }).catch(() => {}); };
+    poll();
+    const t = setInterval(poll, 60000);
+    return () => { alive = false; clearInterval(t); };
+  }, [applyUnread]);
+  useEffect(() => {
+    if (!replyToast) return undefined;
+    const t = setTimeout(() => setReplyToast(''), 8000);
+    return () => clearTimeout(t);
+  }, [replyToast]);
   const [niche, setNiche] = useState('');
   const [city, setCity] = useState('');
   const [limit, setLimit] = useState(10);
@@ -4398,6 +4423,12 @@ function App() {
             style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '10px 16px', background: currentView === 'outreach' ? 'rgba(255,255,255,0.15)' : 'transparent', border: 'none', borderRadius: '8px', color: currentView === 'outreach' ? '#fff' : '#94a3b8', cursor: 'pointer', fontSize: '15px', fontWeight: currentView === 'outreach' ? 'bold' : 'normal', transition: 'all 0.2s' }}
           >
             <Megaphone size={18} /> Outreach
+            {unreadReplies > 0 && (
+              <span aria-label={`${unreadReplies} unread repl${unreadReplies === 1 ? 'y' : 'ies'}`}
+                style={{ background: '#dc2626', color: '#fff', borderRadius: '999px', fontSize: '11px', fontWeight: 700, padding: '1px 7px', minWidth: '18px', textAlign: 'center' }}>
+                {unreadReplies > 99 ? '99+' : unreadReplies}
+              </span>
+            )}
           </button>
           <button
             onClick={() => setCurrentView('import')}
@@ -4460,7 +4491,13 @@ function App() {
         {currentView === 'history' && renderHistory()}
         {currentView === 'cost' && renderCost()}
         {currentView === 'import' && <ImportView />}
-        {currentView === 'outreach' && <OutreachView />}
+        {replyToast && (
+          <div role="status" onClick={() => { setReplyToast(''); setCurrentView('outreach'); }}
+            style={{ position: 'fixed', bottom: '24px', right: '24px', zIndex: 1000, background: '#1e293b', color: '#fff', padding: '12px 18px', borderRadius: '10px', boxShadow: '0 6px 24px rgba(0,0,0,0.35)', cursor: 'pointer', fontSize: '14px' }}>
+            {replyToast}. Click to open.
+          </div>
+        )}
+        {currentView === 'outreach' && <OutreachView unreadReplies={unreadReplies} onUnreadChange={applyUnread} />}
       </main>
     </div>
   );

@@ -6,6 +6,7 @@ import {
 } from './outreachApi';
 import { errText } from './apiErrors';
 import OutreachLeadDrawer from './OutreachLeadDrawer.jsx';
+import RepliesPanel, { AnalyticsTable } from './RepliesPanel.jsx';
 import { card, btn, solidBtn, input, errorBox, warnBox, okBox, fmtTime, label, useDialog, onRowKey } from './outreachUi';
 
 // The outreach pipeline (owner brief, D1 to D8): leads added from Social,
@@ -54,7 +55,8 @@ const chipMatches = (chip, lead) => {
   return !chip.statuses || chip.statuses.includes(lead.status);
 };
 
-export default function OutreachView() {
+export default function OutreachView({ unreadReplies = 0, onUnreadChange }) {
+  const [tab, setTab] = useState('leads');
   const [meta, setMeta] = useState(null);
   const [leads, setLeads] = useState([]);
   const [chipKey, setChipKey] = useState('all');
@@ -262,6 +264,18 @@ export default function OutreachView() {
       </div>
 
       {message && <div style={errorBox}>{message}</div>}
+
+      <div role="tablist" aria-label="Outreach sections" style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+        {[['leads', 'Leads'], ['replies', unreadReplies ? `Replies (${unreadReplies} new)` : 'Replies'], ['analytics', 'Analytics']].map(([key, text]) => (
+          <button key={key} type="button" role="tab" aria-selected={tab === key} onClick={() => setTab(key)}
+            style={{ ...btn('#2563eb'), ...(tab === key ? { background: '#2563eb', color: '#fff' } : {}) }}>{text}</button>
+        ))}
+      </div>
+
+      {tab === 'replies' && <RepliesPanel onUnreadChange={onUnreadChange} />}
+      {tab === 'analytics' && <AnalyticsTable />}
+
+      {tab === 'leads' && (<>
 
       <div style={{ ...card, display: 'flex', flexDirection: 'column', gap: 10 }}>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
@@ -485,6 +499,8 @@ export default function OutreachView() {
             )}
         </DialogFrame>
       )}
+
+      </>)}
 
       {openId && (
         <OutreachLeadDrawer key={openId} leadId={openId} meta={meta} onClose={() => setOpenId(null)}

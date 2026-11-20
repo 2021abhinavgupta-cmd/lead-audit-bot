@@ -88,6 +88,16 @@ export const offTargetPreview = () => axios.post(`${BASE}/archive-off-target`, {
 export const archiveOffTarget = (items) => axios.post(`${BASE}/archive-off-target`, { dry_run: false, items })
   .then((r) => r.data);
 
+// Replies inbox (genuine replies only). { replies, total, limit, offset, unread, tags }
+export const listReplies = (params = {}) => axios.get(`${BASE}/replies`, { params }).then((r) => r.data);
+// { reply, suppressed, leads_unsubscribed }; tag '' clears it.
+export const tagReply = (id, tag) => axios.post(`${BASE}/replies/tag`, { id, tag }).then((r) => r.data);
+export const markRepliesSeen = (ids) => axios.post(`${BASE}/replies/seen`, { ids }).then((r) => r.data);
+// The navbar badge: polled once a minute, no more often (it is rate limited).
+export const unreadReplyCount = () => axios.get(`${BASE}/replies/unread-count`).then((r) => r.data.unread || 0);
+// { weeks: [...], open_tracking, positive_tags }, newest week first.
+export const weeklyAnalytics = (weeks = 12) => axios.get(`${BASE}/analytics/weekly`, { params: { weeks } }).then((r) => r.data);
+
 // A refused send, batch or retry as plain sentences: the server's own
 // message (and its list of blockers), then what to do about it.
 const SEND_ERROR_HINT = {
