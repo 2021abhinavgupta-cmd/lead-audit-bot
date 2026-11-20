@@ -22,7 +22,8 @@ import config
 from analyzer import ai_switch, visuals
 from analyzer.ai_audit import AIAuditor
 from analyzer.social_audit import generate_social_outreach
-from import_test_support import client_with_key, csv_text, make_row, seed_lead, use_temp_db
+from import_test_support import (client_with_key, csv_text, make_row, seed_designed_lead, seed_lead,
+                                 use_temp_db)
 from importer import audit_runner
 from scrapers.social.base import SocialProfile
 from storage import import_store
@@ -214,28 +215,78 @@ async def test_vision_gate_stays_closed_when_off(tripwire, monkeypatch, tmp_path
     assert visuals._vision_confirms_visible_defect(b"img", "Text has low contrast") is False
 
     # The import audit's per-shot gate: even a judge that would say yes is
-    # never asked, every shot is dropped with the reason, nothing is "done".
-    use_temp_db(monkeypatch, tmp_path)
-    monkeypatch.setattr(audit_runner, "_check_url", _fake_check)
+    # never asked, and every shot is dropped with the reason (none verified).
     asked = []
 
     def yes_judge(image, description):
         asked.append(description)
         return True
 
-    cap = _capture_returning([_shot(tmp_path, 1), _shot(tmp_path, 2)])
-    res = await audit_runner.audit_one({"id": 1, "domain": "acme.com", "organization": "Acme"},
-                                       capture=cap, judge=yes_judge)
-    assert asked == []
-    assert res["audit_status"] != "done" and res["flaw_shots"] == []
-    assert len(res["dropped_shots"]) == 2
-    assert all("AI is off" in d["reason"] for d in res["dropped_shots"])
-    assert "AI is off" in res["audit_error"]
+    kept, dropped = await audit_runner.verify_shots([_shot(tmp_path, 1), _shot(tmp_path, 2)], yes_judge)
+    assert asked == [] and kept == []
+    assert len(dropped) == 2 and all("AI is off" in d["reason"] for d in dropped)
 
-    # Same with the real default judge.
-    res = await audit_runner.audit_one({"id": 1, "domain": "acme.com", "organization": "Acme"},
-                                       capture=_capture_returning([_shot(tmp_path, 3)]))
-    assert res["flaw_shots"] == []
+    # One lead's audit gives no verdict at all (no text_only / no_flaws that
+    # could replace a real result): it refuses before the capture.
+    monkeypatch.setattr(audit_runner, "_check_url", _fake_check)
+    cap = _capture_returning([_shot(tmp_path, 3)])
+    with pytest.raises(ai_switch.AIDisabled):
+        await audit_runner.audit_one({"id": 1, "domain": "acme.com", "organization": "Acme"},
+                                     capture=cap, judge=yes_judge)
+    assert cap.calls == [] and asked == []
+    assert tripwire == []
+
+
+def _designed_snapshot(lead_id):
+    lead = import_store.get_lead(lead_id)
+    keys = ("status", "audit_status", "audit_error", "flaw_shots", "html_body", "design_json",
+            "subject", "body", "audited_at")
+    return {k: lead.get(k) for k in keys}
+
+
+def test_import_audit_route_refuses_and_keeps_a_designed_lead(tripwire, monkeypatch, tmp_path):
+    use_temp_db(monkeypatch, tmp_path)
+    audit_runner._reset_for_tests()
+    client = client_with_key(monkeypatch)
+    lead_id = seed_designed_lead(tmp_path)
+    batch_id = import_store.get_lead(lead_id)["batch_id"]
+    before = _designed_snapshot(lead_id)
+    assert before["audit_status"] == "done" and before["html_body"] and before["flaw_shots"]
+
+    started = []
+    monkeypatch.setattr(audit_runner, "_run", lambda *a, **k: started.append(a))
+    # Explicitly re-selected, and by the default "next leads" selection.
+    _ai_off_409(client.post(f"/api/import/batches/{batch_id}/audit", json={"lead_ids": [lead_id]}))
+    _ai_off_409(client.post(f"/api/import/batches/{batch_id}/audit", json={}))
+    assert started == []
+    assert _designed_snapshot(lead_id) == before
+    assert audit_runner.progress()["running"] is False
+    assert tripwire == []
+
+
+async def test_import_audit_runner_guard_writes_nothing_when_off(tripwire, monkeypatch, tmp_path):
+    use_temp_db(monkeypatch, tmp_path)
+    audit_runner._reset_for_tests()
+    monkeypatch.setattr(audit_runner, "_check_url", _fake_check)
+    lead_id = seed_designed_lead(tmp_path)
+    before = _designed_snapshot(lead_id)
+    cap = _capture_returning([_shot(tmp_path, 1)])
+
+    # Any other caller of the runner: refused before a lead is queued.
+    with pytest.raises(ai_switch.AIDisabled):
+        audit_runner.start_audit([lead_id], capture=cap, judge=lambda i, d: True)
+    assert _designed_snapshot(lead_id) == before
+    assert audit_runner.progress()["running"] is False
+
+    # AI switched off while a run is queued: the run stops, writes no verdict,
+    # and the lead gets its earlier audit (and draft) back.
+    monkeypatch.setattr(config, "AI_CALLS_ENABLED", True)
+    assert audit_runner.start_audit([lead_id], capture=cap, judge=lambda i, d: True)
+    monkeypatch.setattr(config, "AI_CALLS_ENABLED", False)
+    await audit_runner._task
+    assert cap.calls == []
+    assert _designed_snapshot(lead_id) == before
+    audit_runner._reset_for_tests()
     assert tripwire == []
 
 

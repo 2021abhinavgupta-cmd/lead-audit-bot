@@ -14,7 +14,7 @@ from typing import Annotated, Literal
 from urllib.parse import quote as _urlquote
 from fastapi import FastAPI, HTTPException, BackgroundTasks, Header, Depends, Request, Query, Body, Path
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, StrictInt
 
@@ -151,7 +151,6 @@ async def _ai_disabled_handler(request: Request, exc: AIDisabled):
     """AI_CALLS_ENABLED is off (owner decision D8): any route whose work needs a
     paid AI call answers 409 ai_disabled instead of a 500 or a silent empty
     result. The refusal comes from the provider call helpers (analyzer/ai_switch.py)."""
-    from fastapi.responses import JSONResponse
     return JSONResponse(status_code=409, content={"detail": exc.to_detail()})
 
 
@@ -2977,6 +2976,9 @@ async def import_audit_start(
     # The audit stage runs for hours and costs money (vision calls), so selection is
     # always capped at 200 leads per request. Explicit ids from another batch, or not in
     # an auditable status, are silently dropped; `queued` reports how many were actually handed over.
+    # No shot can be verified without the vision check: refuse (409 ai_disabled)
+    # before anything is queued, so earlier audits and designed drafts are kept.
+    ai_switch.require_ai()
     if not await asyncio.to_thread(import_store.batch_exists, batch_id):
         raise HTTPException(status_code=404, detail="Import batch not found")
     if req.lead_ids is not None:

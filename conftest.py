@@ -1,4 +1,6 @@
 """Shared test setup."""
+import sys
+
 import pytest
 
 import config
@@ -14,9 +16,29 @@ def _ai_switch_for_tests(request, monkeypatch):
     # off again to test the off state. Tests marked live_ai make real, paid
     # provider calls: they follow the machine's real switch and are skipped
     # (with this reason) while it is off, never run as if AI were allowed.
-    if request.node.get_closest_marker("live_ai") and not _REAL_AI_CALLS_ENABLED:
+    live = request.node.get_closest_marker("live_ai")
+    if live and not _REAL_AI_CALLS_ENABLED:
         pytest.skip("live AI test: AI_CALLS_ENABLED is off; set AI_CALLS_ENABLED=true to run it")
     monkeypatch.setattr(config, "AI_CALLS_ENABLED", True, raising=False)
+    if live:
+        return  # the machine's real keys and clients, for the real calls
+    # Everyone else: no real key reaches a provider. Tests that need a key (a
+    # fake one, with a mocked SDK) set it themselves.
+    for name in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY"):
+        monkeypatch.setattr(config, name, None, raising=False)
+    # Long lived objects built at import may already hold a client made from
+    # the real key: drop those too (only for modules a test has imported).
+    for module_name in ("app", "main"):
+        module = sys.modules.get(module_name)
+        if module is None:
+            continue
+        auditor = getattr(module, "auditor", None)
+        for attr in ("_anthropic_client", "_openai_client", "_openrouter_client"):
+            if auditor is not None and hasattr(auditor, attr):
+                monkeypatch.setattr(auditor, attr, None)
+        finder = getattr(module, "decision_maker", None)
+        if finder is not None and hasattr(finder, "_anthropic_client"):
+            monkeypatch.setattr(finder, "_anthropic_client", None)
 
 
 @pytest.fixture(autouse=True)
