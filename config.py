@@ -162,6 +162,14 @@ def _env_int(name: str, default: int | None) -> int | None:
         return default
 
 
+def _env_float(name: str, default: float) -> float:
+    raw = (os.getenv(name) or "").strip()
+    try:
+        return float(raw) if raw else default
+    except ValueError:
+        return default
+
+
 WEEKLY_SEND_CAP = _env_int("WEEKLY_SEND_CAP", 30)
 WEEKLY_SEND_WARN = _env_int("WEEKLY_SEND_WARN", None)   # None -> derived from the cap
 
@@ -431,10 +439,17 @@ VERIFY_EMAIL_SMTP = os.getenv("VERIFY_EMAIL_SMTP", "false").strip().lower() in (
 # wide open — set this before deploying anywhere reachable from the internet.
 API_KEY = os.getenv("API_KEY")
 # A second, narrow key for the weekly headless outreach prep job (deploy/README.md).
-# It is accepted only on the seven read/audit/queue routes in app.py
+# It is accepted only on the seven read/audit/queue routes and the prep lock route in app.py
 # PREP_KEY_ROUTES and answers 403 everywhere else, so it can never send.
 # Empty (the default) disables it.
 OUTREACH_PREP_API_KEY = (os.getenv("OUTREACH_PREP_API_KEY") or "").strip()
+
+# The prep lock (emailer/prep_lock.py): the weekly prep launcher turns it on
+# with the prep key before starting claude and off after; while it is on no
+# key can send or change sending, cap or delivery state (423 prep_running).
+# It expires on its own after this many hours (default 10, kept 0.25 to 24),
+# so a crashed launcher cannot lock the owner out for long.
+OUTREACH_PREP_LOCK_HOURS = _env_float("OUTREACH_PREP_LOCK_HOURS", 10.0)
 
 # === CORS ===
 # Comma-separated list of allowed origins, e.g. "https://myapp.up.railway.app".

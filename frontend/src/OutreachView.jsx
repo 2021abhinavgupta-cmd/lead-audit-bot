@@ -148,7 +148,9 @@ export default function OutreachView({ unreadReplies = 0, onUnreadChange }) {
   const reserve = sending?.followup_reserve ?? 0;
   const sendsLeft = sending?.day1_remaining ?? Math.min(weekly?.remaining ?? Infinity, daily?.remaining ?? Infinity);
   const withinCap = batchLeads.length <= sendsLeft;
-  const canSendBatch = !!geography && geography !== 'other' && allQueued && withinCap && !batchRunning && !starting;
+  // The weekly prep job's lock: the server refuses sends until it ends (423 prep_running).
+  const prepLocked = !!sending?.prep_lock?.on;
+  const canSendBatch = !!geography && geography !== 'other' && allQueued && withinCap && !batchRunning && !starting && !prepLocked;
   const queuedInGeography = leads.filter((l) => l.status === 'queued' && !l.archived_at && l.geography === geography);
   const selectable = (l) => !!geography && l.status === 'queued' && !l.archived_at && l.geography === geography;
 
@@ -319,6 +321,7 @@ export default function OutreachView({ unreadReplies = 0, onUnreadChange }) {
           {geography && geography !== 'other' && !batchLeads.length && 'Tick the queued leads to send (only queued leads of this geography can be ticked).'}
           {batchLeads.length > 0 && !withinCap && ` Only ${sendsLeft} day 1 sends are left (the weekly cap and the daily limit both count${reserve > 0 ? ', after the follow-ups held back' : ''}).`}
           {sending?.paused && ' Sending is paused (red banner at the top): a batch is refused until it is resumed.'}
+          {prepLocked && ` Weekly prep running, sending controls locked until ${sending.prep_lock.until_hhmm_ist || 'it ends'} IST.`}
         </div>
         {batchMessage && <div style={errorBox}>{batchMessage}</div>}
         {progress && (progress.running || progress.batch_id) && (
@@ -416,10 +419,10 @@ export default function OutreachView({ unreadReplies = 0, onUnreadChange }) {
           <b style={{ fontSize: 14 }}><Clock size={15} style={{ verticalAlign: 'middle', marginRight: 6 }} />Follow-ups due</b>
           <span style={{ fontSize: 12, color: '#64748b' }}>
             Day 4 from 10:00 India time, weekdays 09:00 to 19:00, until the end of day 5; after that the lead goes Inactive.
-            The scheduler sends them on its own; this button sends the due ones now.
+            The app sends them on its own at 10:30 and 15:30 India time on weekdays; this button sends the due ones now.
           </span>
           <button type="button" style={{ ...btn('#7c3aed', fuBusy || fuRunning || fu.running), marginLeft: 'auto' }}
-            disabled={fuBusy || fuRunning || fu.running} onClick={runDueFollowups}>
+            disabled={fuBusy || fuRunning || fu.running || prepLocked} onClick={runDueFollowups}>
             {(fuBusy || fuRunning) ? <Loader2 size={13} className="spin" /> : <Send size={13} />} Send due follow-ups now
           </button>
         </div>

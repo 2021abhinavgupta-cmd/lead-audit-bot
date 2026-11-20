@@ -2,7 +2,7 @@
   "mcpServers": {
     "playwright": {
       "command": "npx",
-      "args": ["@playwright/mcp@latest", "--output-dir", "data/weekly-prep/work"]
+      "args": ["@playwright/mcp@latest", "--isolated", "--output-dir", "data/weekly-prep/work"]
     }
   }
 }

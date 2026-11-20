@@ -82,6 +82,9 @@ export default function SendingBanner() {
   // than imply sending is running.
   const paused = status ? status.paused : true;
   const blockers = status?.unpause_blockers || [];
+  // The weekly prep job's lock (emailer/prep_lock.py): the server refuses
+  // resume, the cap and every send (423 prep_running) until it ends.
+  const prepLocked = !!status?.prep_lock?.on;
 
   if (paused) {
     return (
@@ -101,7 +104,8 @@ export default function SendingBanner() {
             )}
             {error && <div style={{ marginTop: 6, fontWeight: 600 }}>{error}</div>}
             {connectionLine}
-            <WeeklyCounter weekly={status?.weekly} onSaved={setStatus} />
+            <PrepLockNote status={status} />
+            <WeeklyCounter weekly={status?.weekly} onSaved={setStatus} locked={prepLocked} />
             <AiOffNote status={status} />
           </div>
         </div>
@@ -112,7 +116,7 @@ export default function SendingBanner() {
           />
           <BannerButton
             label="Resume sending" icon={Play} busy={busy} onClick={() => setPaused(false)}
-            disabled={busy || !status || blockers.length > 0}
+            disabled={busy || !status || blockers.length > 0 || prepLocked}
           />
           <BannerButton label="Pause now" icon={Pause} busy={busy} onClick={() => setPaused(true)} disabled={busy} />
         </div>
@@ -131,13 +135,27 @@ export default function SendingBanner() {
         Sending is on, from <strong>{status.outreach?.from_email || 'the configured sender'}</strong>.
         {error && <span style={{ marginLeft: 8, color: '#b91c1c' }}>{error}</span>}
         {connectionLine}
-        <WeeklyCounter weekly={status?.weekly} onSaved={setStatus} />
+        <PrepLockNote status={status} />
+        <WeeklyCounter weekly={status?.weekly} onSaved={setStatus} locked={prepLocked} />
         <AiOffNote status={status} />
       </div>
       <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
         <BannerButton label="Test connection" icon={PlugZap} busy={testing} onClick={testConnection} disabled={testing} onLight />
         <BannerButton label="Pause now" icon={Pause} busy={busy} onClick={() => setPaused(true)} disabled={busy} onLight />
       </div>
+    </div>
+  );
+}
+
+// While the weekly prep job runs, the server locks sending controls (pausing
+// still works) until the lock is cleared or expires.
+function PrepLockNote({ status }) {
+  const lock = status?.prep_lock;
+  if (!lock?.on) return null;
+  return (
+    <div style={{ marginTop: 6, fontSize: 13, fontWeight: 600 }}>
+      Weekly prep running, sending controls locked until {lock.until_hhmm_ist || 'it ends'} IST.
+      <span style={{ fontWeight: 400 }}> Pausing still works.</span>
     </div>
   );
 }
@@ -166,7 +184,7 @@ const DELIVERABILITY_NOTE = 'A new domain should start slow: about 5 to 10 a day
 
 // "N of CAP sent this week" (Monday 00:00 IST reset), amber from the warning
 // threshold, and the owner's control to change the cap.
-function WeeklyCounter({ weekly, onSaved }) {
+function WeeklyCounter({ weekly, onSaved, locked = false }) {
   const [editing, setEditing] = useState(false);
   const [value, setValue] = useState('');
   const [saving, setSaving] = useState(false);
@@ -213,7 +231,7 @@ function WeeklyCounter({ weekly, onSaved }) {
       </span>
       {weekly.blocked && <span>Weekly cap reached; resets Monday 00:00 India time.</span>}
       {!weekly.blocked && weekly.warning && <span>Close to the weekly cap.</span>}
-      {!editing && (
+      {!editing && !locked && (
         <button type="button" onClick={startEdit} style={linkButton}>Change cap</button>
       )}
       {editing && (

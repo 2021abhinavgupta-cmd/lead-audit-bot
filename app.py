@@ -17,7 +17,7 @@ from fastapi import FastAPI, HTTPException, BackgroundTasks, Header, Depends, Re
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, StrictInt
+from pydantic import BaseModel, Field, StrictBool, StrictInt
 
 import config
 from scrapers.google_maps import GoogleMapsScraper
@@ -31,6 +31,7 @@ from analyzer.ai_audit import AIAuditor
 from analyzer.ai_switch import AIDisabled
 from emailer import get_sender
 from emailer import send_guard
+from emailer import prep_lock
 from emailer.tracking import TRANSPARENT_GIF, hash_ip, looks_automated
 from enrichment.decision_maker import DecisionMaker
 from analyzer.visuals import (
@@ -317,8 +318,14 @@ def _prep_key_misconfigured() -> bool:
 
 
 # The weekly prep job's key (config.OUTREACH_PREP_API_KEY) may call only these
-# method and path pairs. Anything else is 403, so a leaked or prompt-injected
-# run still cannot send, change the cap or pause state, or reach other routes.
+# method and path pairs. Anything else is 403, so a run that misuses the prep
+# key still cannot send, change the cap or pause state, or reach other routes.
+# This limits the prep key only. The job's browser can still load the app
+# itself (the SPA at / carries the main key in its bundle, VITE_API_KEY), and
+# blocking the app's origins in the browser MCP is a soft layer. The server
+# side guard against that is the prep lock (emailer/prep_lock.py,
+# refuse_while_prep_locked below): the launcher turns it on through the 8th
+# route here, and while it is on no key can send or change sending state.
 PREP_KEY_ROUTES = (
     ("GET", re.compile(r"^/api/outreach/meta$")),
     ("GET", re.compile(r"^/api/sending/status$")),
@@ -327,6 +334,9 @@ PREP_KEY_ROUTES = (
     ("PUT", re.compile(r"^/api/outreach/leads/[0-9]+/audit$")),
     ("POST", re.compile(r"^/api/outreach/leads/[0-9]+/audit/screenshots$")),
     ("POST", re.compile(r"^/api/outreach/leads/[0-9]+/queue$")),
+    # Set or clear the prep lock: the launcher scripts only (deploy/prep_launcher.py),
+    # never the Claude run's client (deploy/outreach_prep_client.py has no such call).
+    ("POST", re.compile(r"^/api/outreach/prep-lock$")),
 )
 
 
@@ -351,6 +361,30 @@ async def require_api_key(request: Request, x_api_key: str | None = Header(defau
         return
     if x_api_key != config.API_KEY:
         raise HTTPException(status_code=401, detail="Missing or invalid X-API-Key header")
+
+
+def _is_prep_key(x_api_key: str | None) -> bool:
+    """True only for the configured prep key, and only when it differs from
+    the main key (otherwise the two cannot be told apart)."""
+    prep = config.OUTREACH_PREP_API_KEY
+    return bool(prep and prep != config.API_KEY and x_api_key
+                and hmac.compare_digest(x_api_key.encode(), prep.encode()))
+
+
+def _refuse_if_prep_locked() -> None:
+    """423 prep_running while the weekly prep job's lock is on
+    (emailer/prep_lock.py), for any key. The one check every route that sends,
+    starts sending or changes sending, cap or delivery state runs: through
+    the refuse_while_prep_locked dependency, or called in the route where only
+    part of it is locked (resume, the confirmed off target archive)."""
+    if prep_lock.is_on():
+        raise HTTPException(status_code=423, detail=prep_lock.refusal_detail())
+
+
+async def refuse_while_prep_locked() -> None:
+    """Dependency form of _refuse_if_prep_locked (declare it after the auth
+    dependency, so a bad key still gets 401 first)."""
+    await asyncio.to_thread(_refuse_if_prep_locked)
 
 
 # In-memory sliding-window rate limiter, keyed by API key (or "anonymous" if
@@ -1731,6 +1765,7 @@ async def send_email(
     req: SendRequest,
     background_tasks: BackgroundTasks,
     _auth: None = Depends(require_api_key),
+    _prep: None = Depends(refuse_while_prep_locked),
     _rl: None = Depends(rate_limit(10, 60)),
 ):
     try:
@@ -2262,6 +2297,7 @@ class SendFollowupRequest(BaseModel):
 async def send_followup_route(
     req: SendFollowupRequest,
     _auth: None = Depends(require_api_key),
+    _prep: None = Depends(refuse_while_prep_locked),
     _rl: None = Depends(rate_limit(10, 60)),
 ):
     """
@@ -2344,7 +2380,8 @@ def _sending_status(live_from) -> dict:
     every tab can say "AI is off" without another request, and the day 1
     room left after the follow-up reserve."""
     return {**send_guard.status(live_from), "ai_enabled": ai_switch.ai_enabled(),
-            "prep_key_misconfigured": _prep_key_misconfigured(), **_day1_capacity()}
+            "prep_key_misconfigured": _prep_key_misconfigured(), **_day1_capacity(),
+            "prep_lock": prep_lock.state()}
 
 
 @app.get("/api/sending/status")
@@ -2365,13 +2402,39 @@ async def sending_pause(
 ):
     """Pause (always allowed) or resume (409 outreach_not_ready with the
     problems while the outreach sender is not set up, or while this process
-    still sends as another address and needs a restart). Returns the new status."""
+    still sends as another address and needs a restart). Returns the new status.
+    Resuming is refused (423 prep_running) while the weekly prep lock is on."""
+    if not req.paused:
+        await asyncio.to_thread(_refuse_if_prep_locked)
     live_from = _sender_address(ses)
     try:
         await asyncio.to_thread(send_guard.set_paused, req.paused, live_from=live_from)
     except send_guard.SendRefused as e:
         raise HTTPException(status_code=409, detail=e.to_detail())
     return await asyncio.to_thread(_sending_status, live_from)
+
+
+class PrepLockIn(BaseModel):
+    on: StrictBool
+
+
+@app.post("/api/outreach/prep-lock")
+async def set_prep_lock(
+    req: PrepLockIn,
+    x_api_key: str | None = Header(default=None),
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(rate_limit(10, 60)),
+):
+    """Turn the weekly prep lock on (expires after OUTREACH_PREP_LOCK_HOURS)
+    or off. The prep key only, used by the launcher scripts around the claude
+    run (deploy/prep_launcher.py); any other key gets 403 prep_key_only, so
+    the main key in the frontend bundle can neither set nor clear it.
+    Returns the lock state."""
+    if not _is_prep_key(x_api_key):
+        raise HTTPException(status_code=403, detail={
+            "message": "Only the weekly prep launcher (the prep key) can set or clear the prep lock.",
+            "code": "prep_key_only"})
+    return await asyncio.to_thread(prep_lock.set_lock, req.on)
 
 
 class WeeklyCapIn(BaseModel):
@@ -2383,6 +2446,7 @@ class WeeklyCapIn(BaseModel):
 async def sending_weekly_cap(
     req: WeeklyCapIn,
     _auth: None = Depends(require_api_key),
+    _prep: None = Depends(refuse_while_prep_locked),
     _rl: None = Depends(rate_limit(10, 60)),
 ):
     """Set the owner's weekly send cap (1 to 500; 422 outside). Takes effect
@@ -2559,6 +2623,7 @@ async def social_drafts_delete(
 async def social_send(
     req: SocialSendIn,
     _auth: None = Depends(require_api_key),
+    _prep: None = Depends(refuse_while_prep_locked),
     _rl: None = Depends(rate_limit(10, 60)),
 ):
     """Real send for a social EMAIL draft only. Thin wrapper over the
@@ -3798,9 +3863,12 @@ async def archive_off_target(
 ):
     """dry_run true: the import and outreach leads that look off target (with
     the matched words); nothing is archived. dry_run false: archive exactly
-    the confirmed items ({kind, id, reason}). Nothing is ever deleted (D3)."""
+    the confirmed items ({kind, id, reason}). Nothing is ever deleted (D3).
+    The confirmed archive is refused (423 prep_running) while the weekly prep
+    lock is on; the preview is not."""
     if req.dry_run:
         return await _outreach_call(outreach_service.off_target_preview)
+    await asyncio.to_thread(_refuse_if_prep_locked)
     return await _outreach_call(outreach_service.archive_many, req.items)
 
 
@@ -3828,6 +3896,7 @@ class OutreachRetryIn(BaseModel):
 async def start_outreach_batch(
     req: OutreachBatchIn,
     _auth: None = Depends(require_api_key),
+    _prep: None = Depends(refuse_while_prep_locked),
     _rl: None = Depends(OUTREACH_BATCH_RATE_LIMIT),
 ):
     """Start sending day 1 to these queued leads (one geography only)."""
@@ -3864,6 +3933,7 @@ async def retry_outreach_lead(
     req: OutreachRetryIn,
     lead_id: int = Path(ge=1),
     _auth: None = Depends(require_api_key),
+    _prep: None = Depends(refuse_while_prep_locked),
     _rl: None = Depends(OUTREACH_RETRY_RATE_LIMIT),
 ):
     """Owner triggered retry of a failed lead: every queue check runs again and
@@ -3891,6 +3961,7 @@ async def resolve_outreach_delivery(
     req: OutreachResolveDeliveryIn,
     lead_id: int = Path(ge=1),
     _auth: None = Depends(require_api_key),
+    _prep: None = Depends(refuse_while_prep_locked),
     _rl: None = Depends(OUTREACH_RESOLVE_RATE_LIMIT),
 ):
     """The owner's verdict on a Check delivery lead after looking at History
@@ -3934,6 +4005,7 @@ async def _run_followups_in_background() -> None:
 @app.post("/api/outreach/followups/run", status_code=202)
 async def run_outreach_followups(
     _auth: None = Depends(require_api_key),
+    _prep: None = Depends(refuse_while_prep_locked),
     _rl: None = Depends(OUTREACH_FOLLOWUPS_RUN_RATE_LIMIT),
 ):
     """Send the due follow-ups now, in the background (GET .../last-run for
@@ -4005,6 +4077,7 @@ async def list_outreach_replies(
 async def tag_outreach_reply(
     req: ReplyTagRequest,
     _auth: None = Depends(require_api_key),
+    _prep: None = Depends(refuse_while_prep_locked),
     _rl: None = Depends(OUTREACH_REPLIES_RATE_LIMIT),
 ):
     """Set or clear ("") the owner's tag. Unsubscribe also suppresses the

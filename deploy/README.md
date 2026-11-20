@@ -26,23 +26,32 @@ Prerequisites on the laptop:
 
 1. Claude Code installed and logged in (`claude login`, your subscription; no paid API
    key is used and the app's AI switch can stay off).
-2. A browser MCP available to Claude Code, Playwright by default
-   (`claude mcp add playwright -- npx @playwright/mcp@latest`). If yours is named
-   differently, set `WEEKLY_PREP_BROWSER_MCP` to its server name.
+2. Node.js (`npx`) for the Playwright MCP. The scripts do not use your own MCP
+   setup: every run starts `claude` with `--strict-mcp-config --mcp-config <file>`,
+   where the file is generated at launch into `data/weekly-prep/work/mcp-config.json`
+   from `deploy/weekly-outreach-mcp.json` by `deploy/prep_launcher.py mcp-config`. It
+   lists only the Playwright MCP (`npx @playwright/mcp@latest --isolated`), with
+   `--output-dir data/weekly-prep/work` (absolute path) and `--blocked-origins` set to
+   the app's own origins: `http://localhost:8000`, `http://127.0.0.1:8000`, the origin
+   of `LEAD_AUDIT_API_URL`, plus any in `WEEKLY_PREP_BLOCKED_ORIGINS` (semicolon
+   separated; add the public Tailscale Funnel URL here). `WEEKLY_PREP_BROWSER_MCP`
+   only renames that server (default `playwright`).
 3. Python 3 on PATH (`python`; `python3` on Linux/Mac). The run talks to the app only
    through `deploy/outreach_prep_client.py` (standard library only), never curl.
 4. A narrow API key for the job. Add `OUTREACH_PREP_API_KEY=<a new long random value>`
-   to the app's `.env` and restart the app. That key is accepted on seven routes only
+   to the app's `.env` and restart the app. That key is accepted on eight routes only
    (read meta, sending status and leads, read or save an audit, upload a screenshot,
-   queue a lead) and every other route, including all sending routes, answers 403
-   `prep_key_forbidden`. Leave it empty to disable it.
+   queue a lead, and the prep lock below) and every other route, including all sending
+   routes, answers 403 `prep_key_forbidden`. The Claude run's client
+   (`deploy/outreach_prep_client.py`) can make only the first seven calls; only the
+   launcher scripts set the prep lock. Leave it empty to disable it.
    The two keys must differ: if `OUTREACH_PREP_API_KEY` equals `API_KEY` the app prints a
    startup warning and `GET /api/sending/status` reports `prep_key_misconfigured: true`.
    `API_KEY` must also be set on the server for this job: with no main key the whole
    `/api` is open to any local page the browser visits, and the prep key limits nothing.
-5. The browser must save screenshots inside `data/weekly-prep/work/` (for Playwright MCP
-   add `--output-dir data/weekly-prep/work`), or set `WEEKLY_PREP_SHOTS_DIR` to the
-   browser's output folder. The API client reads only files under `data/weekly-prep/`
+5. The browser saves screenshots inside `data/weekly-prep/work/` (the generated MCP
+   config sets `--output-dir`), or set `WEEKLY_PREP_SHOTS_DIR` to the browser's output
+   folder. The API client reads only files under `data/weekly-prep/`
    (and that folder) and refuses anything else.
 6. User environment variables (Windows: `setx LEAD_AUDIT_API_URL "http://localhost:8000"`
    and `setx LEAD_AUDIT_API_KEY "<the OUTREACH_PREP_API_KEY value>"`, then open a new
@@ -51,11 +60,36 @@ Prerequisites on the laptop:
    weekly cap remaining) and `WEEKLY_PREP_MAX_TURNS` (default 400, passed as
    `--max-turns`; the run writes its summary early when it runs low).
 
-Isolation: the headless run also loads your own Claude Code settings and every other MCP
-server you have configured. For the strongest lock, run the job under a dedicated OS
-user whose Claude Code has only the browser MCP, or add `--strict-mcp-config --mcp-config
-<file>` to the `claude` line in the scripts, with a file that lists only the browser server
-(`deploy/weekly-outreach-mcp.json` is an example; the scripts do not use it by default).
+Isolation (three layers; know which one is the real guard):
+
+- **The prep lock (server side, the guard that holds).** The run's browser can load any
+  page, including the app itself: `app.py` serves the frontend at `/` and the main
+  `API_KEY` is inlined into that bundle (`VITE_API_KEY`), so a page loaded from the app
+  could call any route with the main key. So the launcher script (never the Claude run)
+  calls `POST /api/outreach/prep-lock {"on": true}` with the prep key
+  (`deploy/prep_launcher.py lock on`) before starting `claude`, and `{"on": false}`
+  after it exits, also when it fails (PowerShell `finally`, sh `trap` on EXIT, INT,
+  TERM, HUP). If the lock cannot be turned on, the run does not start. While the lock is
+  on, every route that sends, starts sending or changes sending, cap or delivery state
+  answers 423 `prep_running` for any key: resume (pausing still works), the weekly cap,
+  day 1 batches, the follow-up run, retry, resolve delivery, reply tags, the confirmed
+  off target archive, `/api/send` (including import sends), `/api/send-followup` and
+  `/api/social/send`. Only the prep key can set or clear it (the main key gets 403
+  `prep_key_only`), and it expires on its own after `OUTREACH_PREP_LOCK_HOURS` (default
+  10), so a launcher that crashed cannot lock you out for long. The banner shows
+  "Weekly prep running, sending controls locked until HH:MM IST". The app's own timed
+  follow-up job keeps running, so day 4 follow-ups due during the run are not lost.
+- **Blocked origins (a soft layer).** The generated MCP config blocks the app's origins
+  in the Playwright browser. Playwright MCP itself says `--blocked-origins` is not a
+  security boundary and does not cover redirects, and a URL you did not list (another
+  host name for the app) is not blocked. It lowers the chance; it does not guarantee.
+- **The prep key's route table (limits the key only).** It stops the job's own key from
+  sending; it does nothing about the main key in the bundle, which is why the prep lock
+  exists.
+
+For the strongest isolation, run the job under a **dedicated OS user** whose Claude Code
+login, settings and files hold nothing else (no other MCP servers, no repo write access
+beyond `data/weekly-prep/`), and keep `API_KEY` set on the server.
 
 Run once by hand (check it before scheduling it):
 
@@ -78,7 +112,8 @@ Where things land:
   line observation, skipped leads and why, the Needs Research list, anything uncertain).
 - Log of the run: `data/logs/weekly-outreach-<YYYY-MM-DD>.log`.
 - The audited leads are in the Outreach tab, queued and ready for your review. The job
-  never sends, never changes the cap or the pause switch, and never logs in to Instagram.
+  never sends, never changes the cap or the pause switch, and never logs in to Instagram;
+  while it runs the prep lock makes the server refuse those changes from any key.
 
 The run uses `claude -p` with `--model opus` and a restricted `--allowedTools` list
 (the browser MCP, Read of `docs/`, the prompt file and `data/weekly-prep/`, Write and Edit

@@ -115,9 +115,11 @@ Never call any endpoint that sends email or changes delivery, sending or cap sta
 - POST /api/check-replies (reads the mailbox)
 - the AI routes POST /api/generate-followup, POST /api/social/drafts, POST /api/social/audit and POST /api/audit
 - any route under /api/import/ (the older import flow, including its draft, approve and audit routes)
+- POST /api/outreach/prep-lock (the launcher's lock while this run works; the server refuses sending and cap changes until it ends)
 
 Also never:
 
 - log in to Instagram, or use any logged in or private view; public pages only
+- open the lead audit app itself in the browser (localhost, 127.0.0.1, the LEAD_AUDIT_API_URL host or its public address); the client is the only way to talk to it
 - use any paid AI API or any AI route of the app (the app's AI switch is off; you are the audit)
 - use curl, a shell script or any tool other than the ones you were given, change files outside `data/weekly-prep/`, or touch the database directly

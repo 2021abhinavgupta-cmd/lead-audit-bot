@@ -187,3 +187,111 @@ def test_readme_documents_hardening():
     for needle in ("prep_key_misconfigured", "API_KEY` must also be set", "--output-dir",
                    "WEEKLY_PREP_SHOTS_DIR", "--strict-mcp-config"):
         assert needle in README, needle
+
+
+# ---- final review item 1: prep lock around the run, strict MCP config, honest docs
+
+def _launcher():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("prep_launcher", ROOT / "deploy" / "prep_launcher.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_scripts_lock_around_claude_and_always_unlock():
+    for text, on_call, run_call, off_call in ((PS1, "$launcher lock on", "& claude -p", "$launcher lock off"),
+                                              (SH, '"$LAUNCHER" lock on', "\nclaude -p", '"$LAUNCHER" lock off')):
+        assert "prep_launcher.py" in text
+        on, run, off = text.index(on_call), text.index(run_call), text.index(off_call)
+        assert on < run, "the lock must be on before claude starts"
+        assert text.count(on_call) == 1
+        assert "--strict-mcp-config" in text and "--mcp-config" in text
+        assert "mcp-config --out" in text
+    # PowerShell: released in a finally block after the claude call
+    assert PS1.index("try {") < PS1.index("& claude -p") < PS1.index("finally {") < PS1.rindex("lock off")
+    # sh: released by an EXIT trap set before the lock is taken
+    assert SH.index("trap release_lock EXIT") < SH.index("lock on >>")
+    assert "INT TERM" in SH
+    # if the lock cannot be turned on, claude never starts
+    assert "did not turn the prep lock on; the run did not start" in PS1
+    assert "did not turn the prep lock on; the run did not start" in SH
+
+
+def test_the_claude_run_cannot_run_the_launcher():
+    allowed_ps1 = PS1[PS1.index("$allowed = @("):PS1.index(")", PS1.index("$allowed = @("))]
+    assert "prep_launcher" not in allowed_ps1 and "launcher" not in allowed_ps1
+    line = next(l for l in SH.splitlines() if l.startswith("claude -p"))
+    assert "prep_launcher" not in line and "LAUNCHER" not in line
+    assert "prep-lock" not in PROMPT.split("## Never", 1)[0]
+
+
+def test_launcher_mcp_config_blocks_the_app_origins(tmp_path):
+    import json
+    launcher = _launcher()
+    env = {"LEAD_AUDIT_API_URL": "http://192.168.1.5:8000/", "WEEKLY_PREP_BLOCKED_ORIGINS":
+           "https://vidit.example.ts.net; http://localhost:8000"}
+    origins = launcher.blocked_origins(env)
+    assert origins == ["http://localhost:8000", "http://127.0.0.1:8000", "http://192.168.1.5:8000",
+                       "https://vidit.example.ts.net"]
+    template = json.loads((ROOT / "deploy" / "weekly-outreach-mcp.json").read_text(encoding="utf-8"))
+    assert list(template["mcpServers"]) == ["playwright"]
+    cfg = launcher.build_mcp_config(template, "playwright", origins, str(tmp_path / "work"))
+    assert list(cfg["mcpServers"]) == ["playwright"]
+    args = cfg["mcpServers"]["playwright"]["args"]
+    assert args[0].startswith("@playwright/mcp")
+    assert args.count("--output-dir") == 1 and args[args.index("--output-dir") + 1] == str(tmp_path / "work")
+    assert args[args.index("--blocked-origins") + 1] == ";".join(origins)
+    out = tmp_path / "mcp.json"
+    monkey_env = {"LEAD_AUDIT_API_URL": "http://localhost:8000"}
+    written = launcher.write_mcp_config(str(out), "browser", monkey_env)
+    assert json.loads(out.read_text(encoding="utf-8")) == written and list(written["mcpServers"]) == ["browser"]
+    assert launcher.WORK_DIR.endswith(str(Path("data") / "weekly-prep" / "work"))
+
+
+def test_launcher_lock_call(monkeypatch):
+    import io
+    import json
+    launcher = _launcher()
+    sent = {}
+
+    class _Resp(io.BytesIO):
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def fake_open(req, timeout=None):
+        sent.update(url=req.full_url, method=req.get_method(), body=json.loads(req.data),
+                    key=req.get_header("X-api-key"))
+        return _Resp(json.dumps({"on": sent["body"]["on"]}).encode())
+
+    monkeypatch.setattr(launcher._OPENER, "open", fake_open)
+    env = {"LEAD_AUDIT_API_URL": "http://localhost:8000/", "LEAD_AUDIT_API_KEY": "prep-key"}
+    assert launcher.set_lock(True, env) == 0
+    assert sent == {"url": "http://localhost:8000/api/outreach/prep-lock", "method": "POST",
+                    "body": {"on": True}, "key": "prep-key"}
+    assert launcher.set_lock(False, env) == 0 and sent["body"] == {"on": False}
+
+    def refused(req, timeout=None):
+        import urllib.error
+        raise urllib.error.HTTPError(req.full_url, 403, "no", {}, io.BytesIO(b'{"detail": {}}'))
+
+    monkeypatch.setattr(launcher._OPENER, "open", refused)
+    assert launcher.set_lock(True, env) == 1
+
+
+def test_docs_are_honest_about_the_layers():
+    import re as _re
+    low = README.lower()
+    assert "prep lock" in low and "soft layer" in low and "dedicated os user" in low
+    assert "nothing else can reach the app" not in PS1 + SH + README
+    assert "prep_running" in README and "OUTREACH_PREP_LOCK_HOURS" in README
+    assert "WEEKLY_PREP_BLOCKED_ORIGINS" in README and "--blocked-origins" in README
+    assert not _re.search(r"the scripts do not use it by default", README)
+    src = (ROOT / "app.py").read_text(encoding="utf-8")
+    block = src[src.index("# The weekly prep job's key"):src.index("PREP_KEY_ROUTES = (")]
+    assert "soft layer" in block and "prep lock" in block

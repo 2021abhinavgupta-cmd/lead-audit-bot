@@ -6,12 +6,26 @@
 #   .\deploy\weekly-outreach-prep.ps1 -Install     register the weekly Task Scheduler task
 #   .\deploy\weekly-outreach-prep.ps1 -Uninstall   remove it
 #
-# Needs (see deploy/README.md): Claude Code logged in, Python 3 on PATH (python), a
-# browser MCP for Claude Code (Playwright by default), and the user environment
-# variables LEAD_AUDIT_API_URL and LEAD_AUDIT_API_KEY (the server's
-# OUTREACH_PREP_API_KEY, never the main key). Optional: WEEKLY_PREP_MAX_LEADS
-# (default 30), WEEKLY_PREP_MAX_TURNS (default 400), WEEKLY_PREP_BROWSER_MCP
-# (default playwright).
+# Needs (see deploy/README.md): Claude Code logged in, Python 3 on PATH (python),
+# npx (Node.js) for the Playwright MCP, and the user environment variables
+# LEAD_AUDIT_API_URL and LEAD_AUDIT_API_KEY (the server's OUTREACH_PREP_API_KEY,
+# never the main key). Optional: WEEKLY_PREP_MAX_LEADS (default 30),
+# WEEKLY_PREP_MAX_TURNS (default 400), WEEKLY_PREP_BROWSER_MCP (the MCP server
+# name, default playwright), WEEKLY_PREP_BLOCKED_ORIGINS (more app origins for
+# the browser to block, e.g. the public Tailscale Funnel URL).
+#
+# Guards around the run (deploy/README.md "Isolation"):
+# - The prep lock (server side, the real guard): before claude starts this script
+#   turns it on with the prep key (deploy/prep_launcher.py lock on) and turns it
+#   off after claude exits, also on failure. While it is on the app refuses, for
+#   any key, every route that sends or changes sending, cap or delivery state, so
+#   a browser that loads the app (its bundle carries the main key) still cannot
+#   send. It expires on its own (OUTREACH_PREP_LOCK_HOURS, default 10). If the
+#   lock cannot be turned on, the run does not start.
+# - claude runs with --strict-mcp-config and a generated MCP config that lists
+#   only the Playwright MCP, with the app's own origins blocked. That is a soft
+#   layer (not a security boundary, redirects are not covered). For the strongest
+#   isolation run this job under a dedicated OS user.
 param(
     [switch]$Install,
     [switch]$Uninstall,
@@ -73,6 +87,8 @@ if (-not (Get-Command python -ErrorAction SilentlyContinue)) {
 }
 $py = "python"
 $client = "$py deploy/outreach_prep_client.py"
+# Launcher only: the Claude run is never allowed to run this file.
+$launcher = "deploy/prep_launcher.py"
 
 Set-Location $Repo
 $today = Get-Date -Format "yyyy-MM-dd"
@@ -80,6 +96,7 @@ $logDir = Join-Path $Repo "data\logs"
 New-Item -ItemType Directory -Force $logDir | Out-Null
 New-Item -ItemType Directory -Force (Join-Path $Repo "data\weekly-prep\work") | Out-Null
 $log = Join-Path $logDir "weekly-outreach-$today.log"
+$mcpConfig = Join-Path $Repo "data\weekly-prep\work\mcp-config.json"
 
 # A short single line prompt (no quotes, no newlines) survives claude.cmd and
 # Windows PowerShell 5.1 native argument passing. The long instructions are in the
@@ -87,7 +104,8 @@ $log = Join-Path $logDir "weekly-outreach-$today.log"
 $prompt = "Follow deploy/weekly-outreach-prompt.md exactly. Today is $today. WEEKLY_PREP_MAX_LEADS = $max. Client command: $client"
 
 # Permissions are never skipped: only these tools can run. The only shell command is
-# the locked down API client; nothing else can reach the app. Each entry is one argument.
+# the locked down API client (the browser can still load pages; see the guards at
+# the top: the prep lock is what stops it sending). Each entry is one argument.
 $allowed = @(
     "Read(docs/**)", "Read(deploy/weekly-outreach-prompt.md)", "Read(data/weekly-prep/**)",
     "Write(data/weekly-prep/**)", "Edit(data/weekly-prep/**)",
@@ -95,11 +113,37 @@ $allowed = @(
 )
 
 "$(Get-Date -Format s) weekly outreach prep start (max $max leads, max $turns turns)" | Tee-Object -FilePath $log -Append
-# claude writes progress to stderr; do not let that stop the script.
 $ErrorActionPreference = "Continue"
-& claude -p $prompt --model opus --max-turns $turns --allowedTools $allowed 2>&1 |
-    ForEach-Object { "$_" } | Tee-Object -FilePath $log -Append
-$code = $LASTEXITCODE
+
+# Only the Playwright MCP, the app's own origins blocked, output in data\weekly-prep\work.
+& $py $launcher mcp-config --out $mcpConfig --name $browser 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath $log -Append
+if ($LASTEXITCODE -ne 0) {
+    "$(Get-Date -Format s) could not write the MCP config; the run did not start." | Tee-Object -FilePath $log -Append
+    exit 1
+}
+
+# The prep lock: on before claude starts; if the app refuses it, nothing runs.
+& $py $launcher lock on 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath $log -Append
+if ($LASTEXITCODE -ne 0) {
+    "$(Get-Date -Format s) the app did not turn the prep lock on; the run did not start." | Tee-Object -FilePath $log -Append
+    exit 1
+}
+
+$code = 1
+try {
+    # claude writes progress to stderr; that must not stop the script.
+    & claude -p $prompt --model opus --max-turns $turns --strict-mcp-config --mcp-config $mcpConfig `
+        --allowedTools $allowed 2>&1 |
+        ForEach-Object { "$_" } | Tee-Object -FilePath $log -Append
+    $code = $LASTEXITCODE
+}
+finally {
+    # Always, also when claude failed or the script was stopped.
+    & $py $launcher lock off 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath $log -Append
+    if ($LASTEXITCODE -ne 0) {
+        "$(Get-Date -Format s) could not turn the prep lock off; it expires on its own." | Tee-Object -FilePath $log -Append
+    }
+}
 $ErrorActionPreference = "Stop"
 "$(Get-Date -Format s) weekly outreach prep end (claude exit code $code). Summary: data\weekly-prep\$today.md" |
     Tee-Object -FilePath $log -Append
