@@ -89,6 +89,16 @@ def test_pausing_still_works_while_locked(env):
     assert main.post("/api/outreach/batches/cancel").status_code == 200
 
 
+def test_unsubscribe_tag_is_never_blocked_by_the_lock(env):
+    """An opt out only stops sending, so the owner can always record it."""
+    main, prep = env
+    prep.post("/api/outreach/prep-lock", json={"on": True})
+    r = main.post("/api/outreach/replies/tag", json={"id": "<nope@x>", "tag": "unsubscribe"})
+    assert r.status_code != 423, r.text  # reaches the handler (404: no such reply)
+    r = main.post("/api/outreach/replies/tag", json={"id": "<nope@x>", "tag": "hot"})
+    assert r.status_code == 423 and r.json()["detail"]["code"] == "prep_running"
+
+
 def test_status_reports_the_lock(env):
     main, prep = env
     assert main.get("/api/sending/status").json()["prep_lock"]["on"] is False
@@ -129,8 +139,8 @@ def test_unreadable_lock_fails_closed(monkeypatch):
 
 def test_one_helper_guards_every_route():
     src = inspect.getsource(app_module)
-    assert src.count("Depends(refuse_while_prep_locked)") >= 9
-    for name in ("sending_pause", "archive_off_target"):
+    assert src.count("Depends(refuse_while_prep_locked)") >= 8
+    for name in ("sending_pause", "archive_off_target", "tag_outreach_reply"):
         assert "to_thread(_refuse_if_prep_locked)" in inspect.getsource(getattr(app_module, name))
 
 

@@ -4077,13 +4077,18 @@ async def list_outreach_replies(
 async def tag_outreach_reply(
     req: ReplyTagRequest,
     _auth: None = Depends(require_api_key),
-    _prep: None = Depends(refuse_while_prep_locked),
     _rl: None = Depends(OUTREACH_REPLIES_RATE_LIMIT),
 ):
     """Set or clear ("") the owner's tag. Unsubscribe also suppresses the
     sender, the address mailed and their co-recipients and stops the lead;
-    removing the tag later does not undo that."""
+    removing the tag later does not undo that.
+
+    While the weekly prep lock is on, only "unsubscribe" is accepted (it can
+    only stop sending, so the owner must always be able to honour an opt out);
+    any other tag change is refused with 423 prep_running."""
     tag = req.tag.strip()
+    if tag != "unsubscribe":
+        await asyncio.to_thread(_refuse_if_prep_locked)
     if tag and tag not in db.REPLY_TAGS:
         raise HTTPException(status_code=422, detail={
             "message": f"Unknown tag. Use one of: {', '.join(db.REPLY_TAGS)}, or an empty tag to clear it.",
