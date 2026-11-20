@@ -2268,11 +2268,24 @@ class SendingPauseIn(BaseModel):
     paused: bool
 
 
+def _day1_capacity() -> dict:
+    """followup_reserve and day1_remaining (outreach/sequence.day1_capacity):
+    the sends a day 1 batch may still use after holding back room for this
+    week's due follow-ups. None for both when they cannot be counted."""
+    try:
+        cap = outreach_sequence.day1_capacity()
+        return {"followup_reserve": cap["followup_reserve"], "day1_remaining": cap["day1_remaining"]}
+    except Exception as e:
+        print(f"[Outreach] Could not count the follow-up reserve: {e}")
+        return {"followup_reserve": None, "day1_remaining": None}
+
+
 def _sending_status(live_from) -> dict:
     """send_guard.status plus the global AI switch, so the banner shown on
-    every tab can say "AI is off" without another request."""
+    every tab can say "AI is off" without another request, and the day 1
+    room left after the follow-up reserve."""
     return {**send_guard.status(live_from), "ai_enabled": ai_switch.ai_enabled(),
-            "prep_key_misconfigured": _prep_key_misconfigured()}
+            "prep_key_misconfigured": _prep_key_misconfigured(), **_day1_capacity()}
 
 
 @app.get("/api/sending/status")

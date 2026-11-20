@@ -21,8 +21,8 @@ The server also refuses everything else for this run's key (403 prep_key_forbidd
 ## Step 1: plan the size of the batch
 
 1. `CLIENT meta` (note `min_send_score`).
-2. `CLIENT status`. Read `weekly.remaining` (the weekly cap remaining) and `paused`. Do not try to change either. Sending being paused does not stop you: you only prepare.
-3. Plan at most `min(weekly.remaining, WEEKLY_PREP_MAX_LEADS)` leads, where WEEKLY_PREP_MAX_LEADS is given in the start message (default 30). If the result is 0, write the summary saying why and stop.
+2. `CLIENT status`. Read `day1_remaining` (the day 1 sends left this week after the weekly cap, the daily limit and the room held back for follow-ups due this week, `followup_reserve`) and `paused`. Do not try to change anything. Sending being paused does not stop you: you only prepare. If `day1_remaining` is missing or null, use `weekly.remaining` and say so in the summary.
+3. Plan at most `min(day1_remaining, WEEKLY_PREP_MAX_LEADS)` leads, where WEEKLY_PREP_MAX_LEADS is given in the start message (default 30). If the result is 0, write the summary saying why and stop.
 
 ## Step 2: pick the leads
 
@@ -85,7 +85,7 @@ Write `data/weekly-prep/YYYY-MM-DD.md` (today's date) with the Write or Edit too
 - Audited: each lead (company, handle) with a one line observation, and whether it was queued
 - Skipped: each lead and why (login wall, private account, rule problems, already in sequence, queue blockers)
 - Needs Research: every candidate with no Instagram handle (never guessed)
-- Weekly cap: remaining at the start and how many leads you prepared
+- Weekly cap: `day1_remaining` and `followup_reserve` at the start and how many leads you prepared
 - Uncertain: anything you were not sure of (a number you could not read, a brand that may be off target, an error)
 
 If you are running low on turns or context, write the summary early with what is done so far and stop; a re-run skips leads that already have a manual audit, so the work is safe to repeat. Then stop. This run only prepares; it never sends. The owner reviews in the Outreach tab and presses send.

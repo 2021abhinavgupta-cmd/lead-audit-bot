@@ -607,6 +607,16 @@ def _validate(lead_ids, sender) -> tuple[list[int], str]:
         raise _fail(429, f"This batch has {len(ids)} leads but only {daily['remaining']} sends are left "
                          f"in the last 24 hours ({daily['sent']} of {daily['limit']}).", "daily_cap",
                     remaining=daily["remaining"])
+    # Keep room for the day 4 follow-ups that can still go out this cap week
+    # (outreach/sequence.day1_capacity); the follow-ups are never held back.
+    from outreach import sequence   # imported here: sequence imports this module
+    capacity = sequence.day1_capacity()
+    if len(ids) > capacity["day1_remaining"]:
+        raise _fail(429, f"This batch has {len(ids)} leads but only {capacity['day1_remaining']} day 1 sends "
+                         f"are free: {capacity['followup_reserve']} of the "
+                         f"{min(capacity['weekly_remaining'], capacity['daily_remaining'])} sends left are held "
+                         "back for follow-ups due this week.", "followup_reserve",
+                    requested=len(ids), **capacity)
     first_email = (rows[0][1].get("email") or "").strip().lower()
     try:
         send_guard.check(sender.from_email, first_email, kind="first_touch",

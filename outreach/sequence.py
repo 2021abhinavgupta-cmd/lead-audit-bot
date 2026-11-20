@@ -181,6 +181,73 @@ def _past_window(lead: dict, now: datetime) -> bool:
     return last is not None and now.astimezone(IST).date() > last
 
 
+# ---------------------------------------------------------------- capacity
+
+def _utcnow() -> datetime:
+    """datetime.now(UTC), behind a module name tests can replace."""
+    return datetime.now(timezone.utc)
+
+
+def _overlaps_sending_hours(start: datetime, end: datetime) -> bool:
+    """True when [start, end) contains a weekday 09:00 to 19:00 IST moment."""
+    if start >= end:
+        return False
+    day = start.astimezone(IST).date()
+    last = end.astimezone(IST).date()
+    while day <= last:
+        if day.weekday() < 5:
+            opens = datetime(day.year, day.month, day.day, SEND_HOURS_IST[0], tzinfo=IST)
+            closes = datetime(day.year, day.month, day.day, SEND_HOURS_IST[1], tzinfo=IST)
+            if max(start, opens) < min(end, closes):
+                return True
+        day += timedelta(days=1)
+    return False
+
+
+def followup_reserve_ids(now: datetime | None = None) -> list[int]:
+    """Leads whose day 4 follow-up can still go out in the rest of this cap
+    week (Monday 00:00 IST weeks, send_guard.week_start_utc): not archived,
+    sent_1 (or sending_2, mid send and not counted yet), touch 2 not sent,
+    and their window (touch2_due_at, 10:00 IST day 4, to the end of day
+    OUTREACH_FOLLOWUP_LAST_DAY) overlaps weekday sending hours between now
+    and the end of the week."""
+    now = _utc(now or _utcnow())
+    week_end = (send_guard.week_start_utc(now).replace(tzinfo=timezone.utc) + timedelta(days=7))
+    ids = []
+    for lead in store.list_leads(status="sent_1") + store.list_leads(status="sending_2"):
+        if lead.get("touch2_sent_at") or lead.get("archived_at"):
+            continue
+        due = _parse(lead.get("touch2_due_at"))
+        last = last_day(lead)
+        if due is None or last is None:
+            continue
+        window_end = datetime(last.year, last.month, last.day, tzinfo=IST) + timedelta(days=1)
+        if _overlaps_sending_hours(max(now, due), min(window_end, week_end)):
+            ids.append(lead["id"])
+    return ids
+
+
+def followup_reserve(now: datetime | None = None) -> int:
+    """How many sends this cap week must stay free for due follow-ups."""
+    return len(followup_reserve_ids(now))
+
+
+def day1_capacity(now: datetime | None = None) -> dict:
+    """What a day 1 batch may use now: day1_remaining = min(weekly remaining,
+    daily remaining) minus followup_reserve, never below 0. The daily
+    (rolling 24 h) limit is handled the simplest sound way: the whole
+    reserve is also held back from it, so a day 1 batch can never take a
+    send a follow-up due this week needs, whichever cap binds first (it may
+    hold back more than strictly needed on a day no follow-up is due).
+    Follow-ups themselves are limited only by the caps, never by this."""
+    weekly = send_guard.weekly_usage()
+    daily = send_guard.daily_usage()
+    reserve = followup_reserve(now)
+    room = min(weekly["remaining"], daily["remaining"])
+    return {"weekly_remaining": weekly["remaining"], "daily_remaining": daily["remaining"],
+            "followup_reserve": reserve, "day1_remaining": max(0, room - reserve)}
+
+
 # ---------------------------------------------------------------- lease
 
 def _acquire_lease() -> int | None:

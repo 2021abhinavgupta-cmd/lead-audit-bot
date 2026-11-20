@@ -142,8 +142,11 @@ export default function OutreachView({ unreadReplies = 0, onUnreadChange }) {
   const allQueued = batchLeads.length > 0 && batchLeads.every((l) => l.status === 'queued' && !l.archived_at && l.geography === geography);
   const weekly = sending?.weekly;
   const daily = sending?.daily;
-  // The smaller of this week's and the last 24 hours' room.
-  const sendsLeft = Math.min(weekly?.remaining ?? Infinity, daily?.remaining ?? Infinity);
+  // The day 1 room the server allows: the smaller of this week's and the last
+  // 24 hours' room, minus the sends held back for follow-ups due this week
+  // (day1_remaining; the server refuses a bigger batch with followup_reserve).
+  const reserve = sending?.followup_reserve ?? 0;
+  const sendsLeft = sending?.day1_remaining ?? Math.min(weekly?.remaining ?? Infinity, daily?.remaining ?? Infinity);
   const withinCap = batchLeads.length <= sendsLeft;
   const canSendBatch = !!geography && geography !== 'other' && allQueued && withinCap && !batchRunning && !starting;
   const queuedInGeography = leads.filter((l) => l.status === 'queued' && !l.archived_at && l.geography === geography);
@@ -306,6 +309,7 @@ export default function OutreachView({ unreadReplies = 0, onUnreadChange }) {
             <span style={{ fontSize: 13, color: weekly.warning ? '#b45309' : '#475569' }}>
               This week {weekly.sent} of {weekly.cap} sent, {weekly.remaining} remaining
               {daily ? `; last 24 hours ${daily.sent} of ${daily.limit}, ${daily.remaining} remaining` : ''}
+              {reserve > 0 ? `. ${reserve} send${reserve === 1 ? '' : 's'} held back for follow-ups due this week, ${sendsLeft} left for day 1` : ''}
             </span>
           )}
         </div>
@@ -313,7 +317,7 @@ export default function OutreachView({ unreadReplies = 0, onUnreadChange }) {
           {!geography && 'Choose a geography first: a batch never mixes geographies.'}
           {geography === 'other' && 'Leads with geography Other have no approved copy and cannot be sent.'}
           {geography && geography !== 'other' && !batchLeads.length && 'Tick the queued leads to send (only queued leads of this geography can be ticked).'}
-          {batchLeads.length > 0 && !withinCap && ` Only ${sendsLeft} sends are left (the weekly cap and the daily limit both count).`}
+          {batchLeads.length > 0 && !withinCap && ` Only ${sendsLeft} day 1 sends are left (the weekly cap and the daily limit both count${reserve > 0 ? ', after the follow-ups held back' : ''}).`}
           {sending?.paused && ' Sending is paused (red banner at the top): a batch is refused until it is resumed.'}
         </div>
         {batchMessage && <div style={errorBox}>{batchMessage}</div>}
