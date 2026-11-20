@@ -803,3 +803,41 @@ def test_empty_prep_key_is_disabled(env, monkeypatch):
     assert blank.get("/api/outreach/meta").status_code == 401
     wrong = TestClient(app_module.app, raise_server_exceptions=False, headers={"X-API-Key": "nope"})
     assert wrong.post("/api/outreach/batches").status_code == 401
+
+
+def test_prep_key_matches_the_routed_path_only(env, monkeypatch):
+    prep = _prep_client(monkeypatch)
+    for path in ("/api/outreach/batches?x=/api/outreach/meta", "/api/outreach/batches%3F/../meta",
+                 "/api/outreach/meta/../batches", "/api/outreach/leads//1/audit",
+                 "/api/outreach/batches#/api/outreach/meta", "/api//outreach/batches"):
+        r = prep.post(path)
+        assert r.status_code in (403, 404, 405, 307), (path, r.status_code)
+    assert prep.post("/api/outreach/batches?x=/api/outreach/meta").status_code == 403
+    assert prep.get("/api/outreach/meta?x=/api/outreach/batches").status_code == 200
+
+
+def test_prep_key_equal_to_main_key_is_flagged(env, monkeypatch):
+    monkeypatch.setattr(app_module.config, "OUTREACH_PREP_API_KEY", app_module.config.API_KEY)
+    r = env.get("/api/sending/status")
+    assert r.status_code == 200 and r.json()["prep_key_misconfigured"] is True
+    monkeypatch.setattr(app_module.config, "OUTREACH_PREP_API_KEY", "other-" + "z" * 20)
+    assert env.get("/api/sending/status").json()["prep_key_misconfigured"] is False
+    monkeypatch.setattr(app_module.config, "OUTREACH_PREP_API_KEY", "")
+    assert env.get("/api/sending/status").json()["prep_key_misconfigured"] is False
+
+
+def test_prep_key_can_save_audit_and_screenshot(env, monkeypatch):
+    import base64
+    from io import BytesIO
+    from PIL import Image
+    lead = _create(env)
+    prep = _prep_client(monkeypatch)
+    r = prep.put(f"/api/outreach/leads/{lead['id']}/audit", json=_audit())
+    assert r.status_code == 200, r.text
+    buf = BytesIO()
+    Image.new("RGB", (8, 8), "white").save(buf, "PNG")
+    r = prep.post(f"/api/outreach/leads/{lead['id']}/audit/screenshots", json={
+        "filename": "a.png", "caption": "bio", "content_base64": base64.b64encode(buf.getvalue()).decode()})
+    assert r.status_code == 200, r.text
+    assert prep.get(f"/api/outreach/leads/{lead['id']}/audit").status_code == 200
+    assert prep.post(f"/api/outreach/leads/{lead['id']}/queue").status_code != 403

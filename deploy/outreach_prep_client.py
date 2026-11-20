@@ -65,7 +65,30 @@ def _setup() -> tuple[str, str]:
     return base, key
 
 
+def _allowed_roots() -> list[str]:
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    roots = [os.path.join(repo, "data", "weekly-prep")]
+    extra = (os.environ.get("WEEKLY_PREP_SHOTS_DIR") or "").strip()
+    if extra:
+        roots.append(extra)
+    return [os.path.realpath(r) for r in roots]
+
+
+def _inside_allowed(path: str) -> bool:
+    real = os.path.realpath(path)
+    for root in _allowed_roots():
+        try:
+            if os.path.commonpath([real, root]) == root:
+                return True
+        except ValueError:  # different drives
+            continue
+    return False
+
+
 def _read(path: str) -> bytes:
+    if not _inside_allowed(path):
+        _fail(f"Refused: {path} is outside data/weekly-prep/ (or WEEKLY_PREP_SHOTS_DIR). "
+              "Only files in those folders can be sent.")
     try:
         if os.path.getsize(path) > MAX_FILE_BYTES:
             _fail(f"{path} is larger than {MAX_FILE_BYTES // (1024 * 1024)} MB.")

@@ -246,6 +246,17 @@ if not config.API_KEY:
     )
 
 
+if config.OUTREACH_PREP_API_KEY and config.OUTREACH_PREP_API_KEY == config.API_KEY:
+    print(
+        "[Auth] WARNING: OUTREACH_PREP_API_KEY equals API_KEY. The prep key equals the main key; "
+        "the weekly job would have full access. Give it its own value."
+    )
+
+
+def _prep_key_misconfigured() -> bool:
+    return bool(config.OUTREACH_PREP_API_KEY) and config.OUTREACH_PREP_API_KEY == config.API_KEY
+
+
 # The weekly prep job's key (config.OUTREACH_PREP_API_KEY) may call only these
 # method and path pairs. Anything else is 403, so a leaked or prompt-injected
 # run still cannot send, change the cap or pause state, or reach other routes.
@@ -272,7 +283,7 @@ async def require_api_key(request: Request, x_api_key: str | None = Header(defau
     """
     prep = config.OUTREACH_PREP_API_KEY
     if prep and prep != config.API_KEY and x_api_key and hmac.compare_digest(x_api_key.encode(), prep.encode()):
-        if _prep_key_allows(request.method, request.url.path):
+        if _prep_key_allows(request.method, request.scope.get("path", "")):
             return
         raise HTTPException(status_code=403, detail={
             "message": "This key can only read leads and save audits; it cannot do that.",
@@ -2260,7 +2271,8 @@ class SendingPauseIn(BaseModel):
 def _sending_status(live_from) -> dict:
     """send_guard.status plus the global AI switch, so the banner shown on
     every tab can say "AI is off" without another request."""
-    return {**send_guard.status(live_from), "ai_enabled": ai_switch.ai_enabled()}
+    return {**send_guard.status(live_from), "ai_enabled": ai_switch.ai_enabled(),
+            "prep_key_misconfigured": _prep_key_misconfigured()}
 
 
 @app.get("/api/sending/status")

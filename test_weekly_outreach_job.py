@@ -154,6 +154,7 @@ def test_client_builds_requests_and_refuses_other_commands(tmp_path, monkeypatch
     client = _client()
     shot = tmp_path / "a.png"
     shot.write_bytes(b"\x89PNG-data")
+    monkeypatch.setenv("WEEKLY_PREP_SHOTS_DIR", str(tmp_path))
     args = client._parser().parse_args(["upload-shot", "7", str(shot), "--caption", "hi", "--finding", "2"])
     method, url, body = client.build_request("upload-shot", args, "http://x:1")
     payload = json.loads(body)
@@ -165,3 +166,24 @@ def test_client_builds_requests_and_refuses_other_commands(tmp_path, monkeypatch
         client.main(["meta"])
     with pytest.raises(SystemExit):
         client._parser().parse_args(["batches"])
+
+
+def test_client_reads_only_inside_weekly_prep(tmp_path, monkeypatch):
+    import pytest
+    client = _client()
+    outside = tmp_path / "secret.txt"
+    outside.write_text("x")
+    monkeypatch.delenv("WEEKLY_PREP_SHOTS_DIR", raising=False)
+    args = client._parser().parse_args(["put-audit", "1", str(outside)])
+    with pytest.raises(SystemExit):
+        client.build_request("put-audit", args, "http://x")
+    with pytest.raises(SystemExit):  # dot-dot out of the allowed folder
+        client._read(str(ROOT / "data" / "weekly-prep" / ".." / ".." / "config.py"))
+    monkeypatch.setenv("WEEKLY_PREP_SHOTS_DIR", str(tmp_path))
+    assert client._read(str(outside)) == b"x"
+
+
+def test_readme_documents_hardening():
+    for needle in ("prep_key_misconfigured", "API_KEY` must also be set", "--output-dir",
+                   "WEEKLY_PREP_SHOTS_DIR", "--strict-mcp-config"):
+        assert needle in README, needle

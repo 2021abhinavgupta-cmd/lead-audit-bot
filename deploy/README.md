@@ -36,12 +36,26 @@ Prerequisites on the laptop:
    (read meta, sending status and leads, read or save an audit, upload a screenshot,
    queue a lead) and every other route, including all sending routes, answers 403
    `prep_key_forbidden`. Leave it empty to disable it.
-5. User environment variables (Windows: `setx LEAD_AUDIT_API_URL "http://localhost:8000"`
+   The two keys must differ: if `OUTREACH_PREP_API_KEY` equals `API_KEY` the app prints a
+   startup warning and `GET /api/sending/status` reports `prep_key_misconfigured: true`.
+   `API_KEY` must also be set on the server for this job: with no main key the whole
+   `/api` is open to any local page the browser visits, and the prep key limits nothing.
+5. The browser must save screenshots inside `data/weekly-prep/work/` (for Playwright MCP
+   add `--output-dir data/weekly-prep/work`), or set `WEEKLY_PREP_SHOTS_DIR` to the
+   browser's output folder. The API client reads only files under `data/weekly-prep/`
+   (and that folder) and refuses anything else.
+6. User environment variables (Windows: `setx LEAD_AUDIT_API_URL "http://localhost:8000"`
    and `setx LEAD_AUDIT_API_KEY "<the OUTREACH_PREP_API_KEY value>"`, then open a new
    terminal). `LEAD_AUDIT_API_KEY` is the prep key, never the main `API_KEY`.
    Optional: `WEEKLY_PREP_MAX_LEADS` (default 30; the run also never plans more than the
    weekly cap remaining) and `WEEKLY_PREP_MAX_TURNS` (default 400, passed as
    `--max-turns`; the run writes its summary early when it runs low).
+
+Isolation: the headless run also loads your own Claude Code settings and every other MCP
+server you have configured. For the strongest lock, run the job under a dedicated OS
+user whose Claude Code has only the browser MCP, or add `--strict-mcp-config --mcp-config
+<file>` to the `claude` line in the scripts, with a file that lists only the browser server
+(`deploy/weekly-outreach-mcp.json` is an example; the scripts do not use it by default).
 
 Run once by hand (check it before scheduling it):
 
