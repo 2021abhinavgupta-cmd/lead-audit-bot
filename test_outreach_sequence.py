@@ -1335,7 +1335,8 @@ async def test_in_app_followup_job_off_or_never_raises(monkeypatch):
 
 
 def test_followups_in_app_defaults_on_and_lifespan_starts_it():
-    assert config.OUTREACH_FOLLOWUPS_IN_APP is True
+    # conftest turns it off for tests; the shipped default is on
+    assert 'os.getenv("OUTREACH_FOLLOWUPS_IN_APP", "true")' in inspect.getsource(config)
     src = inspect.getsource(app_module._lifespan)
     assert "_followup_job()" in src
 

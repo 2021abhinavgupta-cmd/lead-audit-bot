@@ -82,6 +82,15 @@ def _permissive_send_guard(request, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_in_app_followup_job(monkeypatch):
+    # A test that enters `with TestClient(app)` runs the app lifespan, which
+    # starts the in-app follow-up job (app._followup_job). With the guard
+    # patched permissive above, a test that happened to straddle 10:30 IST
+    # could reach a real transport. Tests of the job turn it on explicitly.
+    monkeypatch.setattr(config, "OUTREACH_FOLLOWUPS_IN_APP", False, raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _no_live_instagram(monkeypatch, tmp_path):
     # The Instagram web reader opens a real browser on instagram.com by
     # default. No test may do that: point the spare-session dir at an empty
