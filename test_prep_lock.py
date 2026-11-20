@@ -246,12 +246,12 @@ def test_scripts_keep_the_token_out_of_claude_env_logs_and_disk():
     # PowerShell: a script variable only (never $env:), passed as an argument
     assert "$lockToken" in ps1 and "$env:" not in ps1.split("$lockToken", 1)[1].split("lock off", 1)[0]
     assert not any("$env:" in l and "oken" in l for l in ps1.splitlines())
-    assert "lock off --token $lockToken" in ps1
+    assert 'lock off "--token=$lockToken"' in ps1
     assert "PREP_LOCK_TOKEN=" in ps1 and '-notlike "PREP_LOCK_TOKEN=*"' in ps1
     # sh: never exported, unset first so an inherited variable cannot carry it
     assert "unset LOCK_TOKEN" in sh and "export LOCK_TOKEN" not in sh
     assert not any(l.strip().startswith("export") for l in sh.splitlines())
-    assert 'lock off --token "$LOCK_TOKEN"' in sh and "grep -v '^PREP_LOCK_TOKEN='" in sh
+    assert 'lock off --token="$LOCK_TOKEN"' in sh and "grep -v '^PREP_LOCK_TOKEN='" in sh
     for text in (ps1, sh):
         claude_line = next(l for l in text.splitlines() if "claude -p" in l and not l.lstrip().startswith("#"))
         assert "oken" not in claude_line
@@ -301,3 +301,19 @@ def test_scripts_deny_reading_secrets():
                      '"Read(**/.env.*)"', '"Read(./data/*.db*)"', '"Read(./data/*.sqlite*)"',
                      '"Bash(grep *)"', '"Bash(find *)"', '"Bash(git *)"'):
             assert rule in text, rule
+
+
+def test_launcher_parses_any_token_and_tokens_never_start_with_a_dash():
+    """argparse reads "--token -abc" as an option; the scripts pass
+    --token=VALUE, and tokens are hex so none starts with "-"."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("prep_launcher", ROOT / "deploy" / "prep_launcher.py")
+    launcher = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(launcher)
+    args = launcher._parser().parse_args(["lock", "off", "--token=-abc123"])
+    assert args.token == "-abc123"
+    for name in ("weekly-outreach-prep.ps1", "weekly-outreach-prep.sh"):
+        src = (ROOT / "deploy" / name).read_text(encoding="utf-8")
+        assert "--token=" in src and "--token $" not in src and '--token "$' not in src, name
+    src = (ROOT / "emailer" / "prep_lock.py").read_text(encoding="utf-8")
+    assert "token_hex(" in src and "token_urlsafe(" not in src

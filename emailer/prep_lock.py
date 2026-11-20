@@ -21,7 +21,7 @@ cannot be parsed, is rewritten to now + the limit when read, so it truly
 expires. A read error counts as locked (fail closed).
 
 One time token: turning the lock on returns a random token
-(secrets.token_urlsafe(32)); only its sha256 is stored (row
+(secrets.token_hex(32)); only its sha256 is stored (row
 `outreach_prep_lock_token_sha256`). Clearing the lock before it expires needs
 the prep key AND that token (constant time compare), so a run that got hold
 of the prep key still cannot unlock early: the launcher keeps the token in
@@ -136,7 +136,7 @@ def set_lock(on: bool, token: str | None = None, now: datetime | None = None) ->
             raise PrepLockError(
                 "prep_lock_active",
                 "The prep lock is already on; the launcher that set it clears it, or it expires.", 409)
-        token = secrets.token_urlsafe(32)
+        token = secrets.token_hex(32)
         until = now + timedelta(hours=lock_hours())
         # The token hash first, so a live lock never exists without it.
         db.set_setting(TOKEN_KEY, _hash(token))

@@ -165,7 +165,7 @@ try {
 }
 finally {
     # Always, also when claude failed or the script was stopped.
-    & $py $launcher lock off --token $lockToken 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath $log -Append
+    & $py $launcher lock off "--token=$lockToken" 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath $log -Append
     if ($LASTEXITCODE -ne 0) {
         "$(Get-Date -Format s) could not turn the prep lock off; it expires on its own." | Tee-Object -FilePath $log -Append
     }

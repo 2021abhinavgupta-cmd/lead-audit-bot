@@ -83,7 +83,7 @@ Isolation (three layers; know which one is the real guard):
   turning it on again while it is on is refused (409 `prep_lock_active`). The launcher
   keeps the token in a script variable only: not in the environment `claude` inherits
   (the run does have the prep key there, for its client), not in the log, not on disk,
-  and passes it as `prep_launcher.py lock off --token ...`. So a run that gets hold of
+  and passes it as `prep_launcher.py lock off --token=...`. So a run that gets hold of
   the prep key still cannot unlock early. The lock expires on its own after
   `OUTREACH_PREP_LOCK_HOURS` (default 10); a stored expiry that is unreadable or later
   than now + that limit is rewritten to now + the limit, so it always ends. The banner
@@ -116,7 +116,7 @@ Keep `API_KEY` set on the server.
 
 If the lock is stuck (the launcher was killed and its token is gone): wait for it to
 expire (the banner shows when; at most `OUTREACH_PREP_LOCK_HOURS`); or, if you still have
-the token from that run, `python deploy/prep_launcher.py lock off --token <token>`; or, as
+the token from that run, `python deploy/prep_launcher.py lock off --token=<token>`; or, as
 a last resort, clear it inside the container:
 
     docker compose exec web python -c "from storage import db; db.set_setting('outreach_prep_lock_until', ''); db.set_setting('outreach_prep_lock_token_sha256', '')"

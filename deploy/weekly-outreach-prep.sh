@@ -99,7 +99,7 @@ LOCKED=0
 release_lock() {
   if [ "$LOCKED" = 1 ]; then
     LOCKED=0
-    "$PY" "$LAUNCHER" lock off --token "$LOCK_TOKEN" >> "$LOG" 2>&1 \
+    "$PY" "$LAUNCHER" lock off --token="$LOCK_TOKEN" >> "$LOG" 2>&1 \
       || echo "$(date) could not turn the prep lock off; it expires on its own." >> "$LOG"
   fi
 }
