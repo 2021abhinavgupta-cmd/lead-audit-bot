@@ -339,7 +339,10 @@ def init_db():
 
     # Schema v18 (2026-11-17): app-wide key/value settings. First key is
     # `sending_paused` (emailer/send_guard.py); a MISSING row means paused, so a
-    # fresh database or a restored backup never starts sending on its own.
+    # fresh database never starts sending on its own. A backup keeps the row it
+    # had ("0" if sending was on), so scripts/backup_data.py writes every
+    # snapshot with sending_paused = "1"; a copy made any other way must be
+    # paused by hand before the app starts on it (CLAUDE.md 5.16).
     if schema_version < 18:
         cursor.execute("""
         CREATE TABLE IF NOT EXISTS app_settings (

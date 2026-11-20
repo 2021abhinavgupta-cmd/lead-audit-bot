@@ -9,6 +9,11 @@ every copy at once. Screenshots are re-creatable and ~100 MB, so they are only
 mirrored weekly (Sundays). Outreach audit screenshots (data/outreach_shots,
 evidence for hand made audits, not re-creatable) are copied every day.
 
+Every snapshot is written with sending paused (app_settings sending_paused =
+"1"), so restoring one (copying it back to data/database.sqlite) never starts
+sending on its own: the owner resumes from the banner after Test connection.
+The live database is never changed.
+
 Run:  python scripts/backup_data.py
 """
 import os
@@ -47,6 +52,29 @@ def copy_outreach_shots(src: str, dest: str) -> bool:
     return True
 
 
+def snapshot(src_path: str, dest_path: str) -> str:
+    """Online backup of src_path into dest_path, then pause sending in the
+    copy only (a restored snapshot must never send on its own) and return
+    the copy's integrity_check result ("ok" when it is sound)."""
+    src = sqlite3.connect(src_path)
+    dst = sqlite3.connect(dest_path)
+    try:
+        src.backup(dst)
+        dst.execute(
+            "CREATE TABLE IF NOT EXISTS app_settings ("
+            "key TEXT PRIMARY KEY, value TEXT, updated_at DATETIME DEFAULT CURRENT_TIMESTAMP)"
+        )
+        dst.execute(
+            "INSERT INTO app_settings (key, value, updated_at) VALUES ('sending_paused', '1', CURRENT_TIMESTAMP) "
+            "ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = CURRENT_TIMESTAMP"
+        )
+        dst.commit()
+        return dst.execute("pragma integrity_check").fetchone()[0]
+    finally:
+        dst.close()
+        src.close()
+
+
 def main() -> int:
     if not os.path.exists(DB):
         print(f"[Backup] database not found at {DB}")
@@ -55,14 +83,7 @@ def main() -> int:
     stamp = datetime.now().strftime("%Y%m%d-%H%M")
     dest = os.path.join(LOCAL_DIR, f"database-{stamp}.sqlite")
 
-    src = sqlite3.connect(DB)
-    dst = sqlite3.connect(dest)
-    try:
-        src.backup(dst)
-        ok = dst.execute("pragma integrity_check").fetchone()[0]
-    finally:
-        dst.close()
-        src.close()
+    ok = snapshot(DB, dest)
     if ok != "ok":
         print(f"[Backup] snapshot failed integrity check: {ok}")
         os.remove(dest)
