@@ -195,3 +195,60 @@ def test_rendered_copy_is_shown_as_plain_text():
     assert "lead.body_1" in drawer and "lead.body_2" in drawer
     assert "whiteSpace: 'pre-wrap'" in drawer
     assert "wordCount(" in drawer
+
+
+# ---------------------------------------------------------------- review fixes (round 1)
+
+def test_day4_doubt_says_which_touch_and_never_offers_retry():
+    drawer = _read("OutreachLeadDrawer.jsx")
+    assert "const day4Doubt = !!lead.touch2_due_at" in drawer
+    assert "day 4 follow-up" in drawer and "ends the sequence" in drawer
+    # a lead with a day 1 on record is never emailed again: no Retry button
+    assert "const dayOneOnRecord = !!(lead.touch1_history_id || lead.touch1_message_id)" in drawer
+    assert "!dayOneOnRecord" in drawer
+    assert "known_sent" in drawer
+
+
+def test_rows_and_dialogs_work_from_the_keyboard():
+    view = _read("OutreachView.jsx")
+    drawer = _read("OutreachLeadDrawer.jsx")
+    ui = _read("outreachUi.js")
+    assert view.count("tabIndex={0}") >= 2, "lead rows and follow-up rows are focusable"
+    assert "onRowKey(" in view
+    body = _function_body(ui, "export function onRowKey(")
+    assert "'Enter'" in body and "' '" in body
+    for src in (view, drawer):
+        assert 'role="dialog"' in src and 'aria-modal="true"' in src and "useDialog(" in src
+    hook = _function_body(ui, "export function useDialog(")
+    assert "'Escape'" in hook and ".focus()" in hook and "document.activeElement" in hook
+
+
+def test_batch_respects_the_daily_remaining_too():
+    view = _read("OutreachView.jsx")
+    assert "sending?.daily" in view and "Math.min(" in view
+    assert re.search(r"const sendsLeft = ", view)
+    assert "batchLeads.length <= sendsLeft" in view
+
+
+def test_a_stale_pdf_link_is_dropped_when_the_pdf_changes():
+    drawer = _read("OutreachLeadDrawer.jsx")
+    assert "pdfShaRef" in drawer and "setPdfUrl('')" in drawer
+
+
+def test_day4_preview_follows_the_attach_flag():
+    drawer = _read("OutreachLeadDrawer.jsx")
+    assert "meta?.followup_attach_pdf === false" in drawer and "meta?.day4_pdf_line" in drawer
+
+
+def test_sending_on_banner_text_is_readable():
+    banner = _read("SendingBanner.jsx")
+    assert "color: '#d1fae5'" not in banner
+    assert "#065f46" in banner
+
+
+def test_retry_refusal_is_not_said_twice():
+    api = _read("outreachApi.js")
+    hints = api[api.index("const SEND_ERROR_HINT = {"):api.index("export function describeSendError(")]
+    # the server message already says these; a hint would repeat it
+    for code in ("queue_blocked", "missing_variables", "not_failed", "may_have_been_sent"):
+        assert f"{code}:" not in hints

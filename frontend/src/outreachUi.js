@@ -1,4 +1,5 @@
 // Shared look and small helpers for the Outreach tab components.
+import { useEffect, useRef } from 'react';
 
 export const LOCKED_STATUSES = ['sending_1', 'sent_1', 'sending_2', 'check_delivery'];
 
@@ -44,6 +45,38 @@ export function fmtTime(value) {
 // Today in India time as YYYY-MM-DD (the audit date the backend checks).
 export function todayIst() {
   return new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+}
+
+// A modal dialog: focus moves into it on open and back to whatever had it
+// on close; Escape closes it. Put the returned ref on the dialog element
+// (with tabIndex={-1}, role="dialog" and aria-modal="true").
+export function useDialog(onClose) {
+  const ref = useRef(null);
+  const closeRef = useRef(onClose);
+  useEffect(() => { closeRef.current = onClose; }, [onClose]);
+  useEffect(() => {
+    const opener = document.activeElement;
+    if (ref.current) ref.current.focus();
+    const onKey = (e) => {
+      if (e.key === 'Escape') { e.stopPropagation(); if (closeRef.current) closeRef.current(); }
+    };
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('keydown', onKey);
+      if (opener && typeof opener.focus === 'function' && document.contains(opener)) opener.focus();
+    };
+  }, []);
+  return ref;
+}
+
+// Enter or Space on a focused clickable row opens it (keys typed in a
+// control inside the row, such as its checkbox, are left alone).
+export function onRowKey(e, open) {
+  if (e.target !== e.currentTarget) return;
+  if (e.key === 'Enter' || e.key === ' ') {
+    e.preventDefault();
+    open();
+  }
 }
 
 export function label(map, key) {

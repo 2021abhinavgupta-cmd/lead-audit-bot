@@ -6,7 +6,7 @@ import {
 } from './outreachApi';
 import { errText } from './apiErrors';
 import OutreachLeadDrawer from './OutreachLeadDrawer.jsx';
-import { card, btn, solidBtn, input, errorBox, warnBox, okBox, fmtTime, label } from './outreachUi';
+import { card, btn, solidBtn, input, errorBox, warnBox, okBox, fmtTime, label, useDialog, onRowKey } from './outreachUi';
 
 // The outreach pipeline (owner brief, D1 to D8): leads added from Social,
 // Full Audit or Import, researched and audited by hand, queued (copy and PDF
@@ -32,6 +32,21 @@ const SKIP_TEXT = {
   busy: 'Skipped: a batch or the scheduler was sending at the time (busy). The scheduler tries again later.',
   reply_check_failed: 'Skipped: the reply check failed, so nothing was sent (a reply must always stop the follow-up).',
 };
+
+// The off target dialog's frame: a modal that takes focus and closes on Escape.
+function DialogFrame({ label: name, onClose, children }) {
+  const ref = useDialog(onClose);
+  return (
+    <div style={{ position: 'fixed', inset: 0, background: 'rgba(2,6,23,0.6)', zIndex: 30, display: 'flex', alignItems: 'center', justifyContent: 'center' }}
+      onClick={onClose}>
+      <div ref={ref} tabIndex={-1} role="dialog" aria-modal="true" aria-label={name} className="glass"
+        style={{ width: 'min(860px, 96vw)', maxHeight: '86vh', overflowY: 'auto', padding: 20, display: 'flex', flexDirection: 'column', gap: 10, outline: 'none' }}
+        onClick={(e) => e.stopPropagation()}>
+        {children}
+      </div>
+    </div>
+  );
+}
 
 const chipMatches = (chip, lead) => {
   if (chip.archived) return !!lead.archived_at;
@@ -124,7 +139,10 @@ export default function OutreachView() {
   const batchLeads = leads.filter((l) => selected.has(l.id));
   const allQueued = batchLeads.length > 0 && batchLeads.every((l) => l.status === 'queued' && !l.archived_at && l.geography === geography);
   const weekly = sending?.weekly;
-  const withinCap = weekly?.remaining == null || batchLeads.length <= weekly.remaining;
+  const daily = sending?.daily;
+  // The smaller of this week's and the last 24 hours' room.
+  const sendsLeft = Math.min(weekly?.remaining ?? Infinity, daily?.remaining ?? Infinity);
+  const withinCap = batchLeads.length <= sendsLeft;
   const canSendBatch = !!geography && geography !== 'other' && allQueued && withinCap && !batchRunning && !starting;
   const queuedInGeography = leads.filter((l) => l.status === 'queued' && !l.archived_at && l.geography === geography);
   const selectable = (l) => !!geography && l.status === 'queued' && !l.archived_at && l.geography === geography;
@@ -255,7 +273,7 @@ export default function OutreachView() {
           </select>
           {geography && geography !== 'other' && (
             <button type="button" style={btn('#2563eb', batchRunning || !queuedInGeography.length)} disabled={batchRunning || !queuedInGeography.length}
-              onClick={() => setSelected(new Set(queuedInGeography.slice(0, weekly?.remaining ?? queuedInGeography.length).map((l) => l.id)))}>
+              onClick={() => setSelected(new Set(queuedInGeography.slice(0, sendsLeft).map((l) => l.id)))}>
               Select queued ({queuedInGeography.length})
             </button>
           )}
@@ -265,6 +283,7 @@ export default function OutreachView() {
           {weekly && (
             <span style={{ fontSize: 13, color: weekly.warning ? '#b45309' : '#475569' }}>
               This week {weekly.sent} of {weekly.cap} sent, {weekly.remaining} remaining
+              {daily ? `; last 24 hours ${daily.sent} of ${daily.limit}, ${daily.remaining} remaining` : ''}
             </span>
           )}
         </div>
@@ -272,7 +291,7 @@ export default function OutreachView() {
           {!geography && 'Choose a geography first: a batch never mixes geographies.'}
           {geography === 'other' && 'Leads with geography Other have no approved copy and cannot be sent.'}
           {geography && geography !== 'other' && !batchLeads.length && 'Tick the queued leads to send (only queued leads of this geography can be ticked).'}
-          {batchLeads.length > 0 && !withinCap && ` Only ${weekly.remaining} sends are left this week.`}
+          {batchLeads.length > 0 && !withinCap && ` Only ${sendsLeft} sends are left (the weekly cap and the daily limit both count).`}
           {sending?.paused && ' Sending is paused (red banner at the top): a batch is refused until it is resumed.'}
         </div>
         {batchMessage && <div style={errorBox}>{batchMessage}</div>}
@@ -323,7 +342,8 @@ export default function OutreachView() {
           </thead>
           <tbody>
             {visible.map((l) => (
-              <tr key={l.id} style={{ borderBottom: '1px solid #f1f5f9', cursor: 'pointer' }} onClick={() => setOpenId(l.id)}>
+              <tr key={l.id} style={{ borderBottom: '1px solid #f1f5f9', cursor: 'pointer' }} onClick={() => setOpenId(l.id)}
+                tabIndex={0} aria-label={`Open ${l.company || l.email || `lead ${l.id}`}`} onKeyDown={(e) => onRowKey(e, () => setOpenId(l.id))}>
                 <td style={{ padding: 8 }} onClick={(e) => e.stopPropagation()}>
                   {selectable(l) && (
                     <input type="checkbox" checked={selected.has(l.id)} disabled={batchRunning} onChange={() => toggle(l.id)} />
@@ -384,7 +404,8 @@ export default function OutreachView() {
           <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
             <tbody>
               {fu.followups.map((r) => (
-                <tr key={r.id} style={{ borderBottom: '1px solid #f1f5f9', cursor: 'pointer' }} onClick={() => setOpenId(r.id)}>
+                <tr key={r.id} style={{ borderBottom: '1px solid #f1f5f9', cursor: 'pointer' }} onClick={() => setOpenId(r.id)}
+                  tabIndex={0} aria-label={`Open ${r.company || r.email || `lead ${r.id}`}`} onKeyDown={(e) => onRowKey(e, () => setOpenId(r.id))}>
                   <td style={{ padding: 6, fontWeight: 600 }}>{r.company || r.instagram_handle || r.email}</td>
                   <td style={{ padding: 6, color: '#475569' }}>{r.email}</td>
                   <td style={{ padding: 6 }}>{r.status_label}</td>
@@ -413,10 +434,7 @@ export default function OutreachView() {
       </div>
 
       {off && (
-        <div style={{ position: 'fixed', inset: 0, background: 'rgba(2,6,23,0.6)', zIndex: 30, display: 'flex', alignItems: 'center', justifyContent: 'center' }}
-          onClick={() => !off.busy && setOff(null)}>
-          <div className="glass" style={{ width: 'min(860px, 96vw)', maxHeight: '86vh', overflowY: 'auto', padding: 20, display: 'flex', flexDirection: 'column', gap: 10 }}
-            onClick={(e) => e.stopPropagation()}>
+        <DialogFrame label="Archive off target leads" onClose={() => { if (!off.busy) setOff(null); }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
               <h3 style={{ margin: 0 }}>Archive off target leads</h3>
               <button type="button" title="Close" style={{ background: 'transparent', border: 'none', cursor: 'pointer', color: '#64748b' }} onClick={() => setOff(null)}><X size={18} /></button>
@@ -465,8 +483,7 @@ export default function OutreachView() {
                 </button>
               </div>
             )}
-          </div>
-        </div>
+        </DialogFrame>
       )}
 
       {openId && (

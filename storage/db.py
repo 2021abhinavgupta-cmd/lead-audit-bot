@@ -698,6 +698,26 @@ def set_history_delivery_status(history_id: int, status: str) -> bool:
         conn.close()
 
 
+def latest_history_row(email: str, variant_prefix: str) -> dict | None:
+    """The newest email_history row to this address (main recipient,
+    lowercased and trimmed) whose variant starts with variant_prefix."""
+    address = (email or "").strip().lower()
+    if not address:
+        return None
+    init_db()
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    try:
+        row = conn.execute(
+            "SELECT * FROM email_history WHERE lower(trim(COALESCE(target_email, ''))) = ? "
+            "AND COALESCE(variant, '') LIKE ? ORDER BY id DESC LIMIT 1",
+            (address, variant_prefix.replace("%", "") + "%"),
+        ).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
 def has_been_emailed(email: str, *, exclude_history_ids=()) -> bool:
     """True when email_history holds any send (any variant, including a
     "delivery unknown" one) to this address, as the main recipient or as a

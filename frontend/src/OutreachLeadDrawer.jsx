@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { X, Loader2, Check, Ban, ListPlus, ListMinus, RotateCcw, FileText, Archive, ArchiveRestore, Save } from 'lucide-react';
 import {
   getLead, patchLead, queueLead, unqueueLead, archiveLead, unarchiveLead, retryLead, resolveDelivery, pdfBlobUrl,
@@ -6,7 +6,7 @@ import {
 } from './outreachApi';
 import { errText, errCode } from './apiErrors';
 import OutreachAuditEditor from './OutreachAuditEditor.jsx';
-import { darkInput, btn, LOCKED_STATUSES, wordCount, fmtTime, label } from './outreachUi';
+import { darkInput, btn, LOCKED_STATUSES, wordCount, fmtTime, label, useDialog } from './outreachUi';
 
 const TEXT_FIELDS = [
   ['company', 'Company'], ['contact_name', 'Contact name'], ['contact_role', 'Contact role'],
@@ -59,10 +59,17 @@ export default function OutreachLeadDrawer({ leadId, meta, onClose, onChanged })
   const [notSentText, setNotSentText] = useState('');
   const [pdfUrl, setPdfUrl] = useState('');
   const [auditDirty, setAuditDirty] = useState(false);
+  // The sha256 of the PDF behind pdfUrl: a requeue, unqueue or edit changes
+  // or clears it, and the old link is dropped (its object URL revoked).
+  const pdfShaRef = useRef(null);
 
   const load = useCallback(async () => {
     try {
       const data = await getLead(leadId);
+      if (pdfShaRef.current !== null && pdfShaRef.current !== (data.lead.pdf_sha256 || '')) {
+        pdfShaRef.current = null;
+        setPdfUrl('');
+      }
       setLead(data.lead);
       setBlockers(data.blockers || []);
       setFields(fieldsFrom(data.lead));
@@ -91,6 +98,8 @@ export default function OutreachLeadDrawer({ leadId, meta, onClose, onChanged })
     } catch (err) {
       setMessage(describe(err));
       if (errCode(err) === 'confirm_not_sent') setNeedsConfirm(true);
+      // The server knows the mail server accepted it: nothing to confirm.
+      if (errCode(err) === 'known_sent') setNotSentText('');
     } finally {
       setBusy('');
       await load();
@@ -107,6 +116,14 @@ export default function OutreachLeadDrawer({ leadId, meta, onClose, onChanged })
   }
 
   const locked = LOCKED_STATUSES.includes(lead.status);
+  // A recorded touch2_due_at means day 1 went: the doubt is about day 4.
+  const day4Doubt = !!lead.touch2_due_at;
+  const touchName = day4Doubt ? 'the day 4 follow-up' : 'the day 1 email';
+  // A lead with a day 1 on record is never emailed again, so never retried.
+  const dayOneOnRecord = !!(lead.touch1_history_id || lead.touch1_message_id);
+  const day4Body = lead.body_2 && meta?.followup_attach_pdf === false && meta?.day4_pdf_line
+    ? lead.body_2.split('\n\n').filter((p) => p.trim() !== meta.day4_pdf_line).join('\n\n')
+    : lead.body_2;
   const archived = !!lead.archived_at;
   const statusLabel = label(meta?.statuses, lead.status);
   const industries = meta?.industries || {};
@@ -151,12 +168,15 @@ export default function OutreachLeadDrawer({ leadId, meta, onClose, onChanged })
     });
   };
   const resolveNotSent = () => run('resolve', async () => {
-    await resolveDelivery(lead.id, 'not_sent', notSentText);
+    const updated = await resolveDelivery(lead.id, 'not_sent', notSentText);
     setNotSentText('');
-    return 'Recorded as not sent. The lead is Failed; you can retry it.';
+    return updated.status === 'inactive'
+      ? 'Recorded as not sent. The sequence is over (Inactive): nothing more goes to this person.'
+      : 'Recorded as not sent. The lead is Failed; you can retry it.';
   });
   const openPdf = () => run('pdf', async () => {
     const url = await pdfBlobUrl(lead.id);
+    pdfShaRef.current = lead.pdf_sha256 || '';
     setPdfUrl(url);
     return '';
   });
@@ -179,9 +199,9 @@ export default function OutreachLeadDrawer({ leadId, meta, onClose, onChanged })
 
       {lead.status === 'check_delivery' && (
         <div style={{ ...panel, borderColor: '#f59e0b' }}>
-          <h4 style={h4}>Check delivery</h4>
+          <h4 style={h4}>Check delivery: {touchName}</h4>
           <div style={{ color: '#fde68a', fontSize: 12 }}>
-            It is not certain this email went out. Look at History and the outreach mailbox Sent folder, then record what
+            It is not certain {touchName} went out. Look at History and the outreach mailbox Sent folder, then record what
             you found. Nothing is sent from here.
           </div>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
@@ -195,23 +215,32 @@ export default function OutreachLeadDrawer({ leadId, meta, onClose, onChanged })
               <Ban size={13} /> It was not sent
             </button>
           </div>
-          <div style={muted}>Not sent only after you checked: the lead then becomes Failed and can be retried, which emails this person.</div>
+          <div style={muted}>
+            {day4Doubt
+              ? 'Not sent only after you checked: it ends the sequence (Inactive). The day 4 follow-up is never sent later and nothing else goes to this person.'
+              : 'Not sent only after you checked: the lead then becomes Failed and can be retried, which emails this person.'}
+          </div>
         </div>
       )}
 
       {lead.status === 'failed' && (
         <div style={{ ...panel, borderColor: '#f87171' }}>
           <h4 style={h4}>Failed</h4>
-          {showConfirmBox && (
+          {dayOneOnRecord && (
+            <div style={muted}>Day 1 is on record for this lead, so it is never emailed again: there is no retry.</div>
+          )}
+          {!dayOneOnRecord && showConfirmBox && (
             <label style={{ display: 'flex', gap: 8, color: '#fde68a', fontSize: 12, alignItems: 'flex-start' }}>
               <input type="checkbox" checked={confirmNotSent} onChange={(e) => setConfirmNotSent(e.target.checked)} />
               This send reached the mail server. I checked History and the outreach mailbox Sent folder: it was not sent.
             </label>
           )}
-          <button type="button" style={{ ...btn('#f59e0b', !!busy || (showConfirmBox && !confirmNotSent)), alignSelf: 'flex-start' }}
-            disabled={!!busy || (showConfirmBox && !confirmNotSent)} onClick={retry}>
-            <RotateCcw size={13} /> Retry (queue again)
-          </button>
+          {!dayOneOnRecord && (
+            <button type="button" style={{ ...btn('#f59e0b', !!busy || (showConfirmBox && !confirmNotSent)), alignSelf: 'flex-start' }}
+              disabled={!!busy || (showConfirmBox && !confirmNotSent)} onClick={retry}>
+              <RotateCcw size={13} /> Retry (queue again)
+            </button>
+          )}
         </div>
       )}
 
@@ -297,7 +326,7 @@ export default function OutreachLeadDrawer({ leadId, meta, onClose, onChanged })
               {busy === 'pdf' ? <Loader2 size={13} className="spin" /> : <FileText size={13} />} Load PDF
             </button>
           )}
-          {pdfUrl && (
+          {pdfUrl && lead.pdf_sha256 && (
             <>
               <a href={pdfUrl} target="_blank" rel="noreferrer" style={{ ...btn('#a78bfa'), textDecoration: 'none' }}>Open PDF</a>
               <a href={pdfUrl} download={`outreach-lead-${lead.id}-audit.pdf`} style={{ ...btn('#a78bfa'), textDecoration: 'none' }}>Download PDF</a>
@@ -312,7 +341,9 @@ export default function OutreachLeadDrawer({ leadId, meta, onClose, onChanged })
         <div style={muted}>Queue the lead to see the day 1 and day 4 emails exactly as they will be sent.</div>
       )}
       {lead.subject_2 && lead.body_2 && (
-        <CopyPreview title="Day 4 follow-up (sent only if there is no reply)" subject={lead.subject_2} body={lead.body_2} />
+        <CopyPreview
+          title={`Day 4 follow-up (sent only if there is no reply${meta?.followup_attach_pdf === false ? '; the PDF is not attached' : ', with the PDF attached'})`}
+          subject={lead.subject_2} body={day4Body} />
       )}
       {lead.touch1_sent_at && (
         <div style={muted}>
@@ -346,11 +377,15 @@ export default function OutreachLeadDrawer({ leadId, meta, onClose, onChanged })
   );
 }
 
+// The drawer: a modal dialog that takes focus, closes on Escape and gives
+// focus back to the row that opened it.
 function Shell({ title, onClose, children }) {
+  const ref = useDialog(onClose);
   return (
     <div style={{ position: 'fixed', inset: 0, background: 'rgba(2,6,23,0.7)', zIndex: 30, display: 'flex', justifyContent: 'flex-end' }}
       onClick={onClose}>
-      <div style={{ width: 'min(720px, 98vw)', background: '#0f172a', borderLeft: '1px solid rgba(255,255,255,0.15)', padding: 20, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 12, color: '#e2e8f0' }}
+      <div ref={ref} tabIndex={-1} role="dialog" aria-modal="true" aria-label={title || 'Outreach lead'}
+        style={{ width: 'min(720px, 98vw)', background: '#0f172a', borderLeft: '1px solid rgba(255,255,255,0.15)', padding: 20, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 12, color: '#e2e8f0', outline: 'none' }}
         onClick={(e) => e.stopPropagation()}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
           <h3 style={{ margin: 0, color: '#fff' }}>{title || 'Outreach lead'}</h3>

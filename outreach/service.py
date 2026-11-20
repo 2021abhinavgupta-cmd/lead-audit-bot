@@ -682,4 +682,7 @@ def meta() -> dict:
         "statuses": {s: STATUS_LABELS.get(s, s) for s in leads.STATUSES},
         "min_send_score": leads.MIN_SEND_SCORE,
         "audit_max_age_days": int(getattr(config, "OUTREACH_AUDIT_MAX_AGE_DAYS", 14) or 14),
+        # The day 4 preview leaves out the PDF line when the follow-up goes without it.
+        "followup_attach_pdf": bool(getattr(config, "OUTREACH_FOLLOWUP_ATTACH_PDF", True)),
+        "day4_pdf_line": outreach_copy.DAY4_PDF_LINE,
     }

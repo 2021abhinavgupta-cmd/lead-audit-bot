@@ -121,19 +121,20 @@ export default function SendingBanner() {
 
   return (
     <div role="status" style={{
+      // Dark green on the pale green bar: readable (WCAG AA) on the light page.
       background: 'rgba(16, 185, 129, 0.15)', borderBottom: '1px solid rgba(16, 185, 129, 0.4)',
-      color: '#d1fae5', padding: '6px 24px', fontSize: 13, zIndex: 11,
+      color: '#065f46', padding: '6px 24px', fontSize: 13, zIndex: 11,
       display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 12, justifyContent: 'space-between',
     }}>
       <div>
         Sending is on, from <strong>{status.outreach?.from_email || 'the configured sender'}</strong>.
-        {error && <span style={{ marginLeft: 8, color: '#fecaca' }}>{error}</span>}
+        {error && <span style={{ marginLeft: 8, color: '#b91c1c' }}>{error}</span>}
         {connectionLine}
         <WeeklyCounter weekly={status?.weekly} onSaved={setStatus} />
       </div>
       <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-        <BannerButton label="Test connection" icon={PlugZap} busy={testing} onClick={testConnection} disabled={testing} />
-        <BannerButton label="Pause now" icon={Pause} busy={busy} onClick={() => setPaused(true)} disabled={busy} />
+        <BannerButton label="Test connection" icon={PlugZap} busy={testing} onClick={testConnection} disabled={testing} onLight />
+        <BannerButton label="Pause now" icon={Pause} busy={busy} onClick={() => setPaused(true)} disabled={busy} onLight />
       </div>
     </div>
   );
@@ -228,15 +229,19 @@ const linkButton = {
   background: 'rgba(255,255,255,0.12)', color: 'inherit', fontSize: 12, fontWeight: 600, cursor: 'pointer',
 };
 
-function BannerButton({ label, icon: Icon, busy, onClick, disabled }) {
+// onLight: the button sits on the pale green "sending is on" bar, so it
+// uses dark green text instead of white.
+function BannerButton({ label, icon: Icon, busy, onClick, disabled, onLight = false }) {
+  const fg = onLight ? '#065f46' : '#fff';
   return (
     <button
       type="button" onClick={onClick} disabled={disabled}
       style={{
         display: 'inline-flex', alignItems: 'center', gap: 6, padding: '6px 14px',
-        borderRadius: 8, border: '1px solid rgba(255,255,255,0.35)',
-        background: disabled ? 'rgba(255,255,255,0.08)' : 'rgba(255,255,255,0.18)',
-        color: disabled ? 'rgba(255,255,255,0.5)' : '#fff', fontSize: 13, fontWeight: 600,
+        borderRadius: 8, border: onLight ? '1px solid rgba(6, 95, 70, 0.45)' : '1px solid rgba(255,255,255,0.35)',
+        background: onLight ? (disabled ? 'rgba(255,255,255,0.4)' : 'rgba(255,255,255,0.75)')
+          : (disabled ? 'rgba(255,255,255,0.08)' : 'rgba(255,255,255,0.18)'),
+        color: fg, opacity: disabled ? 0.55 : 1, fontSize: 13, fontWeight: 600,
         cursor: disabled ? 'not-allowed' : 'pointer', whiteSpace: 'nowrap',
       }}
     >

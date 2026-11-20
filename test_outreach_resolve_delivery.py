@@ -130,15 +130,99 @@ async def test_sent_on_a_day4_check_ends_the_sequence(env):
     assert out["touch1_history_id"] == lead["touch1_history_id"]
 
 
-async def test_not_sent_on_a_day4_check_fails_and_keeps_day1(env):
+async def test_not_sent_on_a_day4_check_ends_the_sequence_inactive_and_keeps_day1(env):
     lead, history_id = await _day4_check(env)
     out = runner.resolve_delivery(lead["id"], "not_sent", confirm_text="NOT SENT")
-    assert out["status"] == "failed" and out["reached_transport"] is False
+    # a lead with a day 1 is never emailed again: the sequence ends, no retry
+    assert out["status"] == "inactive" and out["reached_transport"] is False
+    assert "not sent" in out["inactive_reason"].lower()
     assert out["touch1_history_id"] == lead["touch1_history_id"]
     rows = {r["id"]: r for r in _history()}
     assert rows[history_id]["delivery_status"] == "confirmed_not_sent"
     assert rows[lead["touch1_history_id"]]["delivery_status"] == "confirmed_sent"
     assert db.has_been_emailed(lead["email"]), "day 1 still went"
+
+
+# ---------------------------------------------------------------- review fixes (round 1)
+
+async def test_not_sent_is_refused_when_the_server_accepted_day1(env, monkeypatch):
+    ids = await _queued(1)
+    real = db.log_email
+
+    def broken(*a, **k):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(db, "log_email", broken)
+    sender = RecordingSender()
+    assert runner._send_one(ids[0], 1, sender) == "stopped:history_failed"
+    monkeypatch.setattr(db, "log_email", real)
+    with pytest.raises(runner.service.FlowError) as raised:
+        runner.resolve_delivery(ids[0], "not_sent", confirm_text="NOT SENT")
+    assert raised.value.status_code == 409 and raised.value.detail["code"] == "known_sent"
+    msg = raised.value.detail["message"]
+    assert "accepted" in msg and sender.sent[0]["message_id"] in msg and "cannot be marked as not sent" in msg
+    assert store.get_lead(ids[0])["status"] == "check_delivery"
+
+
+async def test_not_sent_is_refused_when_history_shows_a_normal_day1_send(env):
+    lead = await _unknown_day1(env)
+    [row] = _history()
+    _set_history(row["id"], delivery_status=None)  # an accepted send
+    with pytest.raises(runner.service.FlowError) as raised:
+        runner.resolve_delivery(lead["id"], "not_sent", confirm_text="NOT SENT")
+    assert raised.value.detail["code"] == "known_sent"
+
+
+async def test_not_sent_is_refused_when_the_day4_was_accepted(env):
+    lead, history_id = await _day4_check(env)
+    _set_history(history_id, delivery_status=None)
+    with pytest.raises(runner.service.FlowError) as raised:
+        runner.resolve_delivery(lead["id"], "not_sent", confirm_text="NOT SENT")
+    assert raised.value.detail["code"] == "known_sent"
+    _force_status(lead["id"], touch2_sent_at="2026-11-18 05:00:00")
+    _set_history(history_id, delivery_status="unknown")
+    with pytest.raises(runner.service.FlowError) as raised:
+        runner.resolve_delivery(lead["id"], "not_sent", confirm_text="NOT SENT")
+    assert raised.value.detail["code"] == "known_sent"
+
+
+async def test_sent_reuses_the_latest_day1_row_for_the_address(env):
+    lead = await _unknown_day1(env)
+    [row] = _history()
+    _force_status(lead["id"], touch1_history_id=None, touch1_message_id=None)
+    out = runner.resolve_delivery(lead["id"], "sent")
+    assert len(_history()) == 1, "the existing day 1 row is reused, not a second one written"
+    assert out["touch1_history_id"] == row["id"] and out["touch1_message_id"] == row["message_id"]
+
+
+async def test_two_sent_resolutions_write_at_most_one_history_row(env, monkeypatch):
+    ids = await _queued(1)
+    real = db.log_email
+
+    def broken(*a, **k):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(db, "log_email", broken)
+    assert runner._send_one(ids[0], 1, RecordingSender()) == "stopped:history_failed"
+    monkeypatch.setattr(db, "log_email", real)
+    stale = store.get_lead(ids[0])
+    runner.resolve_delivery(ids[0], "sent")
+    # a second request that read the lead before the first one finished
+    monkeypatch.setattr(runner.service, "_load", lambda lead_id: dict(stale))
+    with pytest.raises(runner.service.FlowError) as raised:
+        runner.resolve_delivery(ids[0], "sent")
+    assert raised.value.detail["code"] == "lead_changed"
+    assert len(_history()) == 1
+
+
+def test_meta_says_whether_the_followup_attaches_the_pdf(env, monkeypatch):
+    from outreach import service
+    monkeypatch.setattr(service.config, "OUTREACH_FOLLOWUP_ATTACH_PDF", False, raising=False)
+    assert service.meta()["followup_attach_pdf"] is False
+    monkeypatch.setattr(service.config, "OUTREACH_FOLLOWUP_ATTACH_PDF", True, raising=False)
+    assert service.meta()["followup_attach_pdf"] is True
+    from outreach import copy as outreach_copy
+    assert service.meta()["day4_pdf_line"] == outreach_copy.DAY4_PDF_LINE
 
 
 # ---------------------------------------------------------------- refusals
