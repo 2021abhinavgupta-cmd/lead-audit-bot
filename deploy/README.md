@@ -56,7 +56,8 @@ Prerequisites on the laptop:
    Before uploading, the run marks what each screenshot points at with
    `deploy/annotate_shot.py` (Pillow, no network): `python deploy/annotate_shot.py IN.png
    OUT.png --box x,y,w,h [--box ...] [--arrow x1,y1,x2,y2] [--label "text" at x,y]` draws
-   red (#e11d48) 4 px boxes and arrows and a short white on red label. It reads and
+   red (#e11d48) 4 px boxes and arrows and a short white on red label (a label with any
+   digit is refused: it is not copy checked, so numbers go in the caption). It reads and
    writes only `.png`/`.jpg` files inside the repo's `data/` folder (real path checked,
    never into `data/outreach_shots/`). You can use it by hand the same way. The client
    PDF shows each finding's screenshots under its text with the caption (at most 3 a

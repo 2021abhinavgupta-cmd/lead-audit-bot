@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback } from 'react';
-import { Loader2, Plus, Trash2, ArrowUp, ArrowDown, Upload, Save } from 'lucide-react';
-import { getAudit, putAudit, uploadScreenshot, screenshotBlobUrl, SCREENSHOT_TYPES } from './outreachApi';
+import { Loader2, Plus, Trash2, ArrowUp, ArrowDown, Save } from 'lucide-react';
+import { getAudit, putAudit } from './outreachApi';
 import { errText } from './apiErrors';
 import { darkInput, btn, solidBtn, wordCount, todayIst } from './outreachUi';
 
@@ -8,6 +8,7 @@ import { darkInput, btn, solidBtn, wordCount, todayIst } from './outreachUi';
 // breakdown and the client PDF are built from. The backend checks every copy
 // rule on save and answers 422 with the full list of problems; nothing is
 // saved until the list is empty. Read only while the lead is mid sequence.
+// Screenshots are listed, added and deleted in OutreachScreenshots.jsx.
 
 const MAX_FINDINGS = 8;
 const MAX_OBSERVATION_WORDS = 35;
@@ -99,35 +100,6 @@ function Field({ name, children, problems }) {
   );
 }
 
-// A stored screenshot, fetched with the API key (never a public URL).
-function Thumb({ leadId, shot }) {
-  const [url, setUrl] = useState('');
-  const [error, setError] = useState('');
-  useEffect(() => {
-    let alive = true;
-    let made = '';
-    screenshotBlobUrl(leadId, shot.file)
-      .then((u) => { made = u; if (alive) setUrl(u); else URL.revokeObjectURL(u); })
-      .catch((err) => { if (alive) setError(errText(err)); });
-    return () => { alive = false; if (made) URL.revokeObjectURL(made); };
-  }, [leadId, shot.file]);
-  return (
-    <div style={{ width: 150, display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11, color: '#94a3b8' }}>
-      {url ? (
-        <a href={url} target="_blank" rel="noreferrer" title="Open the full screenshot">
-          <img src={url} alt={shot.caption || 'Screenshot'} style={{ width: 150, height: 100, objectFit: 'cover', borderRadius: 6, border: '1px solid rgba(255,255,255,0.15)' }} />
-        </a>
-      ) : (
-        <div style={{ width: 150, height: 100, borderRadius: 6, border: '1px dashed rgba(255,255,255,0.2)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-          {error ? 'Could not load' : <Loader2 size={14} className="spin" />}
-        </div>
-      )}
-      <span>{shot.finding ? `Finding ${shot.finding}` : 'No finding'}{shot.caption ? `: ${shot.caption}` : ''}</span>
-      {error && <span style={{ color: '#fca5a5' }}>{error}</span>}
-    </div>
-  );
-}
-
 export default function OutreachAuditEditor({ lead, onSaved, onDirty }) {
   const leadId = lead.id;
   const readOnly = READ_ONLY_STATUSES.includes(lead.status);
@@ -140,11 +112,6 @@ export default function OutreachAuditEditor({ lead, onSaved, onDirty }) {
   const [problems, setProblems] = useState([]);
   const [message, setMessage] = useState('');
   const [note, setNote] = useState('');
-  const [shotFile, setShotFile] = useState(null);
-  const [shotCaption, setShotCaption] = useState('');
-  const [shotFinding, setShotFinding] = useState('');
-  const [uploading, setUploading] = useState(false);
-  const [shotMessage, setShotMessage] = useState('');
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -215,28 +182,9 @@ export default function OutreachAuditEditor({ lead, onSaved, onDirty }) {
     }
   };
 
-  const upload = async () => {
-    setUploading(true);
-    setShotMessage('');
-    try {
-      await uploadScreenshot(leadId, shotFile, shotCaption, shotFinding || null);
-      const data = await getAudit(leadId);
-      setManual(data.manual);
-      setShotFile(null);
-      setShotCaption('');
-      setShotFinding('');
-      setShotMessage('Screenshot added.');
-    } catch (err) {
-      setShotMessage(err?.response ? errText(err) : (err?.message || 'Upload failed.'));
-    } finally {
-      setUploading(false);
-    }
-  };
-
   const obsWords = wordCount(form.brand_observation);
   const obsDash = DASH_RE.test(form.brand_observation);
   const savedFindings = (manual?.findings || []).length;
-  const shots = manual?.screenshots || [];
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
@@ -383,34 +331,6 @@ export default function OutreachAuditEditor({ lead, onSaved, onDirty }) {
           {!dirty && manual && <span style={{ color: '#94a3b8', fontSize: 12 }}>Saved audit from {String(manual.audited_on || '').slice(0, 10)}</span>}
         </div>
       )}
-
-      <div style={{ borderTop: '1px solid rgba(255,255,255,0.1)', paddingTop: 10, display: 'flex', flexDirection: 'column', gap: 8 }}>
-        <div style={{ color: '#e2e8f0', fontSize: 13, fontWeight: 600 }}>Screenshots ({shots.length})</div>
-        {shots.length > 0 && (
-          <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
-            {shots.map((s) => <Thumb key={s.file} leadId={leadId} shot={s} />)}
-          </div>
-        )}
-        {!manual && <div style={{ color: '#94a3b8', fontSize: 12 }}>Save the manual audit first, then add screenshots.</div>}
-        {manual && !readOnly && (
-          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
-            <input type="file" accept={SCREENSHOT_TYPES.join(',')} disabled={uploading}
-              onChange={(e) => { setShotFile(e.target.files?.[0] || null); setShotMessage(''); }}
-              style={{ color: '#cbd5e1', fontSize: 12, maxWidth: 220 }} />
-            <input style={{ ...darkInput, flex: '1 1 140px' }} placeholder="Caption (for you, not sent)" value={shotCaption}
-              onChange={(e) => setShotCaption(e.target.value)} />
-            <select style={darkInput} value={shotFinding} onChange={(e) => setShotFinding(e.target.value)}>
-              <option value="">No finding</option>
-              {Array.from({ length: savedFindings }, (_, k) => <option key={k} value={k + 1}>Finding {k + 1}</option>)}
-            </select>
-            <button type="button" style={btn('#38bdf8', uploading || !shotFile)} disabled={uploading || !shotFile} onClick={upload}>
-              {uploading ? <Loader2 size={12} className="spin" /> : <Upload size={12} />} Upload
-            </button>
-            <span style={{ color: '#94a3b8', fontSize: 11, flexBasis: '100%' }}>PNG or JPEG, at most 5 MB.</span>
-          </div>
-        )}
-        {shotMessage && <div style={{ color: shotMessage === 'Screenshot added.' ? '#6ee7b7' : '#fca5a5', fontSize: 12 }}>{shotMessage}</div>}
-      </div>
     </div>
   );
 }

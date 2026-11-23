@@ -8,22 +8,33 @@ import { errText } from './apiErrors';
 import OutreachLeadDrawer from './OutreachLeadDrawer.jsx';
 import RepliesPanel, { AnalyticsTable } from './RepliesPanel.jsx';
 import { card, btn, solidBtn, input, errorBox, warnBox, okBox, fmtTime, label, useDialog, onRowKey } from './outreachUi';
+import { rowStrip, TONES } from './outreachNext';
 
 // The outreach pipeline (owner brief, D1 to D8): leads added from Social,
 // Full Audit or Import, researched and audited by hand, queued (copy and PDF
 // rendered by the server), then sent in batches of one geography. Every
 // email text shown here comes from the server; nothing here writes copy.
 
+// Plain names for the list filters (the status codes stay in "Details").
 const CHIPS = [
   { key: 'all', label: 'All', statuses: null },
-  { key: 'needs_research', label: 'Needs Research', statuses: ['needs_research'] },
-  { key: 'ready', label: 'Ready', statuses: ['ready'] },
-  { key: 'queued', label: 'Queued', statuses: ['queued'] },
-  { key: 'sent', label: 'Sent', statuses: ['sending_1', 'sent_1', 'sending_2'] },
-  { key: 'inactive', label: 'Inactive', statuses: ['inactive'] },
-  { key: 'replied', label: 'Replied - Manual', statuses: ['replied_manual'] },
+  { key: 'needs_research', label: 'No Instagram yet', statuses: ['needs_research'] },
+  { key: 'ready', label: 'Draft (audit, make emails)', statuses: ['ready'] },
+  { key: 'queued', label: 'Ready to send', statuses: ['queued'] },
+  { key: 'sent', label: 'Sent, waiting', statuses: ['sending_1', 'sent_1', 'sending_2'] },
+  { key: 'inactive', label: 'Finished, no reply', statuses: ['inactive'] },
+  { key: 'replied', label: 'Replied', statuses: ['replied_manual'] },
   { key: 'attention', label: 'Needs attention', statuses: ['failed', 'check_delivery', 'bounced', 'unsubscribed'] },
   { key: 'archived', label: 'Archived', archived: true },
+];
+
+// The whole flow in five steps, shown (collapsible) at the top of the list.
+const HOW_IT_WORKS = [
+  ['Find', 'Leads come from Find leads (step 1 in the menu), Import or by hand below. Each gets a score out of 5 from its Instagram.'],
+  ['Audit', 'Claude opens the website and the public Instagram, records only the numbers it can see, and writes one observation and 3 to 5 findings.'],
+  ['Make emails', 'Make emails writes the first email, the follow-up and the PDF from the audit. Nothing is sent.'],
+  ['You read and send', 'You read both emails, then send a group: the ready leads of one country, one at a time, a few minutes apart.'],
+  ['Follow-ups and replies', 'Day 4, only if there is no reply, one follow-up goes with the PDF. Any reply stops it; you answer replies by hand. Never a third email.'],
 ];
 
 const SKIP_TEXT = {
@@ -290,22 +301,24 @@ export default function OutreachView({ unreadReplies = 0, onUnreadChange }) {
 
       {tab === 'leads' && (<>
 
+      <HowItWorks />
+
       <div style={{ ...card, display: 'flex', flexDirection: 'column', gap: 10 }}>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-          <b style={{ fontSize: 14 }}>Send a batch</b>
+          <b style={{ fontSize: 14 }}>Send a group</b>
           <select style={input} value={geography} onChange={(e) => chooseGeography(e.target.value)} disabled={batchRunning}>
-            <option value="">Choose one geography</option>
+            <option value="">Choose one country</option>
             {Object.entries(geographies).filter(([k]) => k !== 'other').map(([k, v]) => <option key={k} value={k}>{v}</option>)}
             <option value="other">Other (cannot be sent)</option>
           </select>
           {geography && geography !== 'other' && (
             <button type="button" style={btn('#2563eb', batchRunning || !queuedInGeography.length)} disabled={batchRunning || !queuedInGeography.length}
               onClick={() => setSelected(new Set(queuedInGeography.slice(0, sendsLeft).map((l) => l.id)))}>
-              Select queued ({queuedInGeography.length})
+              Tick all ready to send ({queuedInGeography.length})
             </button>
           )}
           <button type="button" style={solidBtn('#10b981', !canSendBatch)} disabled={!canSendBatch} onClick={sendBatch}>
-            {starting ? <Loader2 size={14} className="spin" /> : <Send size={14} />} Send day 1 to {batchLeads.length} selected
+            {starting ? <Loader2 size={14} className="spin" /> : <Send size={14} />} Send first email to {batchLeads.length} ticked
           </button>
           {weekly && (
             <span style={{ fontSize: 13, color: weekly.warning ? '#b45309' : '#475569' }}>
@@ -316,11 +329,11 @@ export default function OutreachView({ unreadReplies = 0, onUnreadChange }) {
           )}
         </div>
         <div style={{ fontSize: 12, color: '#64748b' }}>
-          {!geography && 'Choose a geography first: a batch never mixes geographies.'}
-          {geography === 'other' && 'Leads with geography Other have no approved copy and cannot be sent.'}
-          {geography && geography !== 'other' && !batchLeads.length && 'Tick the queued leads to send (only queued leads of this geography can be ticked).'}
-          {batchLeads.length > 0 && !withinCap && ` Only ${sendsLeft} day 1 sends are left (the weekly cap and the daily limit both count${reserve > 0 ? ', after the follow-ups held back' : ''}).`}
-          {sending?.paused && ' Sending is paused (red banner at the top): a batch is refused until it is resumed.'}
+          {!geography && 'Choose a country first: one send group is always one country (the emails differ per country).'}
+          {geography === 'other' && 'Leads with country Other have no approved email and cannot be sent.'}
+          {geography && geography !== 'other' && !batchLeads.length && 'Tick the leads to send (only leads that are ready to send, of this country, can be ticked).'}
+          {batchLeads.length > 0 && !withinCap && ` Only ${sendsLeft} first emails are left (the weekly cap and the daily limit both count${reserve > 0 ? ', after the follow-ups held back' : ''}).`}
+          {sending?.paused && ' Sending is paused (red banner at the top): a send group is refused until it is resumed.'}
           {prepLocked && ` Weekly prep running, sending controls locked until ${sending.prep_lock.until_hhmm_ist || 'it ends'} IST.`}
         </div>
         {batchMessage && <div style={errorBox}>{batchMessage}</div>}
@@ -328,7 +341,7 @@ export default function OutreachView({ unreadReplies = 0, onUnreadChange }) {
           <div style={progress.running ? warnBox : card}>
             <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', fontSize: 13 }}>
               {progress.running && <Loader2 size={14} className="spin" />}
-              <b>{progress.running ? 'Sending' : 'Last batch'} ({label(geographies, progress.geography)}):</b> {counts}
+              <b>{progress.running ? 'Sending' : 'Last send group'} ({label(geographies, progress.geography)}):</b> {counts}
               {progress.running && progress.current && <span>now {progress.current}</span>}
               {progress.running && progress.next_send_at && <span>next send about {fmtTime(progress.next_send_at)}</span>}
               {progress.running && <button type="button" style={btn('#dc2626')} onClick={stopBatch}><X size={13} /> Stop</button>}
@@ -336,7 +349,7 @@ export default function OutreachView({ unreadReplies = 0, onUnreadChange }) {
             {progress.message && <div style={{ fontSize: 12, marginTop: 6 }}>{progress.message}</div>}
             {(progress.check_delivery || []).length > 0 && (
               <div style={{ fontSize: 12, marginTop: 6 }}>
-                Check delivery needed for lead {progress.check_delivery.join(', ')}: open it under Needs attention.
+                Check if it went out for lead {progress.check_delivery.join(', ')}: open it under Needs attention.
               </div>
             )}
           </div>
@@ -365,8 +378,8 @@ export default function OutreachView({ unreadReplies = 0, onUnreadChange }) {
           <thead>
             <tr style={{ color: '#64748b', textAlign: 'left', borderBottom: '1px solid #e2e8f0' }}>
               <th style={{ padding: 8 }} />
-              <th style={{ padding: 8 }}>Lead</th><th style={{ padding: 8 }}>Email</th><th style={{ padding: 8 }}>Geography</th>
-              <th style={{ padding: 8 }}>Industry</th><th style={{ padding: 8 }}>Score</th><th style={{ padding: 8 }}>Status</th>
+              <th style={{ padding: 8 }}>Lead</th><th style={{ padding: 8 }}>What happens next</th><th style={{ padding: 8 }}>Email</th>
+              <th style={{ padding: 8 }}>Country</th><th style={{ padding: 8 }}>Industry</th><th style={{ padding: 8 }}>Score</th>
             </tr>
           </thead>
           <tbody>
@@ -382,17 +395,17 @@ export default function OutreachView({ unreadReplies = 0, onUnreadChange }) {
                   <div style={{ fontWeight: 600 }}>{l.company || '(no company)'}</div>
                   {l.instagram_handle && <div style={{ color: '#64748b', fontSize: 12 }}>@{l.instagram_handle}</div>}
                 </td>
+                <td style={{ padding: 8 }}>
+                  <StatusStrip lead={l} />
+                  {l.archived_at && <div style={{ color: '#b45309', fontSize: 11 }}>Archived: {label(meta?.archive_reasons, l.archived_reason)}</div>}
+                  {l.last_error && <div style={{ color: '#dc2626', fontSize: 11, maxWidth: 280 }}>{l.last_error}</div>}
+                </td>
                 <td style={{ padding: 8, color: '#475569' }}>{l.email || <span style={{ color: '#b45309' }}>no email</span>}</td>
                 <td style={{ padding: 8 }}>{label(geographies, l.geography)}</td>
                 <td style={{ padding: 8, color: '#475569' }}>
                   {meta?.industries?.[l.industry] || (l.industry ? <span style={{ color: '#b45309' }}>Not approved: {l.industry}</span> : '')}
                 </td>
                 <td style={{ padding: 8, fontWeight: 600, color: (l.score || 0) >= (meta?.min_send_score ?? 4) ? '#059669' : '#64748b' }}>{l.score ?? 0}/5</td>
-                <td style={{ padding: 8 }}>
-                  {label(meta?.statuses, l.status)}
-                  {l.archived_at && <div style={{ color: '#b45309', fontSize: 11 }}>Archived: {label(meta?.archive_reasons, l.archived_reason)}</div>}
-                  {l.last_error && <div style={{ color: '#dc2626', fontSize: 11, maxWidth: 280 }}>{l.last_error}</div>}
-                </td>
               </tr>
             ))}
           </tbody>
@@ -418,8 +431,9 @@ export default function OutreachView({ unreadReplies = 0, onUnreadChange }) {
         <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
           <b style={{ fontSize: 14 }}><Clock size={15} style={{ verticalAlign: 'middle', marginRight: 6 }} />Follow-ups due</b>
           <span style={{ fontSize: 12, color: '#64748b' }}>
-            Day 4 from 10:00 India time, weekdays 09:00 to 19:00, until the end of day 5; after that the lead goes Inactive.
-            The app sends them on its own at 10:30 and 15:30 India time on weekdays; this button sends the due ones now.
+            The one follow-up (with the PDF) goes from 10:00 India time on day 4 until the end of day 5, on weekdays between
+            09:00 and 19:00, and only if they have not replied. The app sends them by itself at 10:30 and 15:30; this button
+            sends the due ones now. If the window passes, the lead is finished (Inactive).
           </span>
           <button type="button" style={{ ...btn('#7c3aed', fuBusy || fuRunning || fu.running), marginLeft: 'auto' }}
             disabled={fuBusy || fuRunning || fu.running || prepLocked} onClick={runDueFollowups}>
@@ -440,7 +454,7 @@ export default function OutreachView({ unreadReplies = 0, onUnreadChange }) {
                   <td style={{ padding: 6 }}>{r.status_label}</td>
                   <td style={{ padding: 6, color: r.due ? '#059669' : '#64748b' }}>{r.due ? 'Due now' : `Due ${fmtTime(r.touch2_due_at)}`}</td>
                   <td style={{ padding: 6, color: r.past_window ? '#dc2626' : '#64748b' }}>
-                    {r.past_window ? 'Window passed: goes Inactive on the next run' : `Last day ${r.abandon_after || ''}`}
+                    {r.past_window ? 'Too late now: it will be marked finished on the next run' : `Last day ${r.abandon_after || ''}`}
                   </td>
                   <td style={{ padding: 6, color: '#b45309' }}>{r.last_error}</td>
                 </tr>
@@ -519,8 +533,56 @@ export default function OutreachView({ unreadReplies = 0, onUnreadChange }) {
 
       {openId && (
         <OutreachLeadDrawer key={openId} leadId={openId} meta={meta} onClose={() => setOpenId(null)}
-          onChanged={() => { loadLeads(); loadFollowups(); }} />
+          onChanged={() => { loadLeads(); loadFollowups(); }}
+          onOpenReplies={() => { setOpenId(null); setTab('replies'); }} />
       )}
     </div>
+  );
+}
+
+// "How this works": the five steps, open the first time, then remembered
+// per browser (a convenience only; it works without storage).
+function HowItWorks() {
+  const [open, setOpen] = useState(() => {
+    try { return localStorage.getItem('outreach.howItWorks') !== 'closed'; } catch { return true; }
+  });
+  const toggle = (value) => {
+    setOpen(value);
+    try { localStorage.setItem('outreach.howItWorks', value ? 'open' : 'closed'); } catch { /* storage blocked */ }
+  };
+  return (
+    <details open={open} onToggle={(e) => toggle(e.currentTarget.open)} style={{ ...card, background: '#fff' }}>
+      <summary style={{ cursor: 'pointer', fontWeight: 700, fontSize: 14, color: 'var(--ink, #1b2236)' }}>
+        How this works: from a lead to a reply in 5 steps
+      </summary>
+      <ol style={{ listStyle: 'none', margin: '12px 0 0', padding: 0, display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: 10 }}>
+        {HOW_IT_WORKS.map(([title, text], i) => (
+          <li key={title} style={{ border: '1px solid var(--line, #dfe3ec)', borderRadius: 10, padding: 10, display: 'flex', flexDirection: 'column', gap: 4 }}>
+            <span style={{ display: 'flex', gap: 8, alignItems: 'center', fontWeight: 700, color: 'var(--ink, #1b2236)', fontSize: 13.5 }}>
+              <span style={{ width: 22, height: 22, borderRadius: 999, background: 'var(--ink, #1b2236)', color: '#fff', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', fontSize: 12 }}>{i + 1}</span>
+              {title}
+            </span>
+            <span style={{ color: 'var(--ink-soft, #4a5370)', fontSize: 12.5, lineHeight: 1.45 }}>{text}</span>
+          </li>
+        ))}
+      </ol>
+      <p style={{ margin: '10px 0 0', color: 'var(--ink-soft, #4a5370)', fontSize: 12.5 }}>
+        Day 1 means the first email; day 4 means the follow-up 4 days later, sent only if there is no reply. Click any lead to see
+        exactly where it is and what to do next.
+      </p>
+    </details>
+  );
+}
+
+// The plain next step on a lead row (same logic as the lead panel banner).
+function StatusStrip({ lead }) {
+  const strip = rowStrip(lead);
+  const tone = TONES[strip.tone] || TONES.todo;
+  return (
+    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, background: tone.bg, color: tone.ink, border: `1px solid ${tone.border}`,
+      borderRadius: 999, padding: '2px 10px', fontSize: 12, fontWeight: 600, whiteSpace: 'nowrap' }}>
+      <span style={{ width: 7, height: 7, borderRadius: 999, background: tone.dot }} />
+      {strip.text}
+    </span>
   );
 }

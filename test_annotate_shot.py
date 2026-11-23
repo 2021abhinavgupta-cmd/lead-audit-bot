@@ -91,3 +91,17 @@ def test_helper_makes_no_network_calls():
     text = (ROOT / "deploy" / "annotate_shot.py").read_text(encoding="utf-8")
     for word in ("urllib", "requests", "http", "socket", "subprocess"):
         assert word not in text
+
+
+def test_label_with_digits_is_refused_because_it_is_not_copy_checked(work):
+    mod = _mod()
+    src = work / "in.png"
+    _white(src)
+    for text in ("35 days quiet", "3x reach", "Posts in 2025", "Only ٣ posts", "Top²"):
+        with pytest.raises(SystemExit) as e:
+            mod.main([str(src), str(work / "o.png"), "--label", text, "--at", "1,1"])
+        assert e.value.code == 2, text
+    assert not (work / "o.png").exists()
+    assert mod.main([str(src), str(work / "o.png"), "--label", "Long posting gap", "--at", "1,1"]) == 0
+    prompt = (ROOT / "deploy" / "weekly-outreach-prompt.md").read_text(encoding="utf-8")
+    assert "no digits" in prompt

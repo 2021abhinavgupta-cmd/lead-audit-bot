@@ -68,6 +68,10 @@ export async function screenshotBlobUrl(id, name) {
   return URL.createObjectURL(r.data);
 }
 
+// Remove one screenshot from the lead's audit (a queued lead goes back to draft). { deleted, unqueued }
+export const deleteScreenshot = (id, name) => axios.delete(`${BASE}/leads/${id}/audit/screenshots/${encodeURIComponent(name)}`)
+  .then((r) => r.data);
+
 // An object URL for the stored client PDF (built when the lead was queued); the caller revokes it.
 export async function pdfBlobUrl(id) {
   const r = await axios.get(`${BASE}/leads/${id}/pdf`, { responseType: 'blob' });
@@ -107,9 +111,9 @@ const SEND_ERROR_HINT = {
   outreach_not_ready: 'Nothing was sent. Finish setting up the outreach mailbox first.',
   weekly_cap: 'Send fewer leads, or wait for the Monday reset (or change the weekly cap in the banner).',
   daily_cap: 'Send fewer leads, or wait until tomorrow.',
-  batch_running: 'Only one batch runs at a time: wait for it to finish or stop it.',
-  mixed_geography: 'A batch is one geography only.',
-  not_queued: 'Refresh the list: only queued leads can be sent.',
+  batch_running: 'Only one send group runs at a time: wait for it to finish or stop it.',
+  mixed_geography: 'A send group is one country only.',
+  not_queued: 'Refresh the list: only leads that are ready to send can be sent.',
   followups_running: 'Wait for the current run to finish.',
   confirm_not_sent: 'Tick the box once you have checked.',
 };

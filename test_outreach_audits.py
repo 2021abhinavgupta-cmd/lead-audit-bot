@@ -810,3 +810,61 @@ def test_long_pdf_without_manual_text_is_byte_identical_to_before():
     assert html == _expected("social_long_pdf_expected.html")
     assert social_pdf.build_long_html(test_social_pdf.body("long", issues=[])) == \
         _expected("social_long_pdf_expected_empty.html")
+
+
+# ---------------------------------------------------------------- screenshot delete (2026-11-23)
+
+def test_screenshot_delete_removes_entry_and_file_and_unqueues(env):
+    lead_id = _lead()
+    _save_audit(lead_id)
+    keep = audits.save_screenshot(lead_id, "a.png", PNG, caption="", finding=1)
+    gone = audits.save_screenshot(lead_id, "b.jpg", JPEG, caption="", finding=2)
+    folder = os.path.realpath(os.path.join(str(env), str(lead_id)))
+    store.update_lead(lead_id, status="queued", subject_1="s", body_1="b", variant_1="outreach-d1-india",
+                      pdf_path="x.pdf", pdf_sha256="ab" * 32, queued_at="2026-11-17 10:00:00")
+    c = _client()
+    url = f"/api/outreach/leads/{lead_id}/audit/screenshots/{gone['file']}"
+    r = c.delete(url)
+    assert r.status_code == 200, r.text
+    assert r.json() == {"deleted": gone["file"], "unqueued": True}
+    files = [s["file"] for s in audits.get_audits(lead_id)["manual"]["screenshots"]]
+    assert files == [keep["file"]]
+    assert sorted(os.listdir(folder)) == [keep["file"]]
+    lead = store.get_lead(lead_id)
+    assert lead["status"] == "ready" and lead["pdf_sha256"] is None and lead["body_1"] is None
+    # twice, an unknown name, a traversal name or another lead's file: 404, nothing removed
+    assert c.delete(url).status_code == 404
+    other = _lead(instagram_handle="other")
+    _save_audit(other)
+    for path in (f"/api/outreach/leads/{lead_id}/audit/screenshots/0123456789abcdef.png",
+                 f"/api/outreach/leads/{lead_id}/audit/screenshots/..%2F..%2Fdatabase.sqlite",
+                 f"/api/outreach/leads/{other}/audit/screenshots/{keep['file']}",
+                 f"/api/outreach/leads/99999/audit/screenshots/{keep['file']}"):
+        assert c.delete(path).status_code in (404, 405), path  # the encoded traversal never routes
+    assert sorted(os.listdir(folder)) == [keep["file"]]
+
+
+def test_screenshot_delete_refused_mid_sequence_and_needs_the_key(env, monkeypatch):
+    lead_id = _lead()
+    _save_audit(lead_id)
+    shot = audits.save_screenshot(lead_id, "a.png", PNG, caption="", finding=1)
+    url = f"/api/outreach/leads/{lead_id}/audit/screenshots/{shot['file']}"
+    store.update_lead(lead_id, status="sent_1")
+    r = _client().delete(url)
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "lead_in_sequence"
+    assert audits.screenshot_path(lead_id, shot["file"])
+    monkeypatch.setattr(app_module.config, "API_KEY", "secret")
+    store.update_lead(lead_id, status="ready")
+    assert TestClient(app_module.app, raise_server_exceptions=False).delete(url).status_code == 401
+    # draft state only: not on the prep key's route table, and wired to its own limiter
+    assert not app_module._prep_key_allows("DELETE", f"/api/outreach/leads/{lead_id}/audit/screenshots/{shot['file']}")
+    calls = [d.call for d in _route("/api/outreach/leads/{lead_id}/audit/screenshots/{name}", "DELETE")
+             .dependant.dependencies]
+    assert app_module.OUTREACH_SHOT_DELETE_RATE_LIMIT in calls and app_module.require_api_key in calls
+
+
+def test_lead_list_says_which_leads_have_a_manual_audit(env):
+    done, todo = _lead(), _lead(instagram_handle="todo", email="b@todo.in")
+    _save_audit(done)
+    rows = {r["id"]: r for r in _client().get("/api/outreach/leads").json()["leads"]}
+    assert rows[done]["has_manual_audit"] is True and rows[todo]["has_manual_audit"] is False

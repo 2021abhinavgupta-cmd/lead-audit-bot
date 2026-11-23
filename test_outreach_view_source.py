@@ -6,7 +6,7 @@ from pathlib import Path
 
 SRC = Path(__file__).parent / "frontend" / "src"
 VIEW_FILES = ("OutreachView.jsx", "OutreachLeadDrawer.jsx", "OutreachAuditEditor.jsx", "outreachApi.js",
-              "outreachUi.js")
+              "outreachUi.js", "OutreachScreenshots.jsx", "outreachNext.js")
 
 
 def _read(name: str) -> str:
@@ -252,3 +252,45 @@ def test_retry_refusal_is_not_said_twice():
     # the server message already says these; a hint would repeat it
     for code in ("queue_blocked", "missing_variables", "not_failed", "may_have_been_sent"):
         assert f"{code}:" not in hints
+
+
+# ---------------------------------------------------------------- plain language flow (2026-11-23)
+
+def test_lead_panel_is_one_numbered_flow_with_the_edit_forms_folded():
+    drawer = _read("OutreachLeadDrawer.jsx")
+    order = [drawer.index(t) for t in ("What happens next", 'title="The lead"', 'title="The audit (what we found)"',
+                                       'title="The emails (exactly what they will receive)"', 'title="Send"')]
+    assert order == sorted(order), "banner, then 1 The lead, 2 The audit, 3 The emails, 4 Send"
+    for n in (1, 2, 3, 4):
+        assert f"<Section n={{{n}}}" in drawer
+    # the editable forms are folded (closed by default), so the audit summary, the
+    # emails and the PDF are what the panel shows
+    assert "useState({ details: false, audit: false, tech: false })" in drawer
+    assert drawer.index("<OutreachAuditEditor") > drawer.index("<Disclosure dark")
+    assert 'title="Edit details"' in drawer and "'Edit the audit'" in drawer and "Details (exact values" in drawer
+    assert "<iframe" in drawer and "pdfBlobUrl(" in drawer, "the PDF is shown, not only linked"
+    assert "nextStep(" in drawer and "TONES" in drawer
+
+
+def test_plain_words_replace_the_jargon():
+    view = _read("OutreachView.jsx")
+    drawer = _read("OutreachLeadDrawer.jsx")
+    for src in (view, drawer):
+        assert "Unqueue" not in src and "> Queue\n" not in src and "Send a batch" not in src
+        assert "Choose one geography" not in src
+    assert "Make emails" in drawer and "Back to draft" in drawer and "Ready to send" in drawer
+    assert "Send a group" in view and "Choose one country" in view and ">Country</th>" in view
+    assert "<HowItWorks />" in view and "How this works" in view
+    assert "follow-up 4 days later" in view
+    assert "<StatusStrip lead={l} />" in view
+
+
+def test_screenshots_list_has_thumbnails_finding_and_delete():
+    shots = _read("OutreachScreenshots.jsx")
+    assert "deleteScreenshot(" in shots and "window.confirm(" in shots
+    assert "<Thumb " in shots and "screenshotBlobUrl(" in shots
+    assert "Shown under" in shots and "uploadScreenshot(" in shots
+    api = _read("outreachApi.js")
+    assert "axios.delete(`${BASE}/leads/${id}/audit/screenshots/${encodeURIComponent(name)}`)" in api
+    editor = _read("OutreachAuditEditor.jsx")
+    assert "uploadScreenshot" not in editor, "screenshots live in one place"

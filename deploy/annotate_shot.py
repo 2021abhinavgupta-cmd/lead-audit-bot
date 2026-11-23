@@ -13,6 +13,11 @@ data/ folder (checked on the real path, so ".." or a link cannot leave it),
 and OUT may not be inside data/outreach_shots (stored screenshots are named
 by their content; mark a copy, then upload it). Exit code 0 on success, 2 for
 a usage or path problem.
+
+The label is drawn into the picture, so the app's copy checker never reads
+it. It therefore may not contain any digit (refused here, exit 2): a number
+on a picture must come from the recorded numbers, and the caption (which is
+copy checked) is the place for it.
 """
 import argparse
 import math
@@ -113,6 +118,10 @@ def _label(values, at):
         _fail("--label needs some text.")
     if len(text) > MAX_LABEL_CHARS:
         _fail(f"Keep the label short (at most {MAX_LABEL_CHARS} characters).")
+    if any(ch.isdigit() for ch in text):
+        # str.isdigit also catches other scripts' digits and superscripts.
+        _fail("Refused: a label may not contain digits. The label is not copy checked, so put any "
+              "recorded number in the caption instead and keep the label to words.")
     if not at:
         _fail('--label needs a position: --label "text" at x,y (or --at x,y).')
     return text, _ints(at, 2, "The label position")

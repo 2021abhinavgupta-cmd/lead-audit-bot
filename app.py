@@ -3597,6 +3597,7 @@ OUTREACH_AUDIT_PUT_RATE_LIMIT = rate_limit(30, 60)
 OUTREACH_AUDIT_GET_RATE_LIMIT = rate_limit(120, 60)
 OUTREACH_SHOT_POST_RATE_LIMIT = rate_limit(20, 60)
 OUTREACH_SHOT_GET_RATE_LIMIT = rate_limit(120, 60)
+OUTREACH_SHOT_DELETE_RATE_LIMIT = rate_limit(30, 60)
 
 # 5 MB decoded is at most 6,990,508 base64 characters; room for a data: prefix.
 _SHOT_B64_MAX = 7_000_100
@@ -3719,6 +3720,29 @@ async def get_outreach_audit_screenshot(
         "X-Content-Type-Options": "nosniff", "Cache-Control": "private, max-age=300"})
 
 
+@app.delete("/api/outreach/leads/{lead_id}/audit/screenshots/{name}")
+async def delete_outreach_audit_screenshot(
+    name: str,
+    lead_id: int = Path(ge=1),
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(OUTREACH_SHOT_DELETE_RATE_LIMIT),
+):
+    """Remove one screenshot from the lead's manual audit (and its file). It
+    changes the client PDF, so a queued lead goes back to ready, and a lead
+    mid sequence is refused (409 lead_in_sequence) like an upload. Draft
+    state only: not prep locked and not on the prep key's route table."""
+    lead = await _outreach_lead_or_404(lead_id)
+    if lead.get("status") in outreach_service.LOCKED_STATUSES:
+        raise HTTPException(status_code=409, detail={
+            "message": f"This lead is '{lead['status']}', so its screenshots cannot be changed now.",
+            "code": "lead_in_sequence"})
+    try:
+        result = await asyncio.to_thread(outreach_audits.delete_screenshot, lead_id, name)
+    except LookupError:
+        raise HTTPException(status_code=404, detail={"message": "No such screenshot.", "code": "screenshot_not_found"})
+    return result
+
+
 # --- Outreach leads (Task 7) ----------------------------------------------------
 # Add from Social / Full Audit / Import, edit, archive off target (preview then
 # confirm, D3: never deleted) and queue (render the copy and build the PDF).
@@ -3781,7 +3805,9 @@ async def list_outreach_leads(
 ):
     rows = await asyncio.to_thread(outreach_store.list_leads, status=status or None,
                                    geography=geography or None, include_archived=include_archived)
-    return {"leads": [_outreach_summary(r) for r in rows]}
+    audited = await asyncio.to_thread(outreach_audits.manual_audit_lead_ids)
+    # has_manual_audit drives the plain next step shown on each row of the Outreach tab.
+    return {"leads": [dict(_outreach_summary(r), has_manual_audit=r.get("id") in audited) for r in rows]}
 
 
 @app.post("/api/outreach/leads")

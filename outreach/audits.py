@@ -395,6 +395,16 @@ def _effective(lead_id: int, manual: dict | None, auto: dict | None) -> dict | N
     return None
 
 
+def manual_audit_lead_ids() -> set[int]:
+    """Ids of the leads that have a saved manual audit (one query, for the list)."""
+    conn = _connect()
+    try:
+        rows = conn.execute("SELECT lead_id FROM outreach_audits WHERE source = 'manual'").fetchall()
+    finally:
+        conn.close()
+    return {int(r[0]) for r in rows}
+
+
 def effective_audit(lead_id: int) -> dict | None:
     """The manual audit when there is one, else the stored automatic audit,
     else the lead's automatic snapshot in the same shape (source "auto")."""
@@ -570,6 +580,44 @@ def save_screenshot(lead_id: int, filename: str, content: bytes, *, caption: str
             from outreach import service  # lazy: service imports this module
             service.remove_stale_pdf(lead_id, lead["pdf_path"])
     return entry
+
+
+def delete_screenshot(lead_id: int, name: str) -> dict:
+    """Remove one screenshot from the lead's manual audit and delete its
+    file. Like an upload, it changes the client PDF, so a queued lead goes
+    back to ready (same transaction, `_unqueue_in_tx`). Raises LookupError
+    when the lead has no manual audit or no screenshot of that name.
+    Returns {"deleted": name, "unqueued": bool}."""
+    name = str(name or "")
+    if not _SHOT_NAME_RE.fullmatch(name):
+        raise LookupError("no such screenshot")
+    lead = store.get_lead(lead_id) or {}
+    conn = _connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        audit = _row(conn, lead_id, "manual")
+        if audit is None or name not in {s.get("file") for s in audit["screenshots"]}:
+            raise LookupError("no such screenshot")
+        shots = [s for s in audit["screenshots"] if s.get("file") != name]
+        conn.execute("UPDATE outreach_audits SET screenshots_json = ?, updated_at = ? WHERE id = ?",
+                     (json.dumps(shots), _now(), audit["id"]))
+        unqueued = _unqueue_in_tx(conn, lead_id)
+        conn.commit()
+    finally:
+        conn.close()
+    try:
+        folder = _shot_dir(lead_id)
+        path = os.path.realpath(os.path.join(folder, name))
+        if os.path.dirname(path) == folder and os.path.isfile(path):
+            os.remove(path)
+    except Exception as e:  # the list no longer names it, so it is never shown or printed
+        print(f"[Outreach] screenshot file for lead {lead_id} could not be removed: {e}")
+    if unqueued:
+        print(f"[Outreach] screenshot deleted for lead {lead_id} (lead put back to ready)")
+        if lead.get("pdf_path"):
+            from outreach import service  # lazy: service imports this module
+            service.remove_stale_pdf(lead_id, lead["pdf_path"])
+    return {"deleted": name, "unqueued": unqueued}
 
 
 def screenshot_path(lead_id: int, name: str) -> str | None:
