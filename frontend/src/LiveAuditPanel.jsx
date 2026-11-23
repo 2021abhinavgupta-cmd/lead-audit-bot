@@ -17,7 +17,7 @@ const POLL_MS = 2000;
 
 const STEP_NAMES = {
   start: 'Starting', website: 'Website', pages: 'Website pages', instagram: 'Instagram', numbers: 'Numbers',
-  screenshot: 'Screenshot', audit: 'Writing the audit', upload: 'Saving', done: 'Done', error: 'Stopped', stopped: 'Stopped',
+  contact: 'Finding the contact', screenshot: 'Screenshot', audit: 'Writing the audit', upload: 'Saving', done: 'Done', error: 'Stopped', stopped: 'Stopped',
 };
 
 function timeText(value) {

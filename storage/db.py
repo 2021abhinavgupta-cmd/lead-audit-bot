@@ -533,6 +533,22 @@ def init_db():
             cursor.execute("ALTER TABLE email_history ADD COLUMN open_tracked INTEGER")
         cursor.execute("PRAGMA user_version = 26")
 
+    # Schema v27 (2026-11-23): the contact search and company size check of the
+    # hand audit (outreach/audits.py). outreach_audits.contact_json holds the
+    # person the run found to email (name, role, email, source link), and
+    # company_size_json its size estimate (band, evidence, source link).
+    # outreach_leads.allow_no_name is the owner's per lead tick that lets a lead
+    # be queued without a named contact (the greeting is then "Hi there,").
+    # Same skip-if-present rule as v17.
+    if schema_version < 27:
+        for table, name, decl in (("outreach_audits", "contact_json", "TEXT NOT NULL DEFAULT '{}'"),
+                                  ("outreach_audits", "company_size_json", "TEXT NOT NULL DEFAULT '{}'"),
+                                  ("outreach_leads", "allow_no_name", "INTEGER NOT NULL DEFAULT 0")):
+            existing = {row[1] for row in cursor.execute(f"PRAGMA table_info({table})")}
+            if name not in existing:
+                cursor.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+        cursor.execute("PRAGMA user_version = 27")
+
     conn.commit()
     conn.close()
 

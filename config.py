@@ -462,6 +462,13 @@ OUTREACH_LIVE_AUDIT = os.getenv("OUTREACH_LIVE_AUDIT", "false").strip().lower() 
 LIVE_AUDIT_BROWSER = (os.getenv("LIVE_AUDIT_BROWSER") or "playwright").strip().lower()
 # The address the run's client uses to reach this app (default the local app).
 LIVE_AUDIT_APP_URL = (os.getenv("LIVE_AUDIT_APP_URL") or "http://127.0.0.1:8000").strip()
+# The model every Claude run uses (the weekly prep scripts read the same
+# variable from their own environment; the live audit button reads it here).
+PREP_CLAUDE_MODEL = (os.getenv("PREP_CLAUDE_MODEL") or "sonnet").strip()
+# Placeholder or test addresses on a lead (comma list of addresses, or @domain.tld
+# for a whole domain; default none). A contact the audit found for the lead may
+# replace one of these (and an empty email), never an address the owner typed.
+OUTREACH_TEST_EMAILS = (os.getenv("OUTREACH_TEST_EMAILS") or "").strip()
 # A run is stopped after this many minutes (and the sending lock released).
 LIVE_AUDIT_MAX_MINUTES = _env_int("LIVE_AUDIT_MAX_MINUTES", 30)
 

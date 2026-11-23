@@ -1,4 +1,4 @@
-# Weekly outreach prep (Windows). Runs Claude Code headless (claude -p, Opus) with
+# Weekly outreach prep (Windows). Runs Claude Code headless (claude -p, Sonnet by default) with
 # deploy/weekly-outreach-prompt.md: it audits the week's leads by hand in a browser
 # and queues them for the owner. It never sends; the owner presses send in the app.
 #
@@ -10,7 +10,7 @@
 # npx (Node.js) for the Playwright MCP, and the user environment variables
 # LEAD_AUDIT_API_URL and LEAD_AUDIT_API_KEY (the server's OUTREACH_PREP_API_KEY,
 # never the main key). Optional: WEEKLY_PREP_MAX_LEADS (default 30),
-# WEEKLY_PREP_MAX_TURNS (default 400), WEEKLY_PREP_BROWSER_MCP (the MCP server
+# WEEKLY_PREP_MAX_TURNS (default 400), PREP_CLAUDE_MODEL (default sonnet), WEEKLY_PREP_BROWSER_MCP (the MCP server
 # name, default playwright), WEEKLY_PREP_BLOCKED_ORIGINS (more app origins for
 # the browser to block, e.g. the public Tailscale Funnel URL).
 #
@@ -81,6 +81,12 @@ $turns = $env:WEEKLY_PREP_MAX_TURNS
 if (-not $turns) { $turns = "400" }
 if ($turns -notmatch '^\d+$') {
     Write-Error "WEEKLY_PREP_MAX_TURNS must be a whole number, got '$turns'."
+    exit 1
+}
+$model = $env:PREP_CLAUDE_MODEL
+if (-not $model) { $model = "sonnet" }
+if ($model -notmatch '^[A-Za-z0-9._\[\]-]{1,60}$') {
+    Write-Error "PREP_CLAUDE_MODEL must be a model alias or name such as sonnet, got '$model'."
     exit 1
 }
 $browser = $env:WEEKLY_PREP_BROWSER_MCP
@@ -162,7 +168,7 @@ if ($lockRc -ne 0 -or -not $lockToken) {
 $code = 1
 try {
     # claude writes progress to stderr; that must not stop the script.
-    & claude -p $prompt --model opus --max-turns $turns --strict-mcp-config --mcp-config $mcpConfig `
+    & claude -p $prompt --model $model --max-turns $turns --strict-mcp-config --mcp-config $mcpConfig `
         --allowedTools $allowed --disallowedTools $denied 2>&1 |
         ForEach-Object { "$_" } | Tee-Object -FilePath $log -Append
     $code = $LASTEXITCODE

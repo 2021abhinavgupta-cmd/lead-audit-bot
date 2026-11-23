@@ -27,6 +27,7 @@ from io import BytesIO
 import config
 from emailer import outreach_config, send_guard
 from outreach import audits, leads, store
+from outreach import contact as contact_rules
 from outreach import copy as outreach_copy
 from reporting import report as reporting_report
 from reporting import social_pdf
@@ -48,7 +49,7 @@ MAX_PDF_SHOT_BYTES = 8 * 1024 * 1024
 # and sequence columns are never taken from a request.
 EDITABLE = (
     "company", "contact_name", "contact_role", "email", "website", "instagram_handle",
-    "industry", "geography", "revenue_band", "sells_d2c", "brand_visible",
+    "industry", "geography", "revenue_band", "sells_d2c", "brand_visible", "allow_no_name",
 )
 CREATE_ONLY = ("source", "source_ref", "auto_snapshot")
 # What is kept of a Social / Full Audit result (the old AI email is not).
@@ -124,7 +125,7 @@ def _clean_fields(fields: dict, allowed: tuple) -> dict:
         problems.append(f"revenue_band: one of {', '.join(leads.REVENUE_BANDS)}")
     if "source" in out and out["source"] not in leads.SOURCES:
         problems.append(f"source: one of {', '.join(leads.SOURCES)}")
-    for name in ("sells_d2c", "brand_visible"):
+    for name in ("sells_d2c", "brand_visible", "allow_no_name"):
         if name in out and not isinstance(out[name], (bool, int, str)):
             problems.append(f"{name}: expected true or false")
     raw_handle = out.get("instagram_handle")
@@ -498,6 +499,12 @@ def _check(lead: dict, manual: dict | None, today: date) -> tuple[list[str], lis
         blockers.append("The email address is not valid.")
     elif db.is_suppressed(email):
         blockers.append("The email address is on the suppression list.")
+    if email and contact_rules.is_generic_email(email):
+        blockers.append(f"Email goes to a generic inbox ({email.split('@')[0]}@...): find a named person "
+                        "(the audit's contact search, or type the address in the lead).")
+    elif not (lead.get("contact_name") or "").strip() and not lead.get("allow_no_name"):
+        blockers.append("No named contact: find the person to email (tick \"Email without a name\" on the "
+                        "lead only if you accept the greeting \"Hi there,\").")
     if email and _already_emailed(lead, email):
         blockers.append("Already emailed: this address has been sent to before (never cold email twice).")
     other = _duplicate(email or None, handle or None, exclude=lead.get("id"))
@@ -508,7 +515,7 @@ def _check(lead: dict, manual: dict | None, today: date) -> tuple[list[str], lis
     if lead.get("geography") not in leads.GEOGRAPHIES or lead.get("geography") == "other":
         blockers.append("The geography is Other, which has no approved copy (India, UAE or UK/Singapore).")
     if lead.get("revenue_band") == "over_50cr":
-        blockers.append("Revenue over 50 Cr is LinkedIn only: no cold email.")
+        blockers.append("Too big for cold email (over 50 Cr): contact on LinkedIn instead.")
     numbers = leads.effective_numbers(lead, manual)
     score = leads.score(lead, numbers)["score"]
     if score < leads.MIN_SEND_SCORE:

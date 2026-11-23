@@ -23,9 +23,9 @@ The server also refuses everything else for this run's key (403 prep_key_forbidd
 
 When the start message says SINGLE LEAD MODE for lead N, the owner pressed "Audit with Claude" on that one lead and is watching the browser and a live feed in the app. Then:
 
-- Audit lead N only, following step 3 below (website, then the public Instagram, then the audit, then the screenshots). Skip steps 1, 2 and 4 and do not touch any other lead. Use `CLIENT leads` and `CLIENT get-audit N` only to read lead N.
+- Audit lead N only, following the contact step and step 3 below (website, then the public Instagram, then the contact search and company size, then the audit, then the screenshots). Skip steps 1, 2 and 4 and do not touch any other lead. Use `CLIENT leads` and `CLIENT get-audit N` only to read lead N.
 - Never queue (no `CLIENT queue`), never send. The owner reads the audit and presses Make emails in the app.
-- Before each part of the work, tell the owner what you are doing with one plain line: `CLIENT progress N STEP "text"`, where STEP is one lower case word (`website`, `pages`, `instagram`, `numbers`, `screenshot`, `audit`, `upload`) and the text is a short plain sentence, for example `CLIENT progress N website "Opening glowco.in and its sitemap"`. Add `--shot NAME` with the file name when the line is about a screenshot you just took. Write at least one line per page you open. The feed is shown to the owner as plain text; write nothing in it you would not put in the audit.
+- Before each part of the work, tell the owner what you are doing with one plain line: `CLIENT progress N STEP "text"`, where STEP is one lower case word (`website`, `pages`, `instagram`, `numbers`, `contact`, `screenshot`, `audit`, `upload`) and the text is a short plain sentence, for example `CLIENT progress N website "Opening glowco.in and its sitemap"`. Add `--shot NAME` with the file name when the line is about a screenshot you just took. Write at least one line per page you open. The feed is shown to the owner as plain text; write nothing in it you would not put in the audit.
 - When the audit and screenshots are saved, write `CLIENT progress N done "Audit saved"`. If you cannot finish (login wall, private account, the site does not load, 3 failed saves), write `CLIENT progress N error "the plain reason"` and stop.
 - Browser: the start message names it. `playwright` is a fresh browser window (logged out). `chrome` is the owner's own Chrome through the Claude in Chrome tools: first call the tool that lists connected browsers; if none is connected, write `CLIENT progress N error "Chrome is not connected: open Chrome with the Claude extension signed in, or switch LIVE_AUDIT_BROWSER to playwright"` and stop. In the owner's Chrome you may be signed in to sites: never use anything private, never like, follow, comment, message, buy or fill in any form, and only open the lead's website, its pages and instagram.com/handle.
 - There is no summary file in this mode. Do not write anything outside `data/weekly-prep/work/`.
@@ -48,6 +48,26 @@ When the start message says SINGLE LEAD MODE for lead N, the owner pressed "Audi
 
 Leads with no Instagram handle stay "Needs Research". List them in the summary and never guess a handle. Take the best scored candidates first, up to the limit from step 1.
 
+## Step: find the real contact (and check the company size)
+
+The audit finds Instagram numbers but nothing yet says WHO to email. Do this for every lead, before you write the audit JSON in step 3 (item 7). Public sources only: no logins, no guessing, no constructed addresses.
+
+1. Where to look, in this order, stopping when you have a named person:
+   - the company website: about, team, press, contact and footer pages (and the privacy policy or terms page, which often names the company and an address);
+   - the Instagram bio and its contact button or link (a public email shown there counts as listed);
+   - public LinkedIn pages and news or press that name the founders or the marketing head, read through the browser while logged out. If LinkedIn or any site shows a login wall, leave it: never sign in, never create an account.
+2. Who to look for (brief section 03, by the lead's revenue band; if the band is `unknown` use your own size estimate below): under 5 Cr the founder or co-founder; 5 to 50 Cr the marketing head, CMO or head of growth. If the right person cannot be found but another senior owner of marketing or the brand can, record that person and say so in `notes`.
+3. Record, for each detail you found, where you saw it. The `contact` object:
+   - `name` and `role`: as written on the page;
+   - `email`: ONLY an address that is written on a public page, copied exactly. Never build one from a pattern (first@domain, first.last@domain) and never guess it. `email_source_url` is then required: the exact page link where you read it;
+   - `linkedin_url`: the person's public linkedin.com page when you found it;
+   - `notes`: one short line (for example "Founder named on the about page; no email listed").
+   Leave out a field you did not find. When you found a person but no email, record the name, role and source in `notes`; the owner will find the address.
+4. Generic inboxes (`help@`, `info@`, `support@`, `hello@`, `contact@`, `sales@`, `care@` and the like) are recorded as is; the app marks them `generic`, and a generic inbox does NOT satisfy the contact requirement: keep looking for a named person. Never put a generic inbox in as if it were the person's address.
+5. If you find nothing, send `"contact": {}` and say so in the progress feed. Do not invent a name, a role or an address to fill the field.
+6. Company size (brief section 03: over 50 Cr is LinkedIn only, never cold email). Estimate from public evidence: funding rounds, headcount on LinkedIn or the site, corporate or retail partners, store count, news. The `company_size` object: `band` is `under_5cr`, `5_50cr`, `over_50cr` or `unknown`; `evidence` is a short plain line saying what the estimate is based on (required with a band); `source_url` is the page. Say `unknown` when you are not sure: a wrong band is worse than none.
+7. In single lead mode write one progress line per part (`CLIENT progress N contact "Looking for the founder on the about page"`).
+
 ## Step 3: audit each lead by hand
 
 For each chosen lead, in a real browser (the browser tools you were given):
@@ -68,7 +88,7 @@ For each chosen lead, in a real browser (the browser tools you were given):
 
 ```
 {
-  "auditor": "Claude Opus (weekly prep)",
+  "auditor": "Claude (weekly prep)",
   "audited_on": "YYYY-MM-DD",
   "brand_observation": "...",
   "stat_choice": "",
@@ -84,9 +104,17 @@ For each chosen lead, in a real browser (the browser tools you were given):
   },
   "findings": [
     {"severity": "high", "label": "...", "detail": "...", "why": "...", "fix": "..."}
-  ]
+  ],
+  "contact": {
+    "name": "Asha Rao", "role": "Founder", "email": "asha@brand.in",
+    "email_source_url": "https://brand.in/about", "linkedin_url": "https://www.linkedin.com/in/asharao",
+    "notes": "Named on the about page."
+  },
+  "company_size": {"band": "under_5cr", "evidence": "About 12 people on LinkedIn, no funding found", "source_url": "https://www.linkedin.com/company/brand"}
 }
 ```
+
+   `contact` and `company_size` come from the step above and are optional (leave a key out, or use `{}`, when you found nothing). The app fills the lead's name, role and email from `contact` only when the lead has no email or a test address, and the revenue band from `company_size` only while it is unknown; it never overwrites an address the owner typed.
 
    `severity` is `high`, `medium` or `low`. Leave out any number you did not see (omit the key or use null). `stat_choice` is `""` or one of `last_post`, `posts_30d`, `typical_likes`, `followers`, and it must only name a stat whose recorded number exists (`last_post` needs `last_post_date`, `posts_30d` needs `posts_last_30_days`, `typical_likes` needs `median_likes` and `followers`, `followers` needs `followers`). `audited_on` is today. The server rejects unknown keys.
 8. If the PUT answers 422 it returns a `problems` list and saves nothing. Fix the text those problems name and retry. Never try to get around a rule, never weaken a finding into vagueness to pass, and never change numbers to fit. If a lead still fails after 3 tries, skip it and put the problems in the summary. A 409 `lead_in_sequence` means the lead is already in a send, so skip it.

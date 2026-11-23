@@ -375,3 +375,15 @@ def test_ui_has_the_button_feed_stop_and_plain_reasons():
     assert "dangerouslySetInnerHTML" not in live
     for path in ("/live-audit`", "/live-audit/stop`"):
         assert path in api
+
+
+def test_live_audit_uses_sonnet_by_default_and_the_configured_model(env, monkeypatch):
+    def model_of(cmd):
+        return cmd[cmd.index("--model") + 1]
+
+    monkeypatch.delattr(app_module.config, "PREP_CLAUDE_MODEL", raising=False)
+    assert model_of(live_audit.build_command(7, "playwright", "cfg.json", "2026-11-23")) == "sonnet"
+    monkeypatch.setattr(app_module.config, "PREP_CLAUDE_MODEL", "haiku", raising=False)
+    assert model_of(live_audit.build_command(7, "playwright", "cfg.json", "2026-11-23")) == "haiku"
+    monkeypatch.setattr(app_module.config, "PREP_CLAUDE_MODEL", "x; rm -rf", raising=False)
+    assert model_of(live_audit.build_command(7, "chrome", "cfg.json", "2026-11-23")) == "sonnet"

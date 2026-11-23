@@ -33,6 +33,7 @@ from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
+from outreach import contact as contact_rules
 from outreach import leads, rules, store
 from storage import db
 
@@ -106,6 +107,24 @@ class FindingIn(_Strict):
         return value
 
 
+class ContactIn(_Strict):
+    """The person the run found to email, from public pages only. The email is
+    only ever one that is written on a page (email_source_url says which)."""
+    name: str = Field(default="", max_length=120)
+    role: str = Field(default="", max_length=120)
+    email: str = Field(default="", max_length=254)
+    email_source_url: str = Field(default="", max_length=500)
+    linkedin_url: str = Field(default="", max_length=300)
+    notes: str = Field(default="", max_length=300)
+
+
+class CompanySizeIn(_Strict):
+    """The run's estimate of the company's size from public evidence."""
+    band: Literal["under_5cr", "5_50cr", "over_50cr", "unknown"] = "unknown"
+    evidence: str = Field(default="", max_length=300)
+    source_url: str = Field(default="", max_length=500)
+
+
 class ManualAuditIn(_Strict):
     source: Literal["manual"] = "manual"
     auditor: str = Field(min_length=1, max_length=80)
@@ -114,6 +133,8 @@ class ManualAuditIn(_Strict):
     stat_choice: Literal["", "last_post", "posts_30d", "typical_likes", "followers"] = ""
     numbers: NumbersIn = Field(default_factory=NumbersIn)
     findings: list[FindingIn] = Field(min_length=1, max_length=MAX_FINDINGS)
+    contact: ContactIn | None = None
+    company_size: CompanySizeIn | None = None
 
 
 def _loc(loc: tuple) -> str:
@@ -175,6 +196,60 @@ def caption_problems(caption: str, *, audit: dict, lead: dict | None, field: str
     return problems + rules.text_problems(text, field=field, allowed=allowed)
 
 
+def _plain_text_problems(text: str, field: str) -> list[str]:
+    """Name, role, notes and evidence are shown to the owner and a name may be
+    greeted by, so no hidden characters, lookalike letters, odd digits or emoji.
+    Dashes and numbers are fine here ("Co-founder", "40 employees")."""
+    problems = []
+    hidden = rules.hidden_chars(text)
+    if hidden:
+        problems.append(f"{field}: contains hidden characters ({', '.join(hidden)}); retype the text")
+    if rules.odd_digits(text):
+        problems.append(f"{field}: unusual digit characters; use plain 0 to 9")
+    for word in rules.mixed_script_words(text):
+        problems.append(f"{field}: the word '{word}' mixes Cyrillic or Greek letters with Latin letters or digits")
+    if rules.has_emoji(text):
+        problems.append(f"{field}: contains an emoji")
+    return problems
+
+
+def _contact_clean(model: ContactIn) -> tuple[dict, list[str]]:
+    """(stored contact, problems). Empty when nothing was given."""
+    problems: list[str] = []
+    raw = model.model_dump()
+    for name in ("name", "role", "notes"):
+        problems += _plain_text_problems(raw[name], f"contact.{name}")
+    clean = {k: rules.normalise(v) for k, v in raw.items()}
+    email = clean["email"].lower()
+    clean["email"] = email
+    if email:
+        if not contact_rules.EMAIL_RE.match(email):
+            problems.append("contact.email: not a valid email address")
+        if not contact_rules.is_web_url(clean["email_source_url"]):
+            problems.append("contact.email_source_url: required with an email, the public page where the "
+                            "address is written (an http or https link)")
+    elif clean["email_source_url"] and not contact_rules.is_web_url(clean["email_source_url"]):
+        problems.append("contact.email_source_url: not an http or https link")
+    if clean["linkedin_url"] and not contact_rules.is_web_url(clean["linkedin_url"], host_suffix="linkedin.com"):
+        problems.append("contact.linkedin_url: not a linkedin.com link")
+    if not any(clean.values()):
+        return {}, problems
+    clean["generic"] = bool(email and contact_rules.is_generic_email(email))
+    return clean, problems
+
+
+def _company_size_clean(model: CompanySizeIn) -> tuple[dict, list[str]]:
+    problems = _plain_text_problems(model.evidence, "company_size.evidence")
+    clean = {"band": model.band, "evidence": rules.normalise(model.evidence),
+             "source_url": rules.normalise(model.source_url)}
+    if clean["source_url"] and not contact_rules.is_web_url(clean["source_url"]):
+        problems.append("company_size.source_url: not an http or https link")
+    if model.band != "unknown" and not clean["evidence"]:
+        problems.append("company_size.evidence: required with a band, say what the estimate is based on "
+                        "(or use band unknown)")
+    return clean, problems
+
+
 def validate_manual_audit(payload: dict, *, lead: dict) -> tuple[dict | None, list[str]]:
     """(clean audit, []) when the payload is a valid manual audit for this
     lead, else (None, every problem found). Nothing here writes."""
@@ -199,8 +274,15 @@ def validate_manual_audit(payload: dict, *, lead: dict) -> tuple[dict | None, li
                      for f in model.findings],
     }
 
-    allowed = _allowed_for(numbers, model.audited_on, lead)
     problems: list[str] = []
+    if model.contact is not None:
+        clean["contact"], more = _contact_clean(model.contact)
+        problems += more
+    if model.company_size is not None:
+        clean["company_size"], more = _company_size_clean(model.company_size)
+        problems += more
+
+    allowed = _allowed_for(numbers, model.audited_on, lead)
     obs = clean["brand_observation"]
     words = len(obs.split())
     if words > MAX_OBSERVATION_WORDS:
@@ -257,6 +339,8 @@ def _decode(row: sqlite3.Row | None) -> dict | None:
     a["findings"] = _load(a.pop("findings_json", None), list)
     a["numbers"] = _load(a.pop("numbers_json", None), dict)
     a["screenshots"] = _load(a.pop("screenshots_json", None), list)
+    a["contact"] = _load(a.pop("contact_json", None), dict)
+    a["company_size"] = _load(a.pop("company_size_json", None), dict)
     return a
 
 
@@ -282,6 +366,12 @@ def _upsert(conn, lead_id: int, source: str, audit: dict, *, auditor: str) -> No
          json.dumps(audit.get("findings") or []), json.dumps(audit.get("numbers") or {}),
          audit.get("stat_choice") or "", now, now),
     )
+    # The contact and the company size are kept when an edit does not send them
+    # (the audit editor of the app saves the audit text only); an empty object clears.
+    for key, column in (("contact", "contact_json"), ("company_size", "company_size_json")):
+        if key in audit:
+            conn.execute(f"UPDATE outreach_audits SET {column} = ? WHERE lead_id = ? AND source = ?",
+                         (json.dumps(audit[key] or {}), lead_id, source))
 
 
 def _unqueue_in_tx(conn, lead_id: int) -> bool:
@@ -296,6 +386,47 @@ def _unqueue_in_tx(conn, lead_id: int) -> bool:
         "WHERE id = ? AND status = 'queued'", (stamp, lead_id)).rowcount > 0
     conn.execute("UPDATE outreach_leads SET updated_at = ? WHERE id = ?", (stamp, lead_id))
     return unqueued
+
+
+def apply_to_lead(lead_id: int, audit: dict) -> dict:
+    """What a saved audit may fill on its lead (never an address the owner typed):
+    - a named, non generic contact with its source link fills contact_name,
+      contact_role and email when the lead's email is empty or a placeholder
+      (OUTREACH_TEST_EMAILS, example domains); it never replaces another address
+      (the lead panel's "Use this contact" button does, after the owner confirms);
+    - the company size band fills revenue_band while that is still `unknown`.
+    Returns {"contact": bool, "revenue_band": bool, "contact_skipped": reason or None}."""
+    applied = {"contact": False, "revenue_band": False, "contact_skipped": None}
+    lead = store.get_lead(lead_id)
+    if lead is None:
+        return applied
+    fields: dict = {}
+    contact = audit.get("contact") or {}
+    if contact_rules.usable(contact):
+        email = contact["email"].strip().lower()
+        current = (lead.get("email") or "").strip().lower()
+        if current == email:
+            if not (lead.get("contact_name") or "").strip():
+                fields = {"contact_name": contact["name"], "contact_role": contact.get("role") or None}
+        elif current and not contact_rules.is_placeholder_email(current):
+            applied["contact_skipped"] = "lead_has_email"
+        else:
+            from outreach import service  # lazy: service imports this module
+            if db.is_suppressed(email):
+                applied["contact_skipped"] = "suppressed"
+            elif service._duplicate(email, None, exclude=lead_id):
+                applied["contact_skipped"] = "duplicate"
+            else:
+                fields = {"email": email, "contact_name": contact["name"],
+                          "contact_role": contact.get("role") or None}
+        applied["contact"] = bool(fields)
+    band = (audit.get("company_size") or {}).get("band")
+    if band in leads.REVENUE_BANDS and band != "unknown" and (lead.get("revenue_band") or "unknown") == "unknown":
+        fields["revenue_band"] = band
+        applied["revenue_band"] = True
+    if fields:
+        store.update_lead(lead_id, **fields)
+    return applied
 
 
 def save_manual_audit(lead_id: int, clean: dict, *, auditor: str) -> dict:
@@ -339,9 +470,14 @@ def save_manual_audit(lead_id: int, clean: dict, *, auditor: str) -> dict:
         store.update_lead(lead_id, score=result["score"], score_json=result)
     except Exception as e:  # the audit is saved; the score is shown, not a gate here
         print(f"[Outreach] rescoring lead {lead_id} after its audit failed: {e}")
+    try:
+        applied = apply_to_lead(lead_id, saved)
+    except Exception as e:  # the audit is saved; the contact can be applied by hand in the panel
+        print(f"[Outreach] applying the audit's contact and size to lead {lead_id} failed: {e}")
+        applied = {"contact": False, "revenue_band": False, "contact_skipped": "error"}
     print(f"[Outreach] manual audit saved for lead {lead_id}"
           + (" (lead put back to ready)" if unqueued else ""))
-    return dict(saved, unqueued=unqueued)
+    return dict(saved, unqueued=unqueued, applied=applied)
 
 
 def _auto_from_snapshot(lead: dict, snapshot: dict) -> dict:

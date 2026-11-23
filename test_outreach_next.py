@@ -33,6 +33,8 @@ CASES = {
     "failed": ({"status": "failed", "last_error": "SMTP said no."}, {}),
     "failed_final": ({"status": "failed", "touch1_message_id": "<x@y>"}, {}),
     "archived": ({"status": "ready", "archived_at": "2026-11-17 10:00:00"}, {}),
+    "too_big": ({"status": "ready", "instagram_handle": "glow", "has_manual_audit": True, "revenue_band": "over_50cr"}, {"blockers": ["Too big for cold email (over 50 Cr): contact on LinkedIn instead."]}),
+    "too_big_row": ({"status": "ready", "instagram_handle": "glow", "revenue_band": "over_50cr"}, {}),
     "auditing": ({"status": "ready", "instagram_handle": "glow"}, {"liveRunning": True}),
 }
 
@@ -76,7 +78,7 @@ def test_one_primary_action_per_state(results):
     }
     for name, action in want.items():
         assert results[name]["action"]["id"] == action, name
-    for name in ("waiting_followup", "inactive", "bounced", "failed_final", "blocked_setup", "auditing"):
+    for name in ("waiting_followup", "inactive", "bounced", "failed_final", "blocked_setup", "auditing", "too_big"):
         assert results[name]["action"] is None, name
 
 
@@ -113,6 +115,19 @@ def test_row_strip_and_reasons(results):
     assert results["__score"].startswith("The lead scores 3 of 5 and needs at least 4")
     assert results["__copy"] == "The first email breaks a writing rule: it has a dash."
     assert results["__unknown"] == "Something new from the server."
+
+
+def test_over_50cr_says_it_in_plain_words_on_the_panel_and_the_row(results):
+    assert results["too_big"]["title"] == "Too big for cold email: contact on LinkedIn instead"
+    assert results["too_big"]["tone"] == "stop"
+    assert results["too_big_row"]["key"] == "too_big"
+    assert "LinkedIn" in results["too_big_row"]["text"]
+
+
+def test_new_blockers_are_put_in_plain_words(results):
+    src = MODULE.read_text(encoding="utf-8")
+    assert "Too big for cold email: contact on LinkedIn instead." in src
+    assert "shared inbox" in src and "No person is named" in src
 
 
 def test_module_is_pure_and_used_by_the_panel_and_the_rows():

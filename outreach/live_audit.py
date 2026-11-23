@@ -106,6 +106,13 @@ def enabled() -> bool:
     return bool(getattr(config, "OUTREACH_LIVE_AUDIT", False))
 
 
+def claude_model() -> str:
+    """The model alias for every Claude run (config.PREP_CLAUDE_MODEL, default
+    sonnet). Anything that is not a plain alias or name falls back to sonnet."""
+    value = str(getattr(config, "PREP_CLAUDE_MODEL", "sonnet") or "sonnet").strip()
+    return value if re.fullmatch(r"[A-Za-z0-9._\[\]-]{1,60}", value) else "sonnet"
+
+
 def browser() -> str:
     value = str(getattr(config, "LIVE_AUDIT_BROWSER", "playwright") or "playwright").strip().lower()
     return value if value in BROWSERS else "playwright"
@@ -243,7 +250,7 @@ def build_command(lead_id: int, mode: str, mcp_config: str, today: str) -> list[
     else:
         allowed.append("mcp__playwright")
     turns = str(int(getattr(config, "LIVE_AUDIT_MAX_TURNS", 120) or 120))
-    cmd = [which("claude") or "claude", "-p", prompt, "--model", "opus", "--max-turns", turns,
+    cmd = [which("claude") or "claude", "-p", prompt, "--model", claude_model(), "--max-turns", turns,
            "--strict-mcp-config", "--mcp-config", mcp_config,
            "--allowedTools", *allowed, "--disallowedTools", *denied]
     cmd.append("--chrome" if mode == "chrome" else "--no-chrome")

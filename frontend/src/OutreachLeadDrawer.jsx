@@ -56,6 +56,7 @@ function fieldsFrom(lead) {
   return {
     ...out, industry: lead.industry || '', geography: lead.geography || 'other',
     revenue_band: lead.revenue_band || 'unknown', sells_d2c: !!lead.sells_d2c, brand_visible: !!lead.brand_visible,
+    allow_no_name: !!lead.allow_no_name,
   };
 }
 
@@ -251,6 +252,20 @@ export default function OutreachLeadDrawer({ leadId, meta, onClose, onChanged, o
     const res = await patchLead(lead.id, changed);
     return res.unqueued ? 'Saved. The emails had been made, so the lead is back to draft: press Make emails again.' : 'Saved.';
   });
+  // The contact the audit found (never applied over an address you typed until you press this).
+  const found = manual?.contact && Object.keys(manual.contact).length ? manual.contact : null;
+  const foundUsable = !!(found && found.email && found.name && !found.generic && found.email_source_url);
+  const foundSame = !!(found && found.email && (lead.email || '').toLowerCase() === found.email.toLowerCase()
+    && (lead.contact_name || '') === (found.name || ''));
+  const size = manual?.company_size && manual.company_size.band ? manual.company_size : null;
+  const useContact = () => run('contact', async () => {
+    await patchLead(lead.id, { email: found.email, contact_name: found.name, contact_role: found.role || '' });
+    return `Now emailing ${found.name} at ${found.email}. If the emails were made, press Make emails again.`;
+  });
+  const useSize = () => run('size', async () => {
+    await patchLead(lead.id, { revenue_band: size.band });
+    return 'Revenue set from the audit.';
+  });
   const queue = () => run('queue', async () => {
     await queueLead(lead.id);
     goTo('lead-emails');
@@ -349,6 +364,48 @@ export default function OutreachLeadDrawer({ leadId, meta, onClose, onChanged, o
           <Fact name="Revenue">{label(meta?.revenue_bands, lead.revenue_band)}</Fact>
           <Fact name="Status">{PLAIN_STATUS[lead.status] || label(meta?.statuses, lead.status)}{archived ? `, archived (${label(meta?.archive_reasons, lead.archived_reason)})` : ''}</Fact>
         </div>
+        {(found || size) && (
+          <div style={{ ...card, display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <b style={{ color: ink, fontSize: 14 }}>Found by the audit (public pages only)</b>
+            {found && (
+              <div style={{ ...small, display: 'flex', flexDirection: 'column', gap: 4 }}>
+                <span>
+                  <b style={{ color: ink }}>{found.name || 'No name found'}</b>{found.role ? `, ${found.role}` : ''}
+                  {found.email ? <> · {found.email}{found.generic ? ' (a shared inbox, not a person: keep looking)' : ''}</> : ' · no email listed'}
+                </span>
+                <span>
+                  {found.email_source_url && <a href={found.email_source_url} target="_blank" rel="noreferrer">Where the email is written</a>}
+                  {found.linkedin_url && <>{found.email_source_url ? ' · ' : ''}<a href={found.linkedin_url} target="_blank" rel="noreferrer">LinkedIn</a></>}
+                </span>
+                {found.notes && <span>{found.notes}</span>}
+                {foundUsable && !foundSame && !locked && !archived && (
+                  <span>
+                    <button type="button" style={btn('#4338ca', !!busy)} disabled={!!busy} onClick={useContact}
+                      title="Puts this name, role and email on the lead. Replaces the email now on the lead.">
+                      {busy === 'contact' ? <Loader2 size={13} className="spin" /> : <Check size={13} />} Use this contact
+                    </button>
+                  </span>
+                )}
+                {foundUsable && foundSame && <span style={{ color: '#0e7a5c' }}>This contact is already on the lead.</span>}
+              </div>
+            )}
+            {size && (
+              <div style={{ ...small, display: 'flex', flexDirection: 'column', gap: 4 }}>
+                <span>
+                  <b style={{ color: ink }}>Size: {label(meta?.revenue_bands, size.band)}</b>{size.evidence ? `. ${size.evidence}` : ''}
+                  {size.source_url && <> · <a href={size.source_url} target="_blank" rel="noreferrer">Source</a></>}
+                </span>
+                {size.band !== 'unknown' && size.band !== lead.revenue_band && !locked && !archived && (
+                  <span>
+                    <button type="button" style={btn('#4338ca', !!busy)} disabled={!!busy} onClick={useSize}>
+                      {busy === 'size' ? <Loader2 size={13} className="spin" /> : <Check size={13} />} Set revenue to this
+                    </button>
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+        )}
         <div style={{ ...card, display: 'flex', flexDirection: 'column', gap: 6 }}>
           <b style={{ color: ink, fontSize: 14 }}>
             Score {lead.score ?? 0} of 5{' '}
@@ -396,6 +453,9 @@ export default function OutreachLeadDrawer({ leadId, meta, onClose, onChanged, o
             </label>
             <label style={{ ...small, display: 'flex', gap: 8, alignItems: 'center' }}>
               <input type="checkbox" checked={fields.brand_visible} onChange={(e) => set('brand_visible', e.target.checked)} /> Brand or revenue visible
+            </label>
+            <label style={{ ...small, display: 'flex', gap: 8, alignItems: 'center' }}>
+              <input type="checkbox" checked={fields.allow_no_name} onChange={(e) => set('allow_no_name', e.target.checked)} /> Email without a name (greeting "Hi there,")
             </label>
           </fieldset>
           {locked && <div style={{ ...small, marginTop: 8 }}>This lead is being emailed, so its details cannot change now.</div>}

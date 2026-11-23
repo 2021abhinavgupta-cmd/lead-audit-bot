@@ -23,11 +23,11 @@ _COLUMNS = (
     "subject_1", "body_1", "variant_1", "pdf_path", "pdf_sha256", "queued_at",
     "batch_id", "touch1_sent_at", "touch1_message_id", "touch1_history_id",
     "touch2_due_at", "touch2_sent_at", "touch2_history_id", "replied_at", "inactive_reason",
-    "reached_transport", "subject_2", "body_2",
+    "reached_transport", "subject_2", "body_2", "allow_no_name",
 )
 _WRITABLE = frozenset(_COLUMNS)
 _JSON_FIELDS = {"auto_snapshot_json": dict, "score_json": dict}
-_BOOL_FIELDS = ("sells_d2c", "brand_visible", "reached_transport")
+_BOOL_FIELDS = ("sells_d2c", "brand_visible", "reached_transport", "allow_no_name")
 # Statuses a lead may only hold while it has an Instagram handle.
 _NEEDS_HANDLE = ("ready", "queued")
 

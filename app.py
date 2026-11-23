@@ -3643,9 +3643,12 @@ async def put_outreach_audit(
     except LookupError:
         raise HTTPException(status_code=404, detail={"message": "No such outreach lead.", "code": "lead_not_found"})
     unqueued = bool(saved.pop("unqueued", False))
+    applied = saved.pop("applied", {})
     fresh = await asyncio.to_thread(outreach_store.get_lead, lead_id) or {}
-    return {"audit": saved, "unqueued": unqueued,
-            "lead": {"id": lead_id, "status": fresh.get("status"), "score": fresh.get("score")}}
+    return {"audit": saved, "unqueued": unqueued, "applied": applied,
+            "lead": {"id": lead_id, "status": fresh.get("status"), "score": fresh.get("score"),
+                     "email": fresh.get("email"), "contact_name": fresh.get("contact_name"),
+                     "revenue_band": fresh.get("revenue_band")}}
 
 
 @app.get("/api/outreach/leads/{lead_id}/audit")

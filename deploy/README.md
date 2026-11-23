@@ -14,7 +14,7 @@ One-time setup on the laptop that runs Docker:
 
 # Weekly outreach prep (headless Claude Code)
 
-Owner decision D5: the weekly 20 to 30 leads are audited by hand by Claude (Opus) in a
+Owner decision D5: the weekly 20 to 30 leads are audited by hand by Claude (Sonnet by default, see `PREP_CLAUDE_MODEL`) in a
 real browser, not by the automatic audit. This job does that on the laptop server once
 a week. It reads the weekly cap, picks on-target leads that have an Instagram handle,
 were never emailed and have no manual audit, opens each website and **public**
@@ -71,6 +71,13 @@ Prerequisites on the laptop:
    Optional: `WEEKLY_PREP_MAX_LEADS` (default 30; the run also never plans more than the
    weekly cap remaining) and `WEEKLY_PREP_MAX_TURNS` (default 400, passed as
    `--max-turns`; the run writes its summary early when it runs low).
+   `PREP_CLAUDE_MODEL` (default `sonnet`) picks the Claude model for the weekly run (set it in the
+   same user environment; the app's own "Audit with Claude" button reads it from the app's `.env`).
+
+Contact search and company size: each audit also records the person to email (name, role, a
+public email with its source link, never constructed from a pattern; generic inboxes such as
+`info@` do not count) and a company size band (over 50 Cr is LinkedIn only, no cold email), from
+public pages only and never logged in. See the prompt step "find the real contact".
 
 Isolation (three layers; know which one is the real guard):
 
@@ -157,7 +164,7 @@ Where things land:
   never sends, never changes the cap or the pause switch, and never logs in to Instagram;
   while it runs the prep lock makes the server refuse those changes from any key.
 
-The run uses `claude -p` with `--model opus` and a restricted `--allowedTools` list
+The run uses `claude -p` with `--model` set from `PREP_CLAUDE_MODEL` (default `sonnet`; the "Audit with Claude" button reads the same name from the app's `.env`, the scripts from their own environment) and a restricted `--allowedTools` list
 (the browser MCP, Read of `docs/`, the prompt file and `data/weekly-prep/`, Write and Edit
 under `data/weekly-prep/`, and Bash for the API client and the screenshot marker
 `deploy/annotate_shot.py` only, no curl) and `--max-turns`.

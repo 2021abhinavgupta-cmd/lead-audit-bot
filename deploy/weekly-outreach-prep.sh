@@ -1,5 +1,5 @@
 #!/bin/sh
-# Weekly outreach prep (Linux/Mac). Runs Claude Code headless (claude -p, Opus) with
+# Weekly outreach prep (Linux/Mac). Runs Claude Code headless (claude -p, Sonnet by default) with
 # deploy/weekly-outreach-prompt.md: it audits the week's leads by hand in a browser
 # and queues them for the owner. It never sends; the owner presses send in the app.
 #
@@ -64,6 +64,10 @@ TURNS="${WEEKLY_PREP_MAX_TURNS:-400}"
 case "$TURNS" in
   ''|*[!0-9]*) echo "WEEKLY_PREP_MAX_TURNS must be a whole number, got '$TURNS'." >&2; exit 1 ;;
 esac
+MODEL="${PREP_CLAUDE_MODEL:-sonnet}"
+case "$MODEL" in
+  *[!A-Za-z0-9._\[\]-]*) echo "PREP_CLAUDE_MODEL must be a model alias or name such as sonnet, got '$MODEL'." >&2; exit 1 ;;
+esac
 BROWSER="${WEEKLY_PREP_BROWSER_MCP:-playwright}"
 if command -v python3 >/dev/null 2>&1; then PY=python3
 elif command -v python >/dev/null 2>&1; then PY=python
@@ -126,7 +130,7 @@ LOCKED=1
 # or the database by the file tools or the read-only shell commands (gitignore-style
 # Read rules as Claude Code documents them). A dedicated OS user that cannot read the
 # repo .env is still the strongest guard.
-claude -p "$PROMPT" --model opus --max-turns "$TURNS" --strict-mcp-config --mcp-config "$MCP_CONFIG" --allowedTools   "Read(docs/**)" "Read(deploy/weekly-outreach-prompt.md)" "Read(data/weekly-prep/**)"   "Write(data/weekly-prep/**)" "Edit(data/weekly-prep/**)"   "mcp__$BROWSER" "Bash(${CLIENT}:*)" "Bash(${ANNOTATE}:*)" \
+claude -p "$PROMPT" --model "$MODEL" --max-turns "$TURNS" --strict-mcp-config --mcp-config "$MCP_CONFIG" --allowedTools   "Read(docs/**)" "Read(deploy/weekly-outreach-prompt.md)" "Read(data/weekly-prep/**)"   "Write(data/weekly-prep/**)" "Edit(data/weekly-prep/**)"   "mcp__$BROWSER" "Bash(${CLIENT}:*)" "Bash(${ANNOTATE}:*)" \
   --disallowedTools "Grep" "Glob" "PowerShell" \
   "Read(./.env)" "Read(./.env.*)" "Read(**/.env)" "Read(**/.env.*)" \
   "Read(./data/*.db*)" "Read(./data/*.sqlite*)" \

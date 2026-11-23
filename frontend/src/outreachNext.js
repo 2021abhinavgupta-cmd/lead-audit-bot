@@ -32,7 +32,9 @@ const REASONS = [
   [/^Another active lead has this email or handle/i, 'Another lead in the list has the same email or Instagram (a duplicate).'],
   [/^The industry is not on the approved list/i, 'The industry is not one we email: pick an approved industry under Edit details, or archive the lead.'],
   [/^The geography is Other/i, 'The country is set to Other, which has no approved email. Choose India, UAE or UK/Singapore under Edit details.'],
-  [/^Revenue over 50 Cr/i, 'Big brand (revenue over 50 Cr): contact them on LinkedIn, never by cold email.'],
+  [/^Too big for cold email|^Revenue over 50 Cr/i, 'Too big for cold email: contact on LinkedIn instead.'],
+  [/^Email goes to a generic inbox/i, 'The email goes to a shared inbox (like info@ or help@). Find the founder or marketing head by name and put their own email under Edit details.'],
+  [/^No named contact/i, 'No person is named to email. Add the founder or marketing head under Edit details (or use the contact the audit found).'],
   [/^The score is (\d+); at least (\d+)/i, (m) => `The lead scores ${m[1]} of 5 and needs at least ${m[2]} (see the score under 1, The lead).`],
   [/^The outreach mailbox is not set up/i, 'The outreach email address is not set up yet (a one time setup step, see the bar at the top).'],
   [/^The manual audit has no brand observation/i, 'The audit has no observation yet (the one specific thing the first email mentions).'],
@@ -122,6 +124,13 @@ export function nextStep(lead, opts = {}) {
     return out('archived', 'stop', 'Archived',
       'This lead is kept but put aside (off target). It is never emailed while archived.',
       { id: 'unarchive', label: 'Unarchive' });
+  }
+
+  // Over 50 Cr is LinkedIn only (brief section 03): never a cold email, said before anything else.
+  if (l.revenue_band === 'over_50cr' && [undefined, null, '', 'needs_research', 'ready', 'queued'].includes(l.status)) {
+    return out('too_big', 'stop', 'Too big for cold email: contact on LinkedIn instead',
+      'This company is over 50 Cr, and we never cold email those. Find the right person on LinkedIn and write to them there, '
+      + 'or archive the lead. If the size is wrong, change it under Edit details.');
   }
 
   switch (l.status) {
