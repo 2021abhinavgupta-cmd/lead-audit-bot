@@ -91,6 +91,8 @@ if (-not (Get-Command python -ErrorAction SilentlyContinue)) {
 }
 $py = "python"
 $client = "$py deploy/outreach_prep_client.py"
+# Draws the red marks on a screenshot before upload (Pillow, no network, data/ only).
+$annotate = "$py deploy/annotate_shot.py"
 # Launcher only: the Claude run is never allowed to run this file.
 $launcher = "deploy/prep_launcher.py"
 
@@ -105,15 +107,16 @@ $mcpConfig = Join-Path $Repo "data\weekly-prep\work\mcp-config.json"
 # A short single line prompt (no quotes, no newlines) survives claude.cmd and
 # Windows PowerShell 5.1 native argument passing. The long instructions are in the
 # prompt file, which the run reads itself.
-$prompt = "Follow deploy/weekly-outreach-prompt.md exactly. Today is $today. WEEKLY_PREP_MAX_LEADS = $max. Client command: $client"
+$prompt = "Follow deploy/weekly-outreach-prompt.md exactly. Today is $today. WEEKLY_PREP_MAX_LEADS = $max. Client command: $client. Annotate command: $annotate"
 
-# Permissions are never skipped: only these tools can run. The only shell command is
-# the locked down API client (the browser can still load pages; see the guards at
-# the top: the prep lock is what stops it sending). Each entry is one argument.
+# Permissions are never skipped: only these tools can run. The only shell commands are
+# the locked down API client and the screenshot marker (no network, reads and writes
+# images inside data/ only); the browser can still load pages (see the guards at the
+# top: the prep lock is what stops it sending). Each entry is one argument.
 $allowed = @(
     "Read(docs/**)", "Read(deploy/weekly-outreach-prompt.md)", "Read(data/weekly-prep/**)",
     "Write(data/weekly-prep/**)", "Edit(data/weekly-prep/**)",
-    "mcp__$browser", "Bash(${client}:*)"
+    "mcp__$browser", "Bash(${client}:*)", "Bash(${annotate}:*)"
 )
 # Deny rules (they win over every allow, including the default no-approval reads
 # inside the working directory): no Grep or Glob at all, no reading of .env files

@@ -53,6 +53,17 @@ Prerequisites on the laptop:
    config sets `--output-dir`), or set `WEEKLY_PREP_SHOTS_DIR` to the browser's output
    folder. The API client reads only files under `data/weekly-prep/`
    (and that folder) and refuses anything else.
+   Before uploading, the run marks what each screenshot points at with
+   `deploy/annotate_shot.py` (Pillow, no network): `python deploy/annotate_shot.py IN.png
+   OUT.png --box x,y,w,h [--box ...] [--arrow x1,y1,x2,y2] [--label "text" at x,y]` draws
+   red (#e11d48) 4 px boxes and arrows and a short white on red label. It reads and
+   writes only `.png`/`.jpg` files inside the repo's `data/` folder (real path checked,
+   never into `data/outreach_shots/`). You can use it by hand the same way. The client
+   PDF shows each finding's screenshots under its text with the caption (at most 3 a
+   finding, 12 in all; unlinked ones on a "More evidence" page). Captions follow the
+   audit copy rules (at most 120 characters, no dashes, emoji, pricing or unrecorded
+   numbers; the upload answers 422 `audit_rules` otherwise); the day 1 email never
+   carries a screenshot.
 6. User environment variables (Windows: `setx LEAD_AUDIT_API_URL "http://localhost:8000"`
    and `setx LEAD_AUDIT_API_KEY "<the OUTREACH_PREP_API_KEY value>"`, then open a new
    terminal). `LEAD_AUDIT_API_KEY` is the prep key, never the main `API_KEY`.
@@ -147,6 +158,7 @@ Where things land:
 
 The run uses `claude -p` with `--model opus` and a restricted `--allowedTools` list
 (the browser MCP, Read of `docs/`, the prompt file and `data/weekly-prep/`, Write and Edit
-under `data/weekly-prep/`, and Bash for the API client only, no curl) and `--max-turns`.
+under `data/weekly-prep/`, and Bash for the API client and the screenshot marker
+`deploy/annotate_shot.py` only, no curl) and `--max-turns`.
 It never skips permissions. Re-running is safe: leads that already have a manual audit
 are skipped.

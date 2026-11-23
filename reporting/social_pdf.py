@@ -22,8 +22,13 @@ words, no dashes of any kind, no numbers, no comparison with other accounts,
 no claim about MMGA's experience or results. Every issue label that
 analyzer/social_audit.py can emit has an entry (test_social_pdf.py reads the
 labels from that file's source, so a new label without copy fails the test).
+
+A long PDF finding may also carry marked screenshots ("shots", inline data
+URIs only) drawn under its text with a short caption, and data["more_shots"]
+fills a "More evidence" page; without them the output is unchanged.
 """
 
+import re
 from html import escape
 
 from reporting import theme
@@ -404,11 +409,89 @@ def _finding_mm(issue: dict) -> float:
     return head + max(left, right) + 9
 
 
+def ordered(issues: list[dict]) -> list[dict]:
+    """The issues in the order the long PDF shows them (high first, stable)."""
+    return _ordered(issues)
+
+
+# ---- marked audit screenshots (outreach client PDF, 2026-11-23)
+# A finding may carry "shots": [{"src": data URI, "width": px, "height": px,
+# "caption": text}], and data["more_shots"] the ones linked to no finding.
+# Only inline PNG or JPEG data URIs are drawn (never a path or a URL); the
+# caller has already copy checked the captions, and every text is escaped.
+MAX_SHOTS_PER_FINDING = 3
+MAX_PDF_SHOTS = 12
+SHOT_ROW_MM = 170        # the widest a row of screenshots gets (page body is 174 mm)
+SHOT_MAX_H_MM = 110      # the tallest one screenshot gets
+SHOT_MIN_H_MM = 45       # below this a row moves under its own heading instead
+_SHOT_GAP_MM = 4
+_SHOT_SRC_RE = re.compile(r"data:image/(?:png|jpeg);base64,[A-Za-z0-9+/]+={0,2}")
+_SHOT_CSS = (
+    '.shots{display:flex;gap:4mm;align-items:flex-start;margin-top:4mm;page-break-inside:avoid;break-inside:avoid}'
+    '.shot{margin:0;page-break-inside:avoid;break-inside:avoid}'
+    f'.shot img{{display:block;border:1px solid {theme.PANEL};border-radius:1.5mm}}'
+    '.shot .cap{line-height:1.35}'
+)
+
+
+def _clean_shots(shots) -> list[dict]:
+    out = []
+    for s in shots or []:
+        if not isinstance(s, dict) or not _SHOT_SRC_RE.fullmatch(str(s.get("src") or "")):
+            continue
+        try:
+            w, h = float(s.get("width") or 0), float(s.get("height") or 0)
+        except (TypeError, ValueError):
+            continue
+        if w <= 0 or h <= 0:
+            continue
+        out.append({"src": s["src"], "aspect": w / h, "caption": str(s.get("caption") or "").strip()})
+    return out
+
+
+def _cap_mm(caption: str, width_mm: float) -> float:
+    """Rough height of a caption in .cap type (8.5 pt, about 1.65 mm a character)."""
+    if not caption:
+        return 0.0
+    per_line = max(8, int(width_mm / 1.65))
+    return 2 + 4.2 * -(-len(caption) // per_line)
+
+
+def _shot_row(shots: list[dict], max_h: float) -> tuple[str, float]:
+    """One row of screenshots side by side at a shared height, never wider
+    than SHOT_ROW_MM nor taller than max_h; (html, height in mm)."""
+    gaps = _SHOT_GAP_MM * (len(shots) - 1)
+    total_aspect = sum(s["aspect"] for s in shots)
+    h = min(max_h, (SHOT_ROW_MM - gaps) / total_aspect)
+    figs, tallest_cap = [], 0.0
+    for s in shots:
+        w = h * s["aspect"]
+        tallest_cap = max(tallest_cap, _cap_mm(s["caption"], w))
+        cap = f'<figcaption class="cap">{_e(s["caption"])}</figcaption>' if s["caption"] else ""
+        figs.append(f'<figure class="shot" style="width:{w:.1f}mm"><img src="{s["src"]}" alt="" '
+                    f'style="width:{w:.1f}mm;height:{h:.1f}mm">{cap}</figure>')
+    return f'<div class="shots">{"".join(figs)}</div>', 4 + h + tallest_cap
+
+
+def _shot_budget(issues: list[dict], more) -> tuple[list[list[dict]], list[dict]]:
+    """Per finding (display order) at most MAX_SHOTS_PER_FINDING, then the
+    unlinked ones, MAX_PDF_SHOTS in all."""
+    left = MAX_PDF_SHOTS
+    per = []
+    for i in issues:
+        shots = _clean_shots(i.get("shots"))[:min(MAX_SHOTS_PER_FINDING, left)]
+        left -= len(shots)
+        per.append(shots)
+    return per, _clean_shots(more)[:left]
+
+
 def build_long_html(data: dict, *, sender_name: str = "", sender_email: str = "", start_page: int = 1) -> str:
     """The client facing audit. start_page is the page number of the cover: 1 on
     its own, the website report's page count plus one inside the combined PDF."""
     profile = data.get("profile") or {}
     issues = _ordered(data.get("issues") or [])
+    shots_per, more_shots = _shot_budget(issues, data.get("more_shots"))
+    any_shots = any(shots_per) or bool(more_shots)
     platform = _platform(data)
     company = (data.get("company") or "").strip() or _handle(data) or "this account"
     handle = _handle(data)
@@ -439,27 +522,58 @@ def build_long_html(data: dict, *, sender_name: str = "", sender_email: str = ""
         + theme.footer(theme.BRAND, n)))
     n += 1
 
-    blocks = [theme.finding_block(
-        number=k, impact=_IMPACT.get(i.get("severity"), "minor"),
-        tag=_TAG.get(i.get("severity"), "Worth doing"), title=i.get("label") or "",
-        columns=[[("What we found", i.get("detail") or ""), ("Why it matters", why_text(i))],
-                 [("What we would do", fix_text(i))]])
-        for k, i in enumerate(issues, 1)]
+    # Units laid out on the finding pages: (html, height mm, counts as a finding).
+    units: list[tuple[str, float, bool]] = []
+    for k, (i, shots) in enumerate(zip(issues, shots_per), 1):
+        text_h = _finding_mm(i)
+        extra, after = "", None
+        if shots:
+            room = _PAGE_BODY_MM - text_h - 14
+            if room >= SHOT_MIN_H_MM:
+                row, row_h = _shot_row(shots, min(SHOT_MAX_H_MM, room - 12))
+                extra, text_h = row, text_h + row_h
+            else:  # the finding's text fills most of a page: its screenshots follow
+                row, row_h = _shot_row(shots, SHOT_MAX_H_MM)
+                after = (f'<div class="finding"><p class="kicker">Screenshots for finding {k:02d}</p>{row}</div>',
+                         row_h + 18, False)
+        units.append((theme.finding_block(
+            number=k, impact=_IMPACT.get(i.get("severity"), "minor"),
+            tag=_TAG.get(i.get("severity"), "Worth doing"), title=i.get("label") or "",
+            columns=[[("What we found", i.get("detail") or ""), ("Why it matters", why_text(i))],
+                     [("What we would do", fix_text(i))]], extra=extra), text_h, True))
+        if after:
+            units.append(after)
     # Two findings a page, like the website report, unless together they would
     # run past the footer (pages are fixed A4 with overflow hidden).
-    queue, used = [], 0.0
-    for block, issue in zip(blocks, issues):
-        h = _finding_mm(issue)
-        if queue and (len(queue) == 2 or used + h > _PAGE_BODY_MM):
+    queue, used, count = [], 0.0, 0
+    for html, h, is_finding in units:
+        if queue and ((is_finding and count == 2) or used + h > _PAGE_BODY_MM):
             pages.append(theme.page("".join(queue) + theme.footer(theme.BRAND, n)))
             n += 1
-            queue, used = [], 0.0
-        queue.append(block)
+            queue, used, count = [], 0.0, 0
+        queue.append(html)
         used += h
+        count += is_finding
     if queue:
+        pages.append(theme.page("".join(queue) + theme.footer(theme.BRAND, n)))
+        n += 1
+
+    if more_shots:
+        head = ('<p class="kicker">More evidence</p><h2>Other screenshots from the audit</h2>'
+                '<p class="cap">What the profile showed on the day of this audit.</p>')
+        queue, used = [head], 26.0
+        for s in more_shots:
+            row, h = _shot_row([s], SHOT_MAX_H_MM)
+            if used + h > _PAGE_BODY_MM:
+                pages.append(theme.page("".join(queue) + theme.footer(theme.BRAND, n)))
+                n += 1
+                queue, used = [], 0.0
+            queue.append(row)
+            used += h
         pages.append(theme.page("".join(queue) + theme.footer(theme.BRAND, n)))
         n += 1
 
     pages.append(theme.closing_page(top, contact_email=(sender_email or "").strip(), number=n,
                                     sign=(sender_name or "").strip()))
-    return theme.document(f"{platform} audit for {company}", pages, extra_css=_LONG_CSS)
+    return theme.document(f"{platform} audit for {company}", pages,
+                          extra_css=_LONG_CSS + (_SHOT_CSS if any_shots else ""))

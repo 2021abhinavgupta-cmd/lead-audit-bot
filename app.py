@@ -3666,10 +3666,17 @@ async def post_outreach_audit_screenshot(
     _rl: None = Depends(OUTREACH_SHOT_POST_RATE_LIMIT),
 ):
     """One PNG or JPEG screenshot (base64 JSON, at most 5 MB decoded) for the
-    lead's manual audit. The stored name is generated; the client's is not used."""
+    lead's manual audit. The stored name is generated; the client's is not used.
+    The caption is printed in the client PDF, so it must pass the audit copy
+    rules (422 audit_rules). A queued lead goes back to ready (its PDF changes)."""
     import base64
     import binascii
-    await _outreach_lead_or_404(lead_id)
+    lead = await _outreach_lead_or_404(lead_id)
+    if lead.get("status") in outreach_service.LOCKED_STATUSES:
+        # The PDF in flight was built from the current screenshots.
+        raise HTTPException(status_code=409, detail={
+            "message": f"This lead is '{lead['status']}', so its screenshots cannot be changed now.",
+            "code": "lead_in_sequence"})
 
     def bad(message):
         return HTTPException(status_code=422, detail={
@@ -3688,6 +3695,10 @@ async def post_outreach_audit_screenshot(
     except LookupError:
         raise HTTPException(status_code=409, detail={
             "message": "Save the manual audit before adding screenshots.", "code": "audit_missing"})
+    except outreach_audits.CaptionRulesError as e:
+        raise HTTPException(status_code=422, detail={
+            "message": "The screenshot caption breaks the audit rules, so nothing was saved.",
+            "code": "audit_rules", "problems": e.problems})
     except ValueError as e:
         raise bad(str(e))
     return {"screenshot": entry}

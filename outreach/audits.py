@@ -14,6 +14,9 @@ magic bytes (never by the name the client sent), at most 5 MB and 40
 megapixels each, and only when Pillow can decode them. Only the authenticated
 route reads them. Files written by the first version under
 data/screenshots/outreach/ are moved by migrate_legacy_screenshots (app start).
+A screenshot's caption is printed under it in the client PDF, so it passes the
+same copy rules as the audit text (caption_problems, at most 120 characters),
+and saving a screenshot puts a queued lead back to ready like an audit edit.
 """
 import hashlib
 import json
@@ -45,6 +48,7 @@ MAX_LABEL_WORDS = 10
 MAX_SCREENSHOT_BYTES = 5 * 1024 * 1024
 MAX_SCREENSHOTS = 20
 MAX_SCREENSHOT_PIXELS = 40_000_000
+MAX_CAPTION_CHARS = 120  # captions are printed under the screenshot in the client PDF
 MAX_NUMBER = 10 ** 9
 
 # stat_choice -> the recorded numbers that stat sentence needs. Task 6
@@ -138,6 +142,39 @@ def _shape_problems(err: ValidationError) -> list[str]:
 
 # ---------------------------------------------------------------- validation
 
+def _allowed_for(numbers: dict, audited_on, lead: dict | None) -> set[str]:
+    """The numbers an audit text may use: the recorded ones, the brand's and
+    handle's own digits and the audit date."""
+    lead = lead or {}
+    allowed = rules.allowed_numbers(numbers or {}, brand=lead.get("company") or "",
+                                    handle=lead.get("instagram_handle") or "")
+    if audited_on:
+        allowed |= rules.allowed_numbers({"audited_on": audited_on}, brand="", handle="")
+    return allowed
+
+
+class CaptionRulesError(ValueError):
+    """A screenshot caption breaks the audit copy rules (it is printed in the PDF)."""
+
+    def __init__(self, problems: list[str]):
+        super().__init__("; ".join(problems))
+        self.problems = problems
+
+
+def caption_problems(caption: str, *, audit: dict, lead: dict | None, field: str = "caption") -> list[str]:
+    """Every copy rule a screenshot caption breaks, checked against the
+    audit's recorded numbers like the audit text itself. Empty is fine."""
+    text = str(caption or "")
+    if not text.strip():
+        return []
+    problems = []
+    clean = rules.normalise(text)
+    if len(clean) > MAX_CAPTION_CHARS:
+        problems.append(f"{field}: {len(clean)} characters, at most {MAX_CAPTION_CHARS}")
+    allowed = _allowed_for((audit or {}).get("numbers") or {}, (audit or {}).get("audited_on"), lead)
+    return problems + rules.text_problems(text, field=field, allowed=allowed)
+
+
 def validate_manual_audit(payload: dict, *, lead: dict) -> tuple[dict | None, list[str]]:
     """(clean audit, []) when the payload is a valid manual audit for this
     lead, else (None, every problem found). Nothing here writes."""
@@ -162,10 +199,7 @@ def validate_manual_audit(payload: dict, *, lead: dict) -> tuple[dict | None, li
                      for f in model.findings],
     }
 
-    lead = lead or {}
-    allowed = rules.allowed_numbers(numbers, brand=lead.get("company") or "",
-                                    handle=lead.get("instagram_handle") or "")
-    allowed |= rules.allowed_numbers({"audited_on": model.audited_on}, brand="", handle="")
+    allowed = _allowed_for(numbers, model.audited_on, lead)
     problems: list[str] = []
     obs = clean["brand_observation"]
     words = len(obs.split())
@@ -250,6 +284,20 @@ def _upsert(conn, lead_id: int, source: str, audit: dict, *, auditor: str) -> No
     )
 
 
+def _unqueue_in_tx(conn, lead_id: int) -> bool:
+    """Inside the caller's transaction: a queued lead goes back to ready with
+    its rendered copy and PDF cleared (compare and set on 'queued'), and the
+    lead's version is bumped whatever its status. True when it was queued."""
+    stamp = store.version_stamp()
+    unqueued = conn.execute(
+        "UPDATE outreach_leads SET status = 'ready', subject_1 = NULL, body_1 = NULL, variant_1 = NULL, "
+        "pdf_path = NULL, pdf_sha256 = NULL, queued_at = NULL, batch_id = NULL, subject_2 = NULL, body_2 = NULL, "
+        "updated_at = ? "
+        "WHERE id = ? AND status = 'queued'", (stamp, lead_id)).rowcount > 0
+    conn.execute("UPDATE outreach_leads SET updated_at = ? WHERE id = ?", (stamp, lead_id))
+    return unqueued
+
+
 def save_manual_audit(lead_id: int, clean: dict, *, auditor: str) -> dict:
     """Store a validated manual audit (overwriting the previous one), rescore
     the lead from the recorded numbers, and put a queued lead back to ready
@@ -277,13 +325,7 @@ def save_manual_audit(lead_id: int, clean: dict, *, auditor: str) -> dict:
         # (service._commit) that read the lead before this save fails its
         # updated_at compare and set. No moment exists where the new audit
         # sits next to the old queued copy.
-        stamp = store.version_stamp()
-        unqueued = conn.execute(
-            "UPDATE outreach_leads SET status = 'ready', subject_1 = NULL, body_1 = NULL, variant_1 = NULL, "
-            "pdf_path = NULL, pdf_sha256 = NULL, queued_at = NULL, batch_id = NULL, subject_2 = NULL, body_2 = NULL, "
-            "updated_at = ? "
-            "WHERE id = ? AND status = 'queued'", (stamp, lead_id)).rowcount > 0
-        conn.execute("UPDATE outreach_leads SET updated_at = ? WHERE id = ?", (stamp, lead_id))
+        unqueued = _unqueue_in_tx(conn, lead_id)
         conn.commit()
         saved = _row(conn, lead_id, "manual")
     finally:
@@ -475,16 +517,24 @@ def save_screenshot(lead_id: int, filename: str, content: bytes, *, caption: str
     if kind is None:
         raise ValueError("only PNG or JPEG screenshots are accepted")
     _check_decodes(content, kind)
-    caption = str(caption or "").strip()[:300]
+    raw_caption = str(caption or "")
+    caption = rules.normalise(raw_caption).strip()
     original = os.path.basename(str(filename or "").replace("\\", "/"))[:120]
     name = f"{hashlib.sha256(content).hexdigest()[:16]}.{kind}"
+    lead = store.get_lead(lead_id) or {}
 
     conn = _connect()
+    unqueued = False
     try:
         conn.execute("BEGIN IMMEDIATE")
         audit = _row(conn, lead_id, "manual")
         if audit is None:
             raise LookupError("save the manual audit before adding screenshots")
+        # The caption is printed in the client PDF, so it passes the same
+        # copy rules as the audit text (checked against this audit's numbers).
+        problems = caption_problems(raw_caption, audit=audit, lead=lead)
+        if problems:
+            raise CaptionRulesError(problems)
         count = len(audit["findings"])
         if finding is not None and not (isinstance(finding, int) and 1 <= finding <= count):
             raise ValueError(f"finding must be between 1 and {count}")
@@ -508,10 +558,18 @@ def save_screenshot(lead_id: int, filename: str, content: bytes, *, caption: str
         shots.append(entry)
         conn.execute("UPDATE outreach_audits SET screenshots_json = ?, updated_at = ? WHERE id = ?",
                      (json.dumps(shots), _now(), audit["id"]))
+        # The client PDF shows the screenshots, so a change puts a queued lead
+        # back to ready, exactly like an audit edit.
+        unqueued = _unqueue_in_tx(conn, lead_id)
         conn.commit()
-        return entry
     finally:
         conn.close()
+    if unqueued:
+        print(f"[Outreach] screenshot saved for lead {lead_id} (lead put back to ready)")
+        if lead.get("pdf_path"):
+            from outreach import service  # lazy: service imports this module
+            service.remove_stale_pdf(lead_id, lead["pdf_path"])
+    return entry
 
 
 def screenshot_path(lead_id: int, name: str) -> str | None:

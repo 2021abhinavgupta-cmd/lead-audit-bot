@@ -6,20 +6,23 @@ leads (preview, then the operator confirms; D3: never deleted), and queue it.
 Queueing runs every gate (queue_blockers), renders the day 1 and day 4 copy
 from the manual audit (D5) with outreach/copy.py, checks both against the copy
 rules, builds the long client PDF from the manual audit (reporting/social_pdf.py,
-contact = the outreach Reply-To) and stores it under PDF_DIR with its sha256.
-Nothing here sends email. Any later edit of a queued lead (here) or of its
-audit (outreach/audits.save_manual_audit) puts it back to ready and clears the
-rendered copy and PDF.
+contact = the outreach Reply-To, each finding's marked screenshots inline) and
+stores it under PDF_DIR with its sha256. Nothing here sends email. Any later
+edit of a queued lead (here), of its audit (outreach/audits.save_manual_audit)
+or of its screenshots (audits.save_screenshot) puts it back to ready and
+clears the rendered copy and PDF.
 
 Errors are FlowError(status_code, detail) with detail a dict carrying
 "message" and "code"; app.py maps them to HTTP (the _import_call pattern).
 """
+import base64
 import hashlib
 import json
 import os
 import re
 import tempfile
 from datetime import date
+from io import BytesIO
 
 import config
 from emailer import outreach_config, send_guard
@@ -31,6 +34,15 @@ from storage import db, import_store
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PDF_DIR = os.path.join(BASE_DIR, "data", "outreach", "pdfs")
+
+# Audit screenshots in the client PDF (social_pdf caps them at 3 a finding
+# and 12 in all): scaled to at most this width, PNGs over SHOT_PNG_KEEP_BYTES
+# re-encoded as JPEG, and the queue is blocked when the embedded images pass
+# MAX_PDF_SHOT_BYTES (the PDF goes out as an email attachment).
+SHOT_MAX_WIDTH_PX = 1400
+SHOT_JPEG_QUALITY = 80
+SHOT_PNG_KEEP_BYTES = 400_000
+MAX_PDF_SHOT_BYTES = 8 * 1024 * 1024
 
 # Fields an operator (or a source tab) may set. Status, score, rendered copy
 # and sequence columns are never taken from a request.
@@ -569,18 +581,116 @@ def queue_blockers(lead_id: int, today: date) -> list[str]:
     return _check(lead, _manual_audit(lead_id), today)[0]
 
 
+class ShotsTooLarge(ValueError):
+    """The screenshots would make the client PDF too big to attach."""
+
+
+def _encode_shot(path: str) -> tuple[str, bytes, int, int]:
+    """(mime, bytes, width, height) of a stored screenshot as it goes into
+    the PDF: anything wider than SHOT_MAX_WIDTH_PX is scaled down, and a
+    scaled or large PNG becomes a JPEG at quality SHOT_JPEG_QUALITY."""
+    from PIL import Image
+    with open(path, "rb") as fh:
+        raw = fh.read()
+    with Image.open(BytesIO(raw)) as im:
+        im.load()
+        fmt, (w, h) = im.format, im.size
+        if w <= SHOT_MAX_WIDTH_PX and (fmt == "JPEG" or len(raw) <= SHOT_PNG_KEEP_BYTES):
+            return ("image/jpeg" if fmt == "JPEG" else "image/png"), raw, w, h
+        if w > SHOT_MAX_WIDTH_PX:
+            h = max(1, round(h * SHOT_MAX_WIDTH_PX / w))
+            w = SHOT_MAX_WIDTH_PX
+            im = im.resize((w, h), Image.LANCZOS)
+        if im.mode in ("RGBA", "LA", "P"):
+            rgba = im.convert("RGBA")
+            flat = Image.new("RGB", rgba.size, (255, 255, 255))
+            flat.paste(rgba, mask=rgba.split()[3])
+            im = flat
+        elif im.mode != "RGB":
+            im = im.convert("RGB")
+        out = BytesIO()
+        im.save(out, format="JPEG", quality=SHOT_JPEG_QUALITY, optimize=True)
+        return "image/jpeg", out.getvalue(), w, h
+
+
+def _pdf_shots(lead: dict, manual: dict, issues: list[dict]) -> list[dict]:
+    """Attach each finding's screenshots (issue["shots"]) and return the
+    unlinked ones, within the PDF's caps, in the order the PDF shows them.
+    A caption that fails the copy rules now is dropped (the image stays); a
+    file that is missing or unreadable is skipped. Raises ShotsTooLarge when
+    the embedded images would pass MAX_PDF_SHOT_BYTES."""
+    stored = [s for s in manual.get("screenshots") or [] if isinstance(s, dict) and s.get("file")]
+    if not stored:
+        return []
+    lead_id = int(lead["id"])
+    total = 0
+
+    def load(entry: dict) -> dict | None:
+        nonlocal total
+        path = audits.screenshot_path(lead_id, entry["file"])
+        if not path:
+            print(f"[Outreach] lead {lead_id}: screenshot {entry['file']} is missing; left out of the PDF")
+            return None
+        try:
+            mime, data, w, h = _encode_shot(path)
+        except Exception as e:
+            print(f"[Outreach] lead {lead_id}: screenshot {entry['file']} could not be read ({e}); left out")
+            return None
+        total += len(data)
+        if total > MAX_PDF_SHOT_BYTES:
+            raise ShotsTooLarge(
+                f"The screenshots would make the audit PDF over {MAX_PDF_SHOT_BYTES // (1024 * 1024)} MB; "
+                "use fewer or smaller screenshots.")
+        caption = str(entry.get("caption") or "")
+        if audits.caption_problems(caption, audit=manual, lead=lead):
+            print(f"[Outreach] lead {lead_id}: caption of {entry['file']} breaks the copy rules; not printed")
+            caption = ""
+        return {"src": f"data:{mime};base64," + base64.b64encode(data).decode("ascii"),
+                "width": w, "height": h, "caption": audits.rules.normalise(caption)}
+
+    left = social_pdf.MAX_PDF_SHOTS
+    for issue in social_pdf.ordered(issues):
+        mine = [s for s in stored if s.get("finding") == issue["_n"]]
+        shots = []
+        for entry in mine:
+            if len(shots) >= min(social_pdf.MAX_SHOTS_PER_FINDING, left):
+                break
+            got = load(entry)
+            if got:
+                shots.append(got)
+        left -= len(shots)
+        issue["shots"] = shots
+    more = []
+    for entry in stored:
+        if left <= 0:
+            break
+        if not isinstance(entry.get("finding"), int) or not any(i["_n"] == entry["finding"] for i in issues):
+            got = load(entry)
+            if got:
+                more.append(got)
+                left -= 1
+    return more
+
+
 def _pdf_data(lead: dict, manual: dict) -> dict:
     """The long PDF's input, from the manual audit only. Recorded numbers
-    only; numbers.other labels and screenshot captions are never rendered
-    (they are not copy checked)."""
+    only; numbers.other labels are never rendered (they are not copy
+    checked). Screenshots go under their finding with their caption, which
+    passed the copy rules at upload and is checked again here."""
     numbers = manual.get("numbers") or {}
     profile = {k: numbers.get(k) for k in ("followers", "following", "posts_count")
                if numbers.get(k) is not None}
-    issues = [{k: str(f.get(k) or "") for k in ("severity", "label", "detail", "why", "fix")}
-              for f in manual.get("findings") or [] if isinstance(f, dict)]
-    return {"mode": "long", "platform": "instagram", "company": outreach_copy.brand_name(lead),
+    issues = [dict({k: str(f.get(k) or "") for k in ("severity", "label", "detail", "why", "fix")}, _n=n)
+              for n, f in enumerate(manual.get("findings") or [], 1) if isinstance(f, dict)]
+    more = _pdf_shots(lead, manual, issues)
+    for i in issues:
+        i.pop("_n", None)
+    data = {"mode": "long", "platform": "instagram", "company": outreach_copy.brand_name(lead),
             "handle": leads.normalise_handle(lead.get("instagram_handle")), "profile": profile,
             "issues": issues, "timestamp": str(manual.get("audited_on") or "")}
+    if more:
+        data["more_shots"] = more
+    return data
 
 
 def _prepare(lead_id: int, today: date) -> dict:
@@ -593,7 +703,11 @@ def _prepare(lead_id: int, today: date) -> dict:
                         missing=missing, blockers=blockers)
         raise _fail(409, "This lead cannot be queued yet.", "queue_blocked", blockers=blockers)
     ident = outreach_config.identity()
-    html = social_pdf.build_long_html(_pdf_data(lead, manual), sender_name=ident.get("from_name") or "",
+    try:
+        data = _pdf_data(lead, manual)
+    except ShotsTooLarge as e:
+        raise _fail(409, "This lead cannot be queued yet.", "queue_blocked", blockers=[str(e)])
+    html = social_pdf.build_long_html(data, sender_name=ident.get("from_name") or "",
                                       sender_email=_contact_address())
     return {"lead": lead, "manual": manual, "rendered": rendered, "html": html}
 

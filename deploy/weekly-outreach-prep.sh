@@ -70,6 +70,8 @@ elif command -v python >/dev/null 2>&1; then PY=python
 else echo "python3 is not on PATH (the prep client deploy/outreach_prep_client.py needs it)." >&2; exit 1
 fi
 CLIENT="$PY deploy/outreach_prep_client.py"
+# Draws the red marks on a screenshot before upload (Pillow, no network, data/ only).
+ANNOTATE="$PY deploy/annotate_shot.py"
 # Launcher only: the Claude run is never allowed to run this file.
 LAUNCHER="deploy/prep_launcher.py"
 
@@ -79,7 +81,7 @@ LOG="data/logs/weekly-outreach-$TODAY.log"
 MCP_CONFIG="$REPO/data/weekly-prep/work/mcp-config.json"
 
 # Short single line prompt; the long instructions are in the prompt file.
-PROMPT="Follow deploy/weekly-outreach-prompt.md exactly. Today is $TODAY. WEEKLY_PREP_MAX_LEADS = $MAX. Client command: $CLIENT"
+PROMPT="Follow deploy/weekly-outreach-prompt.md exactly. Today is $TODAY. WEEKLY_PREP_MAX_LEADS = $MAX. Client command: $CLIENT. Annotate command: $ANNOTATE"
 
 echo "$(date) weekly outreach prep start (max $MAX leads, max $TURNS turns)" >> "$LOG"
 
@@ -116,14 +118,15 @@ if [ "$LOCK_RC" != 0 ] || [ -z "$LOCK_TOKEN" ]; then
 fi
 LOCKED=1
 
-# Permissions are never skipped: only these tools can run. The only shell command is
-# the locked down API client (the browser can still load pages; the prep lock is what
-# stops it sending). Deny rules win over every allow, including the default
+# Permissions are never skipped: only these tools can run. The only shell commands are
+# the locked down API client and the screenshot marker (no network, images inside
+# data/ only); the browser can still load pages (the prep lock is what stops it
+# sending). Deny rules win over every allow, including the default
 # no-approval reads in the working directory: no Grep or Glob, no reading .env files
 # or the database by the file tools or the read-only shell commands (gitignore-style
 # Read rules as Claude Code documents them). A dedicated OS user that cannot read the
 # repo .env is still the strongest guard.
-claude -p "$PROMPT" --model opus --max-turns "$TURNS" --strict-mcp-config --mcp-config "$MCP_CONFIG" --allowedTools   "Read(docs/**)" "Read(deploy/weekly-outreach-prompt.md)" "Read(data/weekly-prep/**)"   "Write(data/weekly-prep/**)" "Edit(data/weekly-prep/**)"   "mcp__$BROWSER" "Bash(${CLIENT}:*)" \
+claude -p "$PROMPT" --model opus --max-turns "$TURNS" --strict-mcp-config --mcp-config "$MCP_CONFIG" --allowedTools   "Read(docs/**)" "Read(deploy/weekly-outreach-prompt.md)" "Read(data/weekly-prep/**)"   "Write(data/weekly-prep/**)" "Edit(data/weekly-prep/**)"   "mcp__$BROWSER" "Bash(${CLIENT}:*)" "Bash(${ANNOTATE}:*)" \
   --disallowedTools "Grep" "Glob" "PowerShell" \
   "Read(./.env)" "Read(./.env.*)" "Read(**/.env)" "Read(**/.env.*)" \
   "Read(./data/*.db*)" "Read(./data/*.sqlite*)" \

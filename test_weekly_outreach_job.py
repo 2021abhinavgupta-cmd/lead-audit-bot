@@ -218,6 +218,18 @@ def test_scripts_lock_around_claude_and_always_unlock():
     assert "did not turn the prep lock on; the run did not start" in SH
 
 
+def test_the_claude_run_may_run_the_annotate_helper_and_nothing_else_new():
+    start = PS1.index("$allowed = @(")
+    allowed_ps1 = PS1[start:PS1.index("\n)", start)]
+    assert '"Bash(${annotate}:*)"' in allowed_ps1 and '$annotate = "$py deploy/annotate_shot.py"' in PS1
+    assert allowed_ps1.count("Bash(") == 2
+    line = next(l for l in SH.splitlines() if l.startswith("claude -p"))
+    assert '"Bash(${ANNOTATE}:*)"' in line and 'ANNOTATE="$PY deploy/annotate_shot.py"' in SH
+    assert line.split("--disallowedTools")[0].count("Bash(") == 2
+    assert "Annotate command" in PROMPT and "ANNOTATE IN.png OUT.png --box" in PROMPT
+    assert "mark the thing you point at before uploading" in PROMPT.lower()
+
+
 def test_the_claude_run_cannot_run_the_launcher():
     allowed_ps1 = PS1[PS1.index("$allowed = @("):PS1.index(")", PS1.index("$allowed = @("))]
     assert "prep_launcher" not in allowed_ps1 and "launcher" not in allowed_ps1
