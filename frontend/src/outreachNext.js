@@ -94,6 +94,7 @@ const DONE = 'done';
  * @param {boolean} [opts.hasAudit]        a manual audit is saved (default lead.has_manual_audit)
  * @param {object|null} [opts.sending]     GET /api/sending/status
  * @param {object|null} [opts.geographyLabel]  the lead's country name for the sentence
+ * @param {boolean} [opts.liveRunning]     Claude is auditing this lead live right now
  * @returns {{key: string, tone: string, title: string, text: string,
  *            action: {id: string, label: string}|null, reasons: string[], setup: string[]}}
  *   tone: 'todo' (your move), 'ready' (good to go), 'wait' (nothing to do
@@ -111,6 +112,11 @@ export function nextStep(lead, opts = {}) {
   const out = (key, tone, title, text, action = null, extra = {}) => ({
     key, tone, title, text, action, reasons: extra.reasons || [], setup: extra.setup || [],
   });
+
+  if (opts.liveRunning) {
+    return out('auditing', 'wait', 'Claude is auditing this lead now',
+      'Watch the browser window: it opens the website and the public Instagram, then saves the audit here. Sending is locked until it finishes.');
+  }
 
   if (l.archived_at) {
     return out('archived', 'stop', 'Archived',

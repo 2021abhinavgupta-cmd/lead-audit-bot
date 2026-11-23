@@ -10,6 +10,7 @@ import {
 import { errText, errCode } from './apiErrors';
 import OutreachAuditEditor from './OutreachAuditEditor.jsx';
 import OutreachScreenshots from './OutreachScreenshots.jsx';
+import LiveAuditPanel from './LiveAuditPanel.jsx';
 import { input, btn, solidBtn, LOCKED_STATUSES, wordCount, fmtTime, label, useDialog } from './outreachUi';
 import { nextStep, TONES, PLAIN_STATUS } from './outreachNext';
 
@@ -142,6 +143,7 @@ export default function OutreachLeadDrawer({ leadId, meta, onClose, onChanged, o
   const [pdfError, setPdfError] = useState('');
   const [auditDirty, setAuditDirty] = useState(false);
   const [open, setOpen] = useState({ details: false, audit: false, tech: false });
+  const [liveRunning, setLiveRunning] = useState(false);
   // The sha256 of the PDF behind pdfUrl: a requeue, unqueue or edit changes
   // or clears it, and the old link is dropped (its object URL revoked).
   const pdfShaRef = useRef(null);
@@ -235,7 +237,7 @@ export default function OutreachLeadDrawer({ leadId, meta, onClose, onChanged, o
   const manual = audits?.manual || null;
   const autoAudit = !manual ? (audits?.effective || null) : null;
   const emailsMade = !!(lead.subject_1 && lead.body_1);
-  const step = nextStep(lead, { blockers, hasAudit: !!manual, sending, geographyLabel: country });
+  const step = nextStep(lead, { blockers, hasAudit: !!manual, sending, geographyLabel: country, liveRunning });
   const tone = TONES[step.tone] || TONES.todo;
   const canQueue = ['ready', 'needs_research'].includes(lead.status) && !archived;
 
@@ -423,11 +425,12 @@ export default function OutreachLeadDrawer({ leadId, meta, onClose, onChanged, o
 
       <Section n={2} id="lead-audit" title="The audit (what we found)"
         hint="Claude looks at the website and the public Instagram, records only numbers it can see, and writes one observation plus 3 to 5 findings.">
+        <LiveAuditPanel lead={lead} onRunningChange={setLiveRunning} onFinished={() => { load(); if (onChanged) onChanged(); }} />
         {!manual && (
           <div style={{ ...card, display: 'flex', flexDirection: 'column', gap: 6 }}>
             <b style={{ color: ink, fontSize: 14 }}>No audit yet</b>
             <div style={small}>
-              The emails are built from the audit, so this comes first. Open "Edit the audit" below to write it by hand
+              The emails are built from the audit, so this comes first. Press Audit with Claude above, or open "Write the audit" below to write it by hand
               {autoAudit && (autoAudit.findings || []).length > 0 ? '; the automatic first check already suggests some issues to look at.' : '.'}
             </div>
             {autoAudit && (autoAudit.findings || []).length > 0 && (

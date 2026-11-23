@@ -78,6 +78,14 @@ export async function pdfBlobUrl(id) {
   return URL.createObjectURL(new Blob([r.data], { type: 'application/pdf' }));
 }
 
+// Audit with Claude (outreach/live_audit.py): { enabled, browser, problems, prep_lock, run }
+export const liveAuditStatus = () => axios.get(`${BASE}/live-audit`).then((r) => r.data);
+// { run }; 409 detail { code, message } says in plain words why it cannot start.
+export const startLiveAudit = (id) => axios.post(`${BASE}/leads/${id}/live-audit`).then((r) => r.data.run);
+// { run (this lead's run or null), progress: [{ time, step, text, shot? }] }
+export const liveAuditFeed = (id) => axios.get(`${BASE}/leads/${id}/live-audit`).then((r) => r.data);
+export const stopLiveAudit = () => axios.post(`${BASE}/live-audit/stop`).then((r) => r.data.run);
+
 export const startBatch = (ids) => axios.post(`${BASE}/batches`, { lead_ids: ids }).then((r) => r.data);
 export const batchProgress = () => axios.get(`${BASE}/batches/progress`).then((r) => r.data);
 export const cancelBatch = () => axios.post(`${BASE}/batches/cancel`).then((r) => r.data);

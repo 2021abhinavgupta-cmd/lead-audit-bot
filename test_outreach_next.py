@@ -33,6 +33,7 @@ CASES = {
     "failed": ({"status": "failed", "last_error": "SMTP said no."}, {}),
     "failed_final": ({"status": "failed", "touch1_message_id": "<x@y>"}, {}),
     "archived": ({"status": "ready", "archived_at": "2026-11-17 10:00:00"}, {}),
+    "auditing": ({"status": "ready", "instagram_handle": "glow"}, {"liveRunning": True}),
 }
 
 SCRIPT = """
@@ -75,7 +76,7 @@ def test_one_primary_action_per_state(results):
     }
     for name, action in want.items():
         assert results[name]["action"]["id"] == action, name
-    for name in ("waiting_followup", "inactive", "bounced", "failed_final", "blocked_setup"):
+    for name in ("waiting_followup", "inactive", "bounced", "failed_final", "blocked_setup", "auditing"):
         assert results[name]["action"] is None, name
 
 

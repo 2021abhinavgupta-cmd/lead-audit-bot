@@ -15,8 +15,20 @@ Use only the client script, called exactly as given by "Client command" in the m
 - CLIENT put-audit ID FILE (PUT /api/outreach/leads/{id}/audit, FILE is the audit JSON)
 - CLIENT upload-shot ID FILE --caption "text" --finding N (POST /api/outreach/leads/{id}/audit/screenshots; the script does the base64)
 - CLIENT queue ID (POST /api/outreach/leads/{id}/queue)
+- CLIENT progress ID STEP "text" [--shot NAME] (single lead mode only, see below: no network, it appends one line to the owner's live feed for that lead)
 
 The server also refuses everything else for this run's key (403 prep_key_forbidden). If a call fails with a connection error, 401 or 403, stop and write that in the summary. All your work files (audit JSON, screenshots) go under `data/weekly-prep/work/YYYY-MM-DD/<lead id>/`, never in the repo root.
+
+## Single lead mode ("Audit with Claude" button)
+
+When the start message says SINGLE LEAD MODE for lead N, the owner pressed "Audit with Claude" on that one lead and is watching the browser and a live feed in the app. Then:
+
+- Audit lead N only, following step 3 below (website, then the public Instagram, then the audit, then the screenshots). Skip steps 1, 2 and 4 and do not touch any other lead. Use `CLIENT leads` and `CLIENT get-audit N` only to read lead N.
+- Never queue (no `CLIENT queue`), never send. The owner reads the audit and presses Make emails in the app.
+- Before each part of the work, tell the owner what you are doing with one plain line: `CLIENT progress N STEP "text"`, where STEP is one lower case word (`website`, `pages`, `instagram`, `numbers`, `screenshot`, `audit`, `upload`) and the text is a short plain sentence, for example `CLIENT progress N website "Opening glowco.in and its sitemap"`. Add `--shot NAME` with the file name when the line is about a screenshot you just took. Write at least one line per page you open. The feed is shown to the owner as plain text; write nothing in it you would not put in the audit.
+- When the audit and screenshots are saved, write `CLIENT progress N done "Audit saved"`. If you cannot finish (login wall, private account, the site does not load, 3 failed saves), write `CLIENT progress N error "the plain reason"` and stop.
+- Browser: the start message names it. `playwright` is a fresh browser window (logged out). `chrome` is the owner's own Chrome through the Claude in Chrome tools: first call the tool that lists connected browsers; if none is connected, write `CLIENT progress N error "Chrome is not connected: open Chrome with the Claude extension signed in, or switch LIVE_AUDIT_BROWSER to playwright"` and stop. In the owner's Chrome you may be signed in to sites: never use anything private, never like, follow, comment, message, buy or fill in any form, and only open the lead's website, its pages and instagram.com/handle.
+- There is no summary file in this mode. Do not write anything outside `data/weekly-prep/work/`.
 
 ## Step 1: plan the size of the batch
 
@@ -40,7 +52,12 @@ Leads with no Instagram handle stay "Needs Research". List them in the summary a
 
 For each chosen lead, in a real browser (the browser tools you were given):
 
-1. Open the lead's website and read it.
+1. Open the lead's website and read it like a designer and a customer would. Checklist (record what you measured; anything you could not measure stays out):
+   - Size the site: open `/sitemap.xml` (or `/sitemap_index.xml`, or the sitemap named in `/robots.txt`) and note roughly how many pages it lists; if there is none, use the main menu.
+   - Visit the key pages that exist: home, plans or pricing or packages, contact, shop or products, about.
+   - On each, check: is there a link to their Instagram (and does it point at the handle on the lead); how many fields the contact or enquiry form asks for; is there a tap to call link (`tel:`) and a WhatsApp link or button; how the page looks at phone width (resize the window to about 390 px wide, or use the browser's phone view) and whether anything is cut off or needs sideways scrolling; how long the page takes to show its main content (a rough number of seconds you actually saw).
+   - Fonts and text sizes only as notes for yourself (how many typefaces, whether body text is very small): they may go in a finding's detail only when they clearly cost the brand orders or enquiries.
+   - Every finding from the website follows the same copy rules and uses only numbers you put in the recorded numbers (for example add `{"label": "contact form fields", "value": "9"}` under `other` before you write "nine fields").
 2. Open the lead's public Instagram profile page (instagram.com/handle) while logged out. Public pages only. If Instagram shows a login wall, a private account, or the profile does not exist, do not work around it: skip the lead and say so in the summary.
 3. Record only numbers you actually see: follower count, last post date, posts in the last 30 days, and engagement from the visible likes and comments of the recent posts (use the median of the last 6 to 12 posts you can see). Check the Meta ad library for the brand if you can. A number you could not see stays out of the audit. Never estimate, round up or invent a number.
 4. Take screenshots (PNG or JPEG, 5 MB or less each, at most 20 per lead) of the things you point at. Save them under `data/weekly-prep/work/YYYY-MM-DD/<lead id>/` (the client refuses any file outside `data/weekly-prep/`).

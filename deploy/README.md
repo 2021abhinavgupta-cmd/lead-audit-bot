@@ -163,3 +163,43 @@ under `data/weekly-prep/`, and Bash for the API client and the screenshot marker
 `deploy/annotate_shot.py` only, no curl) and `--max-turns`.
 It never skips permissions. Re-running is safe: leads that already have a manual audit
 are skipped.
+
+# Audit with Claude (live, one lead, from the app)
+
+The Outreach lead panel has an "Audit with Claude" button (step 2, The audit). It starts
+ONE headless Claude Code run on the computer that runs the app, in the weekly job's
+single lead mode: a browser window opens there and you can watch it visit the lead's
+website and public Instagram while the panel shows a live "Now doing" feed (every 2
+seconds), a Stop button and the result. It saves the audit and screenshots and stops; it
+never queues and never sends.
+
+Setup on that computer (the app must run there directly, not inside Docker, because the
+run needs the `claude` command and a desktop for the window):
+
+1. Claude Code installed and logged in (`claude login`, your own plan; no API key).
+2. `python` and `npx` (Node.js) on PATH.
+3. In the app's `.env`: `OUTREACH_LIVE_AUDIT=true`, `OUTREACH_PREP_API_KEY` set (different
+   from `API_KEY`), and `LIVE_AUDIT_APP_URL` if the app is not on `http://127.0.0.1:8000`.
+   Optional: `LIVE_AUDIT_MAX_MINUTES` (default 30).
+4. `LIVE_AUDIT_BROWSER`:
+   - `playwright` (default): the weekly job's Playwright browser in a visible window,
+     signed out of everything, with the app's own addresses blocked.
+   - `chrome`: your own Chrome through the Claude in Chrome extension (`claude --chrome`),
+     so you see the cursor in your browser. Best effort: it needs the extension installed,
+     connected and signed in to the same claude.ai account as Claude Code, and Claude Code
+     logged in with `/login` (not an API key or `setup-token`). It can see the sites you are
+     signed in to (the prompt tells it to use public pages only, and the tools that type
+     into forms, run scripts or upload are denied), and the blocked addresses layer does not
+     apply. If no browser is connected the run stops at once with "Chrome is not connected".
+     On 2026-11-23 the tools were confirmed to load in `claude -p --chrome`, but a full
+     Chrome run was not tested.
+
+Guards: every guard of the weekly job applies (prep key with its 7 routes through
+`deploy/outreach_prep_client.py`, `--strict-mcp-config`, the deny list, Write only under
+`data/weekly-prep/work/`). The app itself turns the prep lock on before the run and off
+when it ends, fails, hits the time limit or you press Stop, so nothing can be sent while
+it works; only one audit (or the weekly job) runs at a time. The run gets a minimal
+environment without the app's secrets. Its feed is `data/weekly-prep/live/<lead id>.jsonl`
+(written only through the client's `progress` command) and its output log
+`data/weekly-prep/live/<lead id>.log`. If the app restarts during a run, the lock ends on
+its own after `OUTREACH_PREP_LOCK_HOURS`.

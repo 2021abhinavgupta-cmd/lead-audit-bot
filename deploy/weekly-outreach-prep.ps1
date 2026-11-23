@@ -128,6 +128,7 @@ $denied = @(
     "Grep", "Glob", "PowerShell",
     "Read(./.env)", "Read(./.env.*)", "Read(**/.env)", "Read(**/.env.*)",
     "Read(./data/*.db*)", "Read(./data/*.sqlite*)",
+    "Write(data/weekly-prep/live/**)", "Edit(data/weekly-prep/live/**)",
     "Bash(cat *)", "Bash(head *)", "Bash(tail *)", "Bash(grep *)", "Bash(find *)",
     "Bash(diff *)", "Bash(sed *)", "Bash(git *)", "Bash(echo *)"
 )

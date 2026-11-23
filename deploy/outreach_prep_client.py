@@ -14,6 +14,11 @@ that key, so this is a second lock, not the only one.
   upload-shot ID FILE [--caption T] [--finding N]
                                          POST /api/outreach/leads/ID/audit/screenshots
   queue ID                               POST /api/outreach/leads/ID/queue
+  progress ID STEP TEXT [--shot NAME]    no network: append one line to the live
+                                         "Audit with Claude" feed of lead ID,
+                                         data/weekly-prep/live/ID.jsonl (only when
+                                         the app started this run for that lead,
+                                         LIVE_AUDIT_LEAD_ID; nothing else is written)
 
 Prints the HTTP status on the first line and the response body after it. Exit
 code 0 for a 2xx answer, 1 for any other, 2 for a usage or setup problem.
@@ -22,7 +27,9 @@ import argparse
 import base64
 import json
 import os
+import re
 import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -37,6 +44,11 @@ ROUTES = {
     "queue": ("POST", "/api/outreach/leads/{id}/queue"),
 }
 MAX_FILE_BYTES = 6 * 1024 * 1024
+LIVE_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "weekly-prep", "live")
+PROGRESS_STEP_RE = re.compile(r"^[a-z_]{1,24}$")
+PROGRESS_SHOT_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,119}$")
+PROGRESS_MAX_TEXT = 300
+PROGRESS_MAX_FILE = 512 * 1024
 TIMEOUT_SECONDS = 120
 
 
@@ -120,6 +132,34 @@ def build_request(command: str, args, base: str) -> tuple[str, str, bytes | None
     return method, base + path, body
 
 
+def write_progress(lead_id: int, step: str, text: str, shot: str = "", env=None) -> str:
+    """Append one JSON line (time, step, text, optional shot) to the live feed
+    of this lead. Only the lead the app started this run for (env
+    LIVE_AUDIT_LEAD_ID) and only data/weekly-prep/live/<id>.jsonl; no network."""
+    env = os.environ if env is None else env
+    expected = (env.get("LIVE_AUDIT_LEAD_ID") or "").strip()
+    if not expected.isdigit() or int(expected) != int(lead_id):
+        _fail("Refused: progress is only for the lead this live audit was started for.")
+    if not PROGRESS_STEP_RE.fullmatch(step or ""):
+        _fail("STEP must be a short word in lower case letters (for example website, instagram, audit).")
+    text = " ".join(str(text or "").split())
+    if not text:
+        _fail("TEXT must not be empty.")
+    if shot and not PROGRESS_SHOT_RE.fullmatch(shot):
+        _fail("--shot must be a plain file name.")
+    path = os.path.join(LIVE_DIR, f"{int(lead_id)}.jsonl")
+    os.makedirs(LIVE_DIR, exist_ok=True)
+    if os.path.exists(path) and os.path.getsize(path) > PROGRESS_MAX_FILE:
+        _fail("The progress feed is full.")
+    line = {"time": time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime()), "step": step,
+            "text": text[:PROGRESS_MAX_TEXT]}
+    if shot:
+        line["shot"] = shot
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(line) + "\n")
+    return path
+
+
 def _parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Weekly outreach prep API client (seven calls only).")
     sub = p.add_subparsers(dest="command", required=True)
@@ -135,6 +175,11 @@ def _parser() -> argparse.ArgumentParser:
     s.add_argument("file")
     s.add_argument("--caption", default="")
     s.add_argument("--finding", type=int, default=None)
+    s = sub.add_parser("progress")
+    s.add_argument("id", type=int)
+    s.add_argument("step")
+    s.add_argument("text", nargs="+")
+    s.add_argument("--shot", default="")
     return p
 
 
@@ -142,6 +187,10 @@ def main(argv=None) -> int:
     args = _parser().parse_args(argv)
     if getattr(args, "id", 1) < 1:
         _fail("ID must be 1 or more.")
+    if args.command == "progress":
+        write_progress(args.id, args.step, " ".join(args.text), args.shot)
+        print("ok")
+        return 0
     base, key = _setup()
     method, url, body = build_request(args.command, args, base)
     headers = {"X-API-Key": key, "Accept": "application/json"}

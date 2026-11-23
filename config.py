@@ -451,6 +451,20 @@ OUTREACH_PREP_API_KEY = (os.getenv("OUTREACH_PREP_API_KEY") or "").strip()
 # so a crashed launcher cannot lock the owner out for long.
 OUTREACH_PREP_LOCK_HOURS = _env_float("OUTREACH_PREP_LOCK_HOURS", 10.0)
 
+# "Audit with Claude" (outreach/live_audit.py): a per lead button that starts ONE
+# headless Claude Code run on the machine running the app, with a visible
+# browser, in the weekly prep job's single lead mode (same prompt, client, prep
+# key, prep lock and deny rules). Off unless OUTREACH_LIVE_AUDIT=true; it needs
+# the claude command (logged in), python and OUTREACH_PREP_API_KEY.
+OUTREACH_LIVE_AUDIT = os.getenv("OUTREACH_LIVE_AUDIT", "false").strip().lower() in ("true", "1", "yes")
+# playwright (default: the weekly job's Playwright MCP, a headed window) or
+# chrome (the owner's own Chrome via the Claude in Chrome extension, best effort).
+LIVE_AUDIT_BROWSER = (os.getenv("LIVE_AUDIT_BROWSER") or "playwright").strip().lower()
+# The address the run's client uses to reach this app (default the local app).
+LIVE_AUDIT_APP_URL = (os.getenv("LIVE_AUDIT_APP_URL") or "http://127.0.0.1:8000").strip()
+# A run is stopped after this many minutes (and the sending lock released).
+LIVE_AUDIT_MAX_MINUTES = _env_int("LIVE_AUDIT_MAX_MINUTES", 30)
+
 # === CORS ===
 # Comma-separated list of allowed origins, e.g. "https://myapp.up.railway.app".
 # Unset -> "*" (fine for local dev; the frontend is same-origin in production

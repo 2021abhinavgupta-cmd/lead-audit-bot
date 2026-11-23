@@ -3743,6 +3743,90 @@ async def delete_outreach_audit_screenshot(
     return result
 
 
+# --- Audit with Claude (outreach/live_audit.py) -----------------------------------
+# One live Claude Code audit of one lead on this machine, with a visible browser.
+# Off unless OUTREACH_LIVE_AUDIT=true. The run talks to the app only through the
+# weekly job's client with the prep key, and the prep lock is on while it runs,
+# so it cannot send. None of these routes is on the prep key's route table.
+LIVE_AUDIT_START_RATE_LIMIT = rate_limit(6, 60)
+LIVE_AUDIT_READ_RATE_LIMIT = rate_limit(120, 60)
+
+
+def _is_loopback(request: Request) -> bool:
+    host = (request.client.host if request.client else "") or ""
+    return host in ("127.0.0.1", "::1", "localhost") or host.startswith("127.")
+
+
+def _live_audit_caller_ok(request: Request) -> None:
+    """Starting or stopping a run on this machine: with API_KEY unset (auth off)
+    only from this machine itself; with a key, require_api_key already ran."""
+    if not config.API_KEY and not _is_loopback(request):
+        raise HTTPException(status_code=403, detail={
+            "code": "live_audit_loopback_only",
+            "message": "Without an API key, Audit with Claude can only be started from the computer that runs the app."})
+
+
+def _live_audit_status() -> dict:
+    from outreach import live_audit
+    return {"enabled": live_audit.enabled(), "browser": live_audit.browser(),
+            "problems": live_audit.setup_problems(), "prep_lock": prep_lock.state(),
+            "run": live_audit.current()}
+
+
+@app.get("/api/outreach/live-audit")
+async def live_audit_status(
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(LIVE_AUDIT_READ_RATE_LIMIT),
+):
+    """Whether Audit with Claude can run here (and why not), and the current or last run."""
+    return await asyncio.to_thread(_live_audit_status)
+
+
+@app.post("/api/outreach/leads/{lead_id}/live-audit")
+async def start_live_audit(
+    request: Request,
+    lead_id: int = Path(ge=1),
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(LIVE_AUDIT_START_RATE_LIMIT),
+):
+    """Start the live audit of one lead (409 with a plain message when it
+    cannot: switched off, no claude, no prep key, another run, the weekly job,
+    a send group going out, a lead mid sequence or without Instagram)."""
+    from outreach import live_audit
+    _live_audit_caller_ok(request)
+    lead = await _outreach_lead_or_404(lead_id)
+    batch_running = bool((outreach_runner.progress() or {}).get("running"))
+    try:
+        run = await asyncio.to_thread(live_audit.start, lead, batch_running=batch_running)
+    except live_audit.LiveAuditError as e:
+        raise HTTPException(status_code=e.status, detail=e.detail)
+    return {"run": run}
+
+
+@app.get("/api/outreach/leads/{lead_id}/live-audit")
+async def live_audit_feed(
+    lead_id: int = Path(ge=1),
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(LIVE_AUDIT_READ_RATE_LIMIT),
+):
+    """The live feed of this lead's audit run (plain text lines) and the run."""
+    from outreach import live_audit
+    run = live_audit.current()
+    return {"run": run if run and run.get("lead_id") == lead_id else None,
+            "progress": await asyncio.to_thread(live_audit.read_progress, lead_id)}
+
+
+@app.post("/api/outreach/live-audit/stop")
+async def stop_live_audit(
+    request: Request,
+    _auth: None = Depends(require_api_key),
+):
+    """Stop the running audit: the process is killed and the sending lock released."""
+    from outreach import live_audit
+    _live_audit_caller_ok(request)
+    return {"run": await asyncio.to_thread(live_audit.stop)}
+
+
 # --- Outreach leads (Task 7) ----------------------------------------------------
 # Add from Social / Full Audit / Import, edit, archive off target (preview then
 # confirm, D3: never deleted) and queue (render the copy and build the PDF).
