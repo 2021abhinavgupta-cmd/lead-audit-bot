@@ -24,17 +24,17 @@ export function whenText(value) {
 // Anything not listed here is shown as the server wrote it.
 const REASONS = [
   [/^No manual audit yet/i, 'Nobody has audited this lead yet.'],
-  [/^No Instagram handle/i, 'There is no Instagram handle: find their Instagram and add it under Edit details.'],
-  [/^No email address/i, 'There is no email address: add one under Edit details.'],
-  [/^The email address is not valid/i, 'The email address does not look right: fix it under Edit details.'],
+  [/^No Instagram handle/i, 'There is no Instagram handle: find their Instagram and type it in the box below.'],
+  [/^No email address/i, 'There is no email address: type it in the box below.'],
+  [/^The email address is not valid/i, 'The email address does not look right: type the correct one in the box below.'],
   [/^The email address is on the suppression list/i, 'This person asked not to be emailed (or bounced before), so they never get cold email.'],
   [/^Already emailed/i, 'This address has been emailed before, and nobody gets cold email twice.'],
   [/^Another active lead has this email or handle/i, 'Another lead in the list has the same email or Instagram (a duplicate).'],
   [/^The industry is not on the approved list/i, 'The industry is not one we email: pick an approved industry under Edit details, or archive the lead.'],
   [/^The geography is Other/i, 'The country is set to Other, which has no approved email. Choose India, UAE or UK/Singapore under Edit details.'],
   [/^Too big for cold email|^Revenue over 50 Cr/i, 'Too big for cold email: contact on LinkedIn instead.'],
-  [/^Email goes to a generic inbox/i, 'The email goes to a shared inbox (like info@ or help@). Find the founder or marketing head by name and put their own email under Edit details.'],
-  [/^No named contact/i, 'No person is named to email. Add the founder or marketing head under Edit details (or use the contact the audit found).'],
+  [/^Email goes to a generic inbox/i, 'The email goes to a shared inbox (like info@ or help@). Find the founder or marketing head by name and type their name and own email in the boxes below.'],
+  [/^No named contact/i, 'No person is named to email. Type the founder or marketing head in the box below (or use the contact the audit found).'],
   [/^The score is (\d+); at least (\d+)/i, (m) => `The lead scores ${m[1]} of 5 and needs at least ${m[2]} (see the score under 1, The lead).`],
   [/^The outreach mailbox is not set up/i, 'The outreach email address is not set up yet (a one time setup step, see the bar at the top).'],
   [/^The manual audit has no brand observation/i, 'The audit has no observation yet (the one specific thing the first email mentions).'],
@@ -83,6 +83,18 @@ export function sendingHold(sending) {
   }
   if (sending.paused) return 'sending is paused for now (see the bar at the top)';
   return '';
+}
+
+// Mirrors outreach/contact.py GENERIC_LOCALS: addresses nobody reads by name.
+const GENERIC_LOCALS = new Set([
+  'help', 'info', 'support', 'hello', 'contact', 'contactus', 'sales', 'admin', 'care', 'customercare', 'customersupport',
+  'enquiry', 'enquiries', 'inquiry', 'inquiries', 'office', 'team', 'mail', 'hi', 'hey', 'feedback', 'orders', 'order',
+  'service', 'services', 'reach', 'connect', 'noreply', 'no-reply', 'donotreply', 'webmaster', 'marketing', 'press',
+  'media', 'pr', 'careers', 'jobs', 'hr',
+]);
+export function isGenericEmail(email) {
+  const local = String(email || '').trim().toLowerCase().split('@')[0];
+  return GENERIC_LOCALS.has(local.split('+')[0]);
 }
 
 const DONE = 'done';
@@ -187,7 +199,7 @@ export function nextStep(lead, opts = {}) {
           { id: 'read', label: 'Read the emails' }, { setup });
       }
       return out('queued', 'ready', 'Emails ready: read them, then send',
-        `Read both emails and the PDF below. To send, use "Send a group" at the top of the page: choose ${country || 'its country'}, tick this lead and press Send.`,
+        `Read both emails and the PDF below. To send, choose it on the "Send the first emails" card at the top of the page (country ${country || 'of this lead'}) and press the green button.`,
         { id: 'send', label: 'How to send it' }, { setup });
     case 'needs_research':
     case 'ready':
@@ -206,6 +218,10 @@ export function nextStep(lead, opts = {}) {
         // A list row has no blockers loaded: say the obvious ones from the row itself.
         if (!String(l.email || '').trim()) {
           return out('blocked', 'warn', 'Needs an email address', 'Add their email under Edit details.', { id: 'fix', label: 'Fix it' });
+        }
+        if (isGenericEmail(l.email)) {
+          return out('blocked', 'warn', 'Needs a named person to email',
+            'The email goes to a shared inbox (like info@). Add the founder or marketing head and their own email.', { id: 'fix', label: 'Fix it' });
         }
         if (l.geography === 'other') {
           return out('blocked', 'warn', 'Choose a country', 'Country Other has no approved email.', { id: 'fix', label: 'Fix it' });
@@ -254,3 +270,155 @@ export const TONES = {
   stop: { bg: '#f8fafc', border: '#94a3b8', ink: '#334155', dot: '#94a3b8' },
   done: { bg: '#fdf4ff', border: '#c026d3', ink: '#86198f', dot: '#c026d3' },
 };
+
+// ---------------------------------------------------------------------------
+// The four-step guide on the Review & send screen (added 2026-11-23).
+// ---------------------------------------------------------------------------
+
+// The four steps a lead walks through, and which statuses sit in each.
+export const STAGES = [
+  { key: 'find', n: 1, label: 'Find', hint: 'Needs its Instagram page', statuses: ['needs_research'] },
+  { key: 'check', n: 2, label: 'Check', hint: 'Audit it and make the emails', statuses: ['ready'] },
+  { key: 'review', n: 3, label: 'Review emails', hint: 'Read them, then send', statuses: ['queued'] },
+  { key: 'send', n: 4, label: 'Send', hint: 'On its way', statuses: ['sending_1', 'sent_1', 'sending_2'] },
+];
+// Leads outside the four steps, under "More filters".
+export const SIDE_GROUPS = [
+  { key: 'attention', label: 'Needs attention', statuses: ['failed', 'check_delivery', 'bounced', 'unsubscribed'] },
+  { key: 'replied', label: 'Replied', statuses: ['replied_manual'] },
+  { key: 'finished', label: 'Finished, no reply', statuses: ['inactive'] },
+];
+
+// The group key of one lead: a stage key, a side group key or 'archived'.
+export function stageOf(lead) {
+  const l = lead || {};
+  if (l.archived_at) return 'archived';
+  const hit = [...STAGES, ...SIDE_GROUPS].find((g) => g.statuses.includes(l.status));
+  return hit ? hit.key : 'check';
+}
+
+// How many leads sit in each group (archived leads only count as archived).
+export function stageCounts(leads) {
+  const counts = { all: 0, archived: 0 };
+  for (const g of [...STAGES, ...SIDE_GROUPS]) counts[g.key] = 0;
+  for (const l of leads || []) {
+    const key = stageOf(l);
+    counts[key] = (counts[key] || 0) + 1;
+    if (key !== 'archived') counts.all += 1;
+  }
+  return counts;
+}
+
+// "Good fit" / "Weak fit" from the 1 to 5 score (sending needs the minimum).
+export function fitLabel(score, min = 4) {
+  const good = Number(score || 0) >= min;
+  return { good, text: good ? 'Good fit' : 'Weak fit' };
+}
+
+// The person to email, or the plain words for nobody.
+export function contactLine(lead) {
+  const l = lead || {};
+  const name = String(l.contact_name || '').trim();
+  const role = String(l.contact_role || '').trim();
+  if (name) return { has: true, text: role ? `${name}, ${role}` : name };
+  return { has: false, text: 'No contact yet' };
+}
+
+// One status sentence for a card (the same logic as the lead panel banner).
+export function statusSentence(lead, opts = {}) {
+  return nextStep(lead, { ...opts, blockers: null }).title;
+}
+
+// The ONE button on a card. It opens the lead panel at the right step.
+export function cardAction(lead, opts = {}) {
+  const step = nextStep(lead, { ...opts, blockers: null });
+  const a = step.action;
+  if (!a) return { id: 'open', label: 'See details', tone: step.tone };
+  const labels = {
+    audit: 'Audit this lead', queue: 'Make emails', fix: 'Fix it', read: 'Read the emails',
+    send: 'Read the emails', resolve: 'Check delivery', retry: 'Try again', unarchive: 'Unarchive', reply: 'Open Replies',
+  };
+  return { id: a.id, label: labels[a.id] || a.label, tone: step.tone };
+}
+
+// Which fields to show right there for a reason that says something is missing.
+// Reads the server's blockers (raw text) and the lead itself.
+export function missingFields(lead, blockers) {
+  const l = lead || {};
+  const text = (blockers || []).join('\n');
+  const has = (re) => re.test(text);
+  const out = [];
+  if (!String(l.instagram_handle || '').trim() || has(/^No Instagram handle/im)) out.push('instagram_handle');
+  if (!String(l.email || '').trim() || has(/^No email address|^The email address is not valid|^Email goes to a generic inbox/im)) out.push('email');
+  if (has(/^No named contact|^Email goes to a generic inbox/im)) out.push('contact_name');
+  return out;
+}
+
+export const FIELD_NAMES = {
+  email: 'Their email address', contact_name: 'Who to email (their name)', contact_role: 'Their role',
+  instagram_handle: 'Their Instagram handle',
+};
+
+// Which numbered section of the lead panel is "now" for a next step key.
+export function currentSection(stepKey) {
+  switch (stepKey) {
+    case 'needs_handle': case 'blocked': case 'blocked_setup': case 'too_big': case 'archived': return 1;
+    case 'needs_audit': case 'auditing': return 2;
+    case 'audit_done': case 'queued_hold': case 'queued': case 'queued_blocked': return 3;
+    default: return 4;
+  }
+}
+
+// The setup checklist behind "sending is paused": what is done, what is
+// missing and one line on how. Built from GET /api/sending/status.
+export function setupChecklist(sending) {
+  if (!sending) return [];
+  const problems = sending.unpause_blockers || [];
+  const used = new Set();
+  const pick = (re) => {
+    const hits = problems.filter((p) => re.test(p));
+    hits.forEach((h) => used.add(h));
+    return hits;
+  };
+  const addr = pick(/OUTREACH_FROM_EMAIL|No outreach sender|separate domain|main domain|outreach domain|look-?alike/i);
+  const login = pick(/SMTP|SES|credential|password|OUTREACH_PROVIDER|sender (name|identity)/i);
+  const inbox = pick(/IMAP/i);
+  const restart = pick(/running app sends as|Restart the app/i);
+  const rest = problems.filter((p) => !used.has(p));
+  const items = [
+    { key: 'address', done: addr.length === 0 && !!sending.outreach?.from_email, title: 'A separate outreach email address',
+      how: 'Buy a second domain and one mailbox on it, then put it in OUTREACH_FROM_EMAIL in the app settings file.', detail: addr[0] || '' },
+    { key: 'login', done: login.length === 0, title: 'Login for sending from that mailbox',
+      how: 'Add the mailbox SMTP host, user and password (the OUTREACH_SMTP settings), or the SES keys.', detail: login[0] || '' },
+    { key: 'inbox', done: inbox.length === 0, title: 'Login for reading replies',
+      how: 'Add the mailbox IMAP host, user and password (the OUTREACH_IMAP settings) so a reply stops the follow-up.', detail: inbox[0] || '' },
+    { key: 'restart', done: restart.length === 0, title: 'App restarted after the settings',
+      how: 'Stop the app and start it again so it picks the new settings up.', detail: restart[0] || '' },
+  ];
+  rest.forEach((p, i) => items.push({ key: `other${i}`, done: false, title: 'Another thing to fix', how: p, detail: '' }));
+  const allDone = items.every((i) => i.done);
+  items.push({ key: 'test', done: false, manual: true, title: 'Test the connection', detail: '',
+    how: allDone ? 'Press Test connection in the bar at the top. It logs in and sends nothing.' : 'After the steps above, press Test connection in the bar at the top.' });
+  items.push({ key: 'resume', done: !sending.paused, manual: true, title: 'Resume sending', detail: '',
+    how: 'Press Resume sending in the bar at the top once the test passes.' });
+  return items;
+}
+
+// The plain sentence on the send card.
+export function sendSummary({ count, country, weeklyRemaining, cap, sendsLeft }) {
+  const n = Number(count) || 0;
+  const lead = `Send first email to ${n} lead${n === 1 ? '' : 's'}${country ? ` in ${country}` : ''} now.`;
+  const follow = 'Follow-ups go automatically 4 days later if there is no reply.';
+  const left = typeof weeklyRemaining === 'number' && typeof cap === 'number'
+    ? `${weeklyRemaining} of ${cap} sends left this week.` : '';
+  const room = typeof sendsLeft === 'number' && n > sendsLeft
+    ? `Only ${Math.max(sendsLeft, 0)} can go as first emails now (the rest are held for follow-ups or the daily limit).` : '';
+  return [lead, follow, left, room].filter(Boolean).join(' ');
+}
+
+// The order cards are listed in: what needs you first, finished things last.
+const LIST_ORDER = ['review', 'attention', 'check', 'find', 'send', 'replied', 'finished', 'archived'];
+export function sortForList(leads) {
+  const rank = (l) => { const i = LIST_ORDER.indexOf(stageOf(l)); return i < 0 ? 99 : i; };
+  return [...(leads || [])].sort((a, b) => rank(a) - rank(b));
+}

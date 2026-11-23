@@ -213,7 +213,9 @@ def test_banner_and_outreach_tab_show_the_lock():
     banner = (ROOT / "frontend" / "src" / "SendingBanner.jsx").read_text(encoding="utf-8")
     assert "Weekly prep running, sending controls locked until" in banner and "prep_lock" in banner
     view = (ROOT / "frontend" / "src" / "OutreachView.jsx").read_text(encoding="utf-8")
-    assert "prepLocked" in view and "sending controls locked until" in view
+    guide = (ROOT / "frontend" / "src" / "OutreachGuide.jsx").read_text(encoding="utf-8")
+    assert "prepLocked" in view and "sending is locked until" in guide and "prepLocked" in guide
+    assert "!prepLocked" in view, "canSendBatch stays false while the prep lock is on"
 
 
 def test_the_prep_client_has_no_prep_lock_command():

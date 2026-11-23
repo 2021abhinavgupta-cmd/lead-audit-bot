@@ -79,7 +79,8 @@ def test_send_batch_disabled_unless_single_geography_and_all_queued():
     expr = m.group(1)
     assert "geography" in expr and "allQueued" in expr and "!batchRunning" in expr
     assert "status === 'queued'" in view
-    assert "disabled={!canSendBatch" in view
+    guide = _read("OutreachGuide.jsx")
+    assert "canSend={canSendBatch}" in view and "disabled={!canSend}" in guide
     # the batch is the queued leads of the one chosen geography
     assert "l.geography === geography" in view
 
@@ -213,8 +214,11 @@ def test_rows_and_dialogs_work_from_the_keyboard():
     view = _read("OutreachView.jsx")
     drawer = _read("OutreachLeadDrawer.jsx")
     ui = _read("outreachUi.js")
-    assert view.count("tabIndex={0}") >= 2, "lead rows and follow-up rows are focusable"
+    guide = _read("OutreachGuide.jsx")
+    assert view.count("tabIndex={0}") >= 1, "follow-up rows are focusable"
     assert "onRowKey(" in view
+    # a lead card has a real button for its name and one for its action, plus a labelled checkbox
+    assert "aria-label={`Open ${name}`}" in guide and "aria-label={`Include ${name} in the send`}" in guide
     body = _function_body(ui, "export function onRowKey(")
     assert "'Enter'" in body and "' '" in body
     for src in (view, drawer):
@@ -279,10 +283,11 @@ def test_plain_words_replace_the_jargon():
         assert "Unqueue" not in src and "> Queue\n" not in src and "Send a batch" not in src
         assert "Choose one geography" not in src
     assert "Make emails" in drawer and "Back to draft" in drawer and "Ready to send" in drawer
-    assert "Send a group" in view and "Choose one country" in view and ">Country</th>" in view
+    guide = _read("OutreachGuide.jsx")
+    assert "Send the first emails" in guide and "Choose one country" in guide and "Choose all" in guide
     assert "<HowItWorks />" in view and "How this works" in view
     assert "follow-up 4 days later" in view
-    assert "<StatusStrip lead={l} />" in view
+    assert "<LeadCard" in view and "<ProgressStrip" in view
 
 
 def test_screenshots_list_has_thumbnails_finding_and_delete():

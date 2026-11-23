@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
-import { Send, Loader2, X, RefreshCw, Archive, Plus, Clock, Megaphone } from 'lucide-react';
+import { Send, Loader2, X, RefreshCw, Archive, Plus, Clock, Megaphone, HelpCircle } from 'lucide-react';
 import {
   getMeta, listLeads, createLead, sendingStatus, startBatch, batchProgress, cancelBatch, followups, runFollowups,
   followupsLastRun, offTargetPreview, archiveOffTarget, describeSendError,
@@ -7,26 +7,22 @@ import {
 import { errText } from './apiErrors';
 import OutreachLeadDrawer from './OutreachLeadDrawer.jsx';
 import RepliesPanel, { AnalyticsTable } from './RepliesPanel.jsx';
-import { card, btn, solidBtn, input, errorBox, warnBox, okBox, fmtTime, label, useDialog, onRowKey } from './outreachUi';
-import { rowStrip, TONES } from './outreachNext';
+import { card, btn, solidBtn, input, errorBox, warnBox, okBox, fmtTime, label, useDialog, onRowKey, tourSeen } from './outreachUi';
+import { stageOf, stageCounts, sortForList, SIDE_GROUPS } from './outreachNext';
+import { ProgressStrip, LeadCard, SendCard, Tour } from './OutreachGuide.jsx';
 
 // The outreach pipeline (owner brief, D1 to D8): leads added from Social,
 // Full Audit or Import, researched and audited by hand, queued (copy and PDF
 // rendered by the server), then sent in batches of one geography. Every
 // email text shown here comes from the server; nothing here writes copy.
 
-// Plain names for the list filters (the status codes stay in "Details").
-const CHIPS = [
-  { key: 'all', label: 'All', statuses: null },
-  { key: 'needs_research', label: 'No Instagram yet', statuses: ['needs_research'] },
-  { key: 'ready', label: 'Draft (audit, make emails)', statuses: ['ready'] },
-  { key: 'queued', label: 'Ready to send', statuses: ['queued'] },
-  { key: 'sent', label: 'Sent, waiting', statuses: ['sending_1', 'sent_1', 'sending_2'] },
-  { key: 'inactive', label: 'Finished, no reply', statuses: ['inactive'] },
-  { key: 'replied', label: 'Replied', statuses: ['replied_manual'] },
-  { key: 'attention', label: 'Needs attention', statuses: ['failed', 'check_delivery', 'bounced', 'unsubscribed'] },
-  { key: 'archived', label: 'Archived', archived: true },
-];
+// Which group of leads the list shows: one of the four steps, a side group
+// under "More filters", 'archived', or '' for every lead that is not archived.
+const groupMatches = (group, lead) => {
+  const key = stageOf(lead);
+  if (!group) return key !== 'archived';
+  return key === group;
+};
 
 // The whole flow in five steps, shown (collapsible) at the top of the list.
 const HOW_IT_WORKS = [
@@ -60,17 +56,14 @@ function DialogFrame({ label: name, onClose, children }) {
   );
 }
 
-const chipMatches = (chip, lead) => {
-  if (chip.archived) return !!lead.archived_at;
-  if (lead.archived_at) return false;
-  return !chip.statuses || chip.statuses.includes(lead.status);
-};
-
 export default function OutreachView({ unreadReplies = 0, onUnreadChange }) {
   const [tab, setTab] = useState('leads');
   const [meta, setMeta] = useState(null);
   const [leads, setLeads] = useState([]);
-  const [chipKey, setChipKey] = useState('all');
+  const [group, setGroup] = useState('');
+  const [moreOpen, setMoreOpen] = useState(false);
+  const [listCountry, setListCountry] = useState('');
+  const [tourOpen, setTourOpen] = useState(() => !tourSeen());
   const [geography, setGeography] = useState('');
   const [selected, setSelected] = useState(new Set());
   const [openId, setOpenId] = useState(null);
@@ -144,9 +137,11 @@ export default function OutreachView({ unreadReplies = 0, onUnreadChange }) {
     return () => clearInterval(t);
   }, [fuRunning, loadLastRun, loadFollowups, loadLeads, loadStatus]);
 
-  const chip = CHIPS.find((c) => c.key === chipKey) || CHIPS[0];
-  const visible = leads.filter((l) => chipMatches(chip, l) && (!geography || l.geography === geography));
-  const countFor = (c) => leads.filter((l) => chipMatches(c, l) && (!geography || l.geography === geography)).length;
+  const geographies = meta?.geographies || {};
+  const counts = stageCounts(leads);
+  const visible = sortForList(leads.filter((l) => groupMatches(group, l) && (!listCountry || l.geography === listCountry)));
+  // The step to do next: the furthest one with leads waiting for you.
+  const focusKey = counts.review ? 'review' : counts.check ? 'check' : counts.find ? 'find' : '';
 
   // One batch = queued leads of the one chosen geography (never mixed).
   const batchLeads = leads.filter((l) => selected.has(l.id));
@@ -156,7 +151,6 @@ export default function OutreachView({ unreadReplies = 0, onUnreadChange }) {
   // The day 1 room the server allows: the smaller of this week's and the last
   // 24 hours' room, minus the sends held back for follow-ups due this week
   // (day1_remaining; the server refuses a bigger batch with followup_reserve).
-  const reserve = sending?.followup_reserve ?? 0;
   const sendsLeft = sending?.day1_remaining ?? Math.min(weekly?.remaining ?? Infinity, daily?.remaining ?? Infinity);
   const withinCap = batchLeads.length <= sendsLeft;
   // The weekly prep job's lock: the server refuses sends until it ends (423 prep_running).
@@ -165,14 +159,22 @@ export default function OutreachView({ unreadReplies = 0, onUnreadChange }) {
   const queuedInGeography = leads.filter((l) => l.status === 'queued' && !l.archived_at && l.geography === geography);
   const selectable = (l) => !!geography && l.status === 'queued' && !l.archived_at && l.geography === geography;
 
+  const queuedAll = leads.filter((l) => l.status === 'queued' && !l.archived_at);
+  const sendCountries = Object.entries(geographies).filter(([k]) => k !== 'other' && queuedAll.some((l) => l.geography === k));
+  // With ready leads in only one country (or none chosen yet) the country is picked for you.
+  const countryKeys = sendCountries.map(([k]) => k).join(',');
+  useEffect(() => {
+    if (geography || !countryKeys) return;
+    const best = countryKeys.split(',').sort((a, b) => queuedAll.filter((l) => l.geography === b).length - queuedAll.filter((l) => l.geography === a).length)[0];
+    setGeography(best);
+  }, [geography, countryKeys]); // eslint-disable-line react-hooks/exhaustive-deps
   const chooseGeography = (g) => { setGeography(g); setSelected(new Set()); setBatchMessage(''); };
   const toggle = (id) => setSelected((s) => { const n = new Set(s); if (n.has(id)) n.delete(id); else n.add(id); return n; });
 
   const sendBatch = async () => {
     if (!canSendBatch) return;
     const ids = batchLeads.map((l) => l.id);
-    const from = sending?.outreach?.from_email || 'the outreach address';
-    if (!window.confirm(`Send the day 1 email to ${ids.length} ${label(meta?.geographies, geography)} lead${ids.length === 1 ? '' : 's'} from ${from}?\n\nThey go out one at a time, a few minutes apart, and every rule is checked again right before each send. You can stop the batch at any time.`)) return;
+    // The send card spells out exactly what happens; its one button is the confirmation.
     setStarting(true);
     setBatchMessage('');
     try {
@@ -265,9 +267,8 @@ export default function OutreachView({ unreadReplies = 0, onUnreadChange }) {
     }
   };
 
-  const geographies = meta?.geographies || {};
   const run = lastRun?.result;
-  const counts = progress ? `${progress.sent || 0} sent, ${progress.failed || 0} failed, ${progress.skipped || 0} skipped, ${progress.pending || 0} waiting, of ${progress.total || 0}` : '';
+  const progressText = progress ? `${progress.sent || 0} sent, ${progress.failed || 0} failed, ${progress.skipped || 0} skipped, ${progress.pending || 0} waiting, of ${progress.total || 0}` : '';
 
   return (
     <div className="glass" style={{ padding: 24, display: 'flex', flexDirection: 'column', gap: 18 }}>
@@ -277,6 +278,11 @@ export default function OutreachView({ unreadReplies = 0, onUnreadChange }) {
           Research and audit each lead by hand, queue it to see the exact emails and PDF, then send a batch of one geography.
           Day 1 asks one question; the day 4 follow-up goes only if there is no reply. Never a third email.
         </p>
+        {tab === 'leads' && (
+        <button type="button" onClick={() => setTourOpen(true)} style={{ ...btn('#475569'), marginTop: 10 }}>
+          <HelpCircle size={14} /> How this page works
+        </button>
+        )}
       </div>
 
       {message && <div style={errorBox}>{message}</div>}
@@ -291,7 +297,7 @@ export default function OutreachView({ unreadReplies = 0, onUnreadChange }) {
       {tab !== 'leads' && progress?.running && (
         <div style={{ ...warnBox, display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', fontSize: 13 }}>
           <Loader2 size={14} className="spin" />
-          <b>Sending ({label(geographies, progress.geography)}):</b> {counts}
+          <b>Sending ({label(geographies, progress.geography)}):</b> {progressText}
           <button type="button" style={btn('#dc2626')} onClick={stopBatch}><X size={13} /> Stop</button>
         </div>
       )}
@@ -303,114 +309,85 @@ export default function OutreachView({ unreadReplies = 0, onUnreadChange }) {
 
       <HowItWorks />
 
-      <div style={{ ...card, display: 'flex', flexDirection: 'column', gap: 10 }}>
-        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-          <b style={{ fontSize: 14 }}>Send a group</b>
-          <select style={input} value={geography} onChange={(e) => chooseGeography(e.target.value)} disabled={batchRunning}>
-            <option value="">Choose one country</option>
-            {Object.entries(geographies).filter(([k]) => k !== 'other').map(([k, v]) => <option key={k} value={k}>{v}</option>)}
-            <option value="other">Other (cannot be sent)</option>
-          </select>
-          {geography && geography !== 'other' && (
-            <button type="button" style={btn('#2563eb', batchRunning || !queuedInGeography.length)} disabled={batchRunning || !queuedInGeography.length}
-              onClick={() => setSelected(new Set(queuedInGeography.slice(0, sendsLeft).map((l) => l.id)))}>
-              Tick all ready to send ({queuedInGeography.length})
-            </button>
-          )}
-          <button type="button" style={solidBtn('#10b981', !canSendBatch)} disabled={!canSendBatch} onClick={sendBatch}>
-            {starting ? <Loader2 size={14} className="spin" /> : <Send size={14} />} Send first email to {batchLeads.length} ticked
-          </button>
-          {weekly && (
-            <span style={{ fontSize: 13, color: weekly.warning ? '#b45309' : '#475569' }}>
-              This week {weekly.sent} of {weekly.cap} sent, {weekly.remaining} remaining
-              {daily ? `; last 24 hours ${daily.sent} of ${daily.limit}, ${daily.remaining} remaining` : ''}
-              {reserve > 0 ? `. ${reserve} send${reserve === 1 ? '' : 's'} held back for follow-ups due this week, ${sendsLeft} left for day 1` : ''}
-            </span>
-          )}
-        </div>
-        <div style={{ fontSize: 12, color: '#64748b' }}>
-          {!geography && 'Choose a country first: one send group is always one country (the emails differ per country).'}
-          {geography === 'other' && 'Leads with country Other have no approved email and cannot be sent.'}
-          {geography && geography !== 'other' && !batchLeads.length && 'Tick the leads to send (only leads that are ready to send, of this country, can be ticked).'}
-          {batchLeads.length > 0 && !withinCap && ` Only ${sendsLeft} first emails are left (the weekly cap and the daily limit both count${reserve > 0 ? ', after the follow-ups held back' : ''}).`}
-          {sending?.paused && ' Sending is paused (red banner at the top): a send group is refused until it is resumed.'}
-          {prepLocked && ` Weekly prep running, sending controls locked until ${sending.prep_lock.until_hhmm_ist || 'it ends'} IST.`}
-        </div>
-        {batchMessage && <div style={errorBox}>{batchMessage}</div>}
-        {progress && (progress.running || progress.batch_id) && (
-          <div style={progress.running ? warnBox : card}>
-            <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', fontSize: 13 }}>
-              {progress.running && <Loader2 size={14} className="spin" />}
-              <b>{progress.running ? 'Sending' : 'Last send group'} ({label(geographies, progress.geography)}):</b> {counts}
-              {progress.running && progress.current && <span>now {progress.current}</span>}
-              {progress.running && progress.next_send_at && <span>next send about {fmtTime(progress.next_send_at)}</span>}
-              {progress.running && <button type="button" style={btn('#dc2626')} onClick={stopBatch}><X size={13} /> Stop</button>}
-            </div>
-            {progress.message && <div style={{ fontSize: 12, marginTop: 6 }}>{progress.message}</div>}
-            {(progress.check_delivery || []).length > 0 && (
-              <div style={{ fontSize: 12, marginTop: 6 }}>
-                Check if it went out for lead {progress.check_delivery.join(', ')}: open it under Needs attention.
+      <ProgressStrip counts={counts} active={group} onPick={setGroup} focusKey={focusKey} />
+
+      {leads.length > 0 && <p style={{ margin: 0, color: '#4a5370', fontSize: 14.5, lineHeight: 1.5 }} aria-live="polite">
+        {counts.review > 0 ? `${counts.review} lead${counts.review === 1 ? ' has its' : 's have their'} emails ready. Read them, then send.`
+            : counts.check > 0 ? `${counts.check} lead${counts.check === 1 ? ' needs' : 's need'} an audit or its emails made. Open one and follow the big button.`
+              : counts.find > 0 ? `${counts.find} lead${counts.find === 1 ? ' needs its' : 's need their'} Instagram page found. Open one to add it.`
+                : 'Nothing needs you right now. Sent leads wait for a reply; follow-ups go by themselves.'}
+        {group && <> Showing only one step. <button type="button" onClick={() => setGroup('')} style={{ background: 'none', border: 'none', padding: 0, color: '#1d4ed8', textDecoration: 'underline', cursor: 'pointer', font: 'inherit' }}>Show every lead</button></>}
+      </p>}
+
+      {(queuedAll.length > 0 || progress?.running || progress?.batch_id) && (
+        <SendCard sending={sending} geographies={geographies} geography={geography} onGeography={chooseGeography} countries={sendCountries}
+          queuedInGeography={queuedInGeography} batchCount={batchLeads.length} sendsLeft={sendsLeft} withinCap={withinCap}
+          canSend={canSendBatch} starting={starting} batchRunning={batchRunning} prepLocked={prepLocked}
+          onSelectAll={() => setSelected(new Set(queuedInGeography.slice(0, Math.max(sendsLeft, 0)).map((l) => l.id)))}
+          onClear={() => setSelected(new Set())} onSend={sendBatch}
+          message={batchMessage ? <div style={errorBox}>{batchMessage}</div> : null}>
+          {progress && (progress.running || progress.batch_id) && (
+            <div style={progress.running ? warnBox : card}>
+              <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', fontSize: 13 }}>
+                {progress.running && <Loader2 size={14} className="spin" />}
+                <b>{progress.running ? 'Sending' : 'Last send group'} ({label(geographies, progress.geography)}):</b> {progressText}
+                {progress.running && progress.current && <span>now {progress.current}</span>}
+                {progress.running && progress.next_send_at && <span>next send about {fmtTime(progress.next_send_at)}</span>}
+                {progress.running && <button type="button" style={btn('#dc2626')} onClick={stopBatch}><X size={13} /> Stop</button>}
               </div>
-            )}
-          </div>
-        )}
-      </div>
+              {progress.message && <div style={{ fontSize: 12, marginTop: 6 }}>{progress.message}</div>}
+              {(progress.check_delivery || []).length > 0 && (
+                <div style={{ fontSize: 12, marginTop: 6 }}>
+                  Check if it went out for lead {progress.check_delivery.join(', ')}: open it under Needs attention.
+                </div>
+              )}
+            </div>
+          )}
+        </SendCard>
+      )}
 
-      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
-        {CHIPS.map((c) => (
-          <button key={c.key} type="button" onClick={() => setChipKey(c.key)}
-            style={{
-              padding: '5px 12px', borderRadius: 999, fontSize: 12, fontWeight: 600, cursor: 'pointer',
-              border: `1px solid ${chipKey === c.key ? '#2563eb' : '#cbd5e1'}`,
-              background: chipKey === c.key ? '#2563eb' : 'transparent', color: chipKey === c.key ? '#fff' : '#475569',
-            }}>
-            {c.label} ({countFor(c)})
+      <details open={moreOpen} onToggle={(e) => setMoreOpen(e.currentTarget.open)} style={{ ...card, background: '#fff', padding: '10px 14px' }}>
+        <summary style={{ cursor: 'pointer', fontWeight: 700, fontSize: 14, color: 'var(--ink, #1b2236)' }}>More filters and tools</summary>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center', marginTop: 10 }}>
+          {[['', 'All leads', counts.all], ...SIDE_GROUPS.map((g) => [g.key, g.label, counts[g.key]]), ['archived', 'Archived', counts.archived]].map(([key, text, n]) => (
+            <button key={key || 'all'} type="button" aria-pressed={group === key} onClick={() => setGroup(key)}
+              style={{
+                padding: '6px 13px', borderRadius: 999, fontSize: 13, fontWeight: 600, cursor: 'pointer',
+                border: `1px solid ${group === key ? '#1b2236' : '#94a3b8'}`,
+                background: group === key ? '#1b2236' : '#fff', color: group === key ? '#fff' : '#334155',
+              }}>
+              {text} ({n || 0})
+            </button>
+          ))}
+          <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, color: '#334155' }}>
+            Country
+            <select style={input} value={listCountry} onChange={(e) => setListCountry(e.target.value)}>
+              <option value="">All countries</option>
+              {Object.entries(geographies).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+            </select>
+          </label>
+          <span style={{ flex: 1 }} />
+          <button type="button" style={btn('#475569')} onClick={() => { loadLeads(); loadStatus(); loadFollowups(); loadLastRun(); loadProgress(); }}>
+            <RefreshCw size={13} /> Refresh
           </button>
-        ))}
-        <button type="button" style={{ ...btn('#64748b'), marginLeft: 'auto' }} onClick={() => { loadLeads(); loadStatus(); loadFollowups(); loadLastRun(); loadProgress(); }}>
-          <RefreshCw size={13} /> Refresh
-        </button>
-        <button type="button" style={btn('#b45309')} onClick={openOffTarget}><Archive size={13} /> Archive off target</button>
-      </div>
+          <button type="button" style={btn('#9a4a00')} onClick={openOffTarget}><Archive size={13} /> Archive off target</button>
+        </div>
+      </details>
 
-      <div style={{ overflowX: 'auto' }}>
-        <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
-          <thead>
-            <tr style={{ color: '#64748b', textAlign: 'left', borderBottom: '1px solid #e2e8f0' }}>
-              <th style={{ padding: 8 }} />
-              <th style={{ padding: 8 }}>Lead</th><th style={{ padding: 8 }}>What happens next</th><th style={{ padding: 8 }}>Email</th>
-              <th style={{ padding: 8 }}>Country</th><th style={{ padding: 8 }}>Industry</th><th style={{ padding: 8 }}>Score</th>
-            </tr>
-          </thead>
-          <tbody>
-            {visible.map((l) => (
-              <tr key={l.id} style={{ borderBottom: '1px solid #f1f5f9', cursor: 'pointer' }} onClick={() => setOpenId(l.id)}
-                tabIndex={0} aria-label={`Open ${l.company || l.email || `lead ${l.id}`}`} onKeyDown={(e) => onRowKey(e, () => setOpenId(l.id))}>
-                <td style={{ padding: 8 }} onClick={(e) => e.stopPropagation()}>
-                  {selectable(l) && (
-                    <input type="checkbox" checked={selected.has(l.id)} disabled={batchRunning} onChange={() => toggle(l.id)} />
-                  )}
-                </td>
-                <td style={{ padding: 8 }}>
-                  <div style={{ fontWeight: 600 }}>{l.company || '(no company)'}</div>
-                  {l.instagram_handle && <div style={{ color: '#64748b', fontSize: 12 }}>@{l.instagram_handle}</div>}
-                </td>
-                <td style={{ padding: 8 }}>
-                  <StatusStrip lead={l} />
-                  {l.archived_at && <div style={{ color: '#b45309', fontSize: 11 }}>Archived: {label(meta?.archive_reasons, l.archived_reason)}</div>}
-                  {l.last_error && <div style={{ color: '#dc2626', fontSize: 11, maxWidth: 280 }}>{l.last_error}</div>}
-                </td>
-                <td style={{ padding: 8, color: '#475569' }}>{l.email || <span style={{ color: '#b45309' }}>no email</span>}</td>
-                <td style={{ padding: 8 }}>{label(geographies, l.geography)}</td>
-                <td style={{ padding: 8, color: '#475569' }}>
-                  {meta?.industries?.[l.industry] || (l.industry ? <span style={{ color: '#b45309' }}>Not approved: {l.industry}</span> : '')}
-                </td>
-                <td style={{ padding: 8, fontWeight: 600, color: (l.score || 0) >= (meta?.min_send_score ?? 4) ? '#059669' : '#64748b' }}>{l.score ?? 0}/5</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-        {visible.length === 0 && <p style={{ textAlign: 'center', color: '#64748b', padding: 24 }}>No leads here.</p>}
+      <div data-tour="cards" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+        {visible.map((l, idx) => (
+          <LeadCard key={l.id} lead={l} meta={meta} sending={sending} first={idx === 0} countryName={label(geographies, l.geography)}
+            selectable={selectable(l)} selected={selected.has(l.id)} disabled={batchRunning} onToggle={() => toggle(l.id)}
+            onOpen={() => setOpenId(l.id)} />
+        ))}
+        {visible.length === 0 && (
+          <p style={{ textAlign: 'center', color: '#4a5370', padding: 24, margin: 0, fontSize: 15, lineHeight: 1.6 }}>
+            {leads.length === 0
+              ? <>No leads yet. Go to <b>Find leads</b> in the menu, or add one by hand below.</>
+              : group ? <>No leads in this step. <button type="button" onClick={() => setGroup('')} style={{ background: 'none', border: 'none', padding: 0, color: '#1d4ed8', textDecoration: 'underline', cursor: 'pointer', font: 'inherit' }}>Show every lead</button></>
+                : <>No leads match. Change the country in More filters.</>}
+          </p>
+        )}
       </div>
 
       <form onSubmit={addLead} style={{ ...card, display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
@@ -531,9 +508,12 @@ export default function OutreachView({ unreadReplies = 0, onUnreadChange }) {
 
       </>)}
 
+      {tab === 'leads' && <Tour open={tourOpen} onClose={() => setTourOpen(false)} />}
+
       {openId && (
         <OutreachLeadDrawer key={openId} leadId={openId} meta={meta} onClose={() => setOpenId(null)}
           onChanged={() => { loadLeads(); loadFollowups(); }}
+          onChooseForSend={(l) => { setGeography(l.geography); setSelected(new Set([l.id])); setBatchMessage(''); setOpenId(null); }}
           onOpenReplies={() => { setOpenId(null); setTab('replies'); }} />
       )}
     </div>
@@ -544,7 +524,7 @@ export default function OutreachView({ unreadReplies = 0, onUnreadChange }) {
 // per browser (a convenience only; it works without storage).
 function HowItWorks() {
   const [open, setOpen] = useState(() => {
-    try { return localStorage.getItem('outreach.howItWorks') !== 'closed'; } catch { return true; }
+    try { return localStorage.getItem('outreach.howItWorks') === 'open'; } catch { return false; }
   });
   const toggle = (value) => {
     setOpen(value);
@@ -571,18 +551,5 @@ function HowItWorks() {
         exactly where it is and what to do next.
       </p>
     </details>
-  );
-}
-
-// The plain next step on a lead row (same logic as the lead panel banner).
-function StatusStrip({ lead }) {
-  const strip = rowStrip(lead);
-  const tone = TONES[strip.tone] || TONES.todo;
-  return (
-    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, background: tone.bg, color: tone.ink, border: `1px solid ${tone.border}`,
-      borderRadius: 999, padding: '2px 10px', fontSize: 12, fontWeight: 600, whiteSpace: 'nowrap' }}>
-      <span style={{ width: 7, height: 7, borderRadius: 999, background: tone.dot }} />
-      {strip.text}
-    </span>
   );
 }

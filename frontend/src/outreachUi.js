@@ -83,3 +83,13 @@ export function label(map, key) {
   if (!key) return '';
   return (map && map[key]) || key;
 }
+
+// The first-time tour is shown once per browser. Storage can be blocked
+// (private window), so every access is wrapped: the tour then just shows again.
+const TOUR_KEY = 'outreach.tourDone.v1';
+export function tourSeen() {
+  try { return localStorage.getItem(TOUR_KEY) === '1'; } catch { return false; }
+}
+export function markTourSeen() {
+  try { localStorage.setItem(TOUR_KEY, '1'); } catch { /* storage blocked */ }
+}

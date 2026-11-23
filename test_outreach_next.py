@@ -102,7 +102,7 @@ def test_titles_say_what_is_happening_in_plain_words(results):
 def test_setup_reasons_are_kept_apart_from_lead_reasons(results):
     assert results["blocked_setup"]["setup"] and not results["blocked_setup"]["reasons"]
     split = results["__split"]
-    assert split["lead"] == ["There is no email address: add one under Edit details."]
+    assert split["lead"] == ["There is no email address: type it in the box below."]
     assert len(split["setup"]) == 1 and "set up" in split["setup"][0]
     # no audit is the audit step itself, and a status is said by the status
     assert all("audit" not in r.lower() for r in split["lead"])
@@ -138,4 +138,5 @@ def test_module_is_pure_and_used_by_the_panel_and_the_rows():
     drawer = (SRC / "OutreachLeadDrawer.jsx").read_text(encoding="utf-8")
     view = (SRC / "OutreachView.jsx").read_text(encoding="utf-8")
     assert "nextStep(" in drawer and "What happens next" in drawer
-    assert "rowStrip(" in view
+    guide = (SRC / "OutreachGuide.jsx").read_text(encoding="utf-8")
+    assert "cardAction(" in guide and "statusSentence(" in guide and "<LeadCard" in view

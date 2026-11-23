@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import {
   X, Loader2, Check, Ban, Wand2, Undo2, RotateCcw, FileText, Archive, ArchiveRestore, Save, Download, ExternalLink,
-  ArrowRight, Paperclip, ChevronRight,
+  ArrowRight, Paperclip, ChevronRight, ChevronDown,
 } from 'lucide-react';
 import {
   getLead, getAudit, sendingStatus, patchLead, queueLead, unqueueLead, archiveLead, unarchiveLead, retryLead,
@@ -12,7 +12,8 @@ import OutreachAuditEditor from './OutreachAuditEditor.jsx';
 import OutreachScreenshots from './OutreachScreenshots.jsx';
 import LiveAuditPanel from './LiveAuditPanel.jsx';
 import { input, btn, solidBtn, LOCKED_STATUSES, wordCount, fmtTime, label, useDialog } from './outreachUi';
-import { nextStep, TONES, PLAIN_STATUS } from './outreachNext';
+import { nextStep, TONES, PLAIN_STATUS, missingFields, currentSection, fitLabel, contactLine, statusSentence } from './outreachNext';
+import { InlineFix } from './OutreachGuide.jsx';
 
 // One lead, top to bottom: what happens next (one banner, one button), then
 // 1 The lead, 2 The audit (what we found), 3 The emails (exactly what they
@@ -60,21 +61,30 @@ function fieldsFrom(lead) {
   };
 }
 
-// A numbered step heading: "1 The lead", with one line saying what it is.
-function Section({ n, title, hint, id, children }) {
+// A numbered step. Only the step you are on is open; the others fold to one
+// line (a tick when done, a short summary) and open with a click. The body
+// stays mounted while folded, so unsaved edits are never lost.
+function Section({ n, title, hint, id, open, onToggle, done, summary, now, children }) {
   return (
     <section id={id} style={{ display: 'flex', flexDirection: 'column', gap: 10, scrollMarginTop: 12 }}>
-      <div style={{ display: 'flex', gap: 10, alignItems: 'flex-start' }}>
+      <button type="button" aria-expanded={open} aria-controls={`${id}-body`} onClick={onToggle} style={{
+        display: 'flex', gap: 10, alignItems: 'center', textAlign: 'left', width: '100%', cursor: 'pointer', color: ink,
+        background: open ? 'transparent' : '#fff', border: open ? '1px solid transparent' : `1px solid ${line}`, borderRadius: 12, padding: open ? '0' : '10px 12px',
+      }}>
         <span aria-hidden="true" style={{
-          width: 26, height: 26, borderRadius: 999, background: ink, color: '#fff', display: 'inline-flex',
-          alignItems: 'center', justifyContent: 'center', fontWeight: 700, fontSize: 13, flexShrink: 0, marginTop: 1,
-        }}>{n}</span>
-        <div>
-          <h4 style={{ margin: 0, color: ink, fontSize: 17, fontFamily: 'var(--display, inherit)', fontWeight: 600 }}>{title}</h4>
-          {hint && <div style={{ ...small, marginTop: 2 }}>{hint}</div>}
-        </div>
-      </div>
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 10, paddingLeft: 36 }}>{children}</div>
+          width: 28, height: 28, borderRadius: 999, background: done ? '#0e7a5c' : now ? '#b0185a' : ink, color: '#fff', display: 'inline-flex',
+          alignItems: 'center', justifyContent: 'center', fontWeight: 700, fontSize: 13, flexShrink: 0,
+        }}>{done ? <Check size={15} /> : n}</span>
+        <span style={{ flex: 1, minWidth: 0 }}>
+          <span style={{ display: 'block', fontSize: 17, fontFamily: 'var(--display, inherit)', fontWeight: 600 }}>
+            {title}{done && <span style={{ color: '#0b5d43', fontSize: 12.5, fontWeight: 700, marginLeft: 8 }}>Done</span>}
+          </span>
+          {open && hint && <span style={{ ...small, display: 'block', marginTop: 2 }}>{hint}</span>}
+          {!open && summary && <span style={{ ...small, display: 'block', marginTop: 2 }}>{summary}</span>}
+        </span>
+        <ChevronDown size={18} aria-hidden="true" style={{ transform: open ? 'rotate(180deg)' : 'none', color: soft, flexShrink: 0 }} />
+      </button>
+      <div id={`${id}-body`} hidden={!open} style={{ display: open ? 'flex' : 'none', flexDirection: 'column', gap: 10, paddingLeft: 38 }}>{children}</div>
     </section>
   );
 }
@@ -128,7 +138,7 @@ function EmailCard({ title, when, to, subject, body, attachment }) {
   );
 }
 
-export default function OutreachLeadDrawer({ leadId, meta, onClose, onChanged, onOpenReplies }) {
+export default function OutreachLeadDrawer({ leadId, meta, onClose, onChanged, onOpenReplies, onChooseForSend }) {
   const [lead, setLead] = useState(null);
   const [blockers, setBlockers] = useState([]);
   const [audits, setAudits] = useState(null);
@@ -145,6 +155,8 @@ export default function OutreachLeadDrawer({ leadId, meta, onClose, onChanged, o
   const [auditDirty, setAuditDirty] = useState(false);
   const [open, setOpen] = useState({ details: false, audit: false, tech: false });
   const [liveRunning, setLiveRunning] = useState(false);
+  // Sections the owner opened or folded by hand, valid only for the step they were on.
+  const [toggles, setToggles] = useState({ forSection: 0, map: {} });
   // The sha256 of the PDF behind pdfUrl: a requeue, unqueue or edit changes
   // or clears it, and the old link is dropped (its object URL revoked).
   const pdfShaRef = useRef(null);
@@ -241,9 +253,20 @@ export default function OutreachLeadDrawer({ leadId, meta, onClose, onChanged, o
   const step = nextStep(lead, { blockers, hasAudit: !!manual, sending, geographyLabel: country, liveRunning });
   const tone = TONES[step.tone] || TONES.todo;
   const canQueue = ['ready', 'needs_research'].includes(lead.status) && !archived;
+  // A missing email, name or Instagram handle is fixed right under the reason that says so.
+  const inlineFields = ['ready', 'needs_research'].includes(lead.status) && !archived && !locked ? missingFields(lead, blockers) : [];
+  const person = contactLine(lead);
+  const fit = fitLabel(lead.score, meta?.min_send_score ?? 4);
 
+  const current = currentSection(step.key);
+  const sectionOpen = (n) => (toggles.forSection === current && toggles.map[n] !== undefined ? toggles.map[n] : n === current);
+  const toggleSection = (n) => setToggles((t) => ({
+    forSection: current, map: { ...(t.forSection === current ? t.map : {}), [n]: !sectionOpen(n) },
+  }));
+  const SECTION_OF = { 'lead-facts': 1, 'lead-audit': 2, 'lead-emails': 3, 'lead-send': 4 };
   const goTo = (id, patch) => {
     if (patch) setOpen((o) => ({ ...o, ...patch }));
+    if (SECTION_OF[id]) setToggles((t) => ({ forSection: current, map: { ...(t.forSection === current ? t.map : {}), [SECTION_OF[id]]: true } }));
     setTimeout(() => document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 60);
   };
 
@@ -339,13 +362,20 @@ export default function OutreachLeadDrawer({ leadId, meta, onClose, onChanged, o
             {step.reasons.map((r, i) => <li key={i}>{r}</li>)}
           </ul>
         )}
+        {inlineFields.length > 0 && (
+          <InlineFix key={`${lead.id}-${inlineFields.join()}`} lead={lead} fields={inlineFields} busy={busy === 'fix'} disabled={!!busy && busy !== 'fix'}
+            onSave={(patch) => run('fix', async () => {
+              const res = await patchLead(lead.id, patch);
+              return res.unqueued ? 'Saved. The emails had been made, so the lead is back to draft: press Make emails again.' : 'Saved.';
+            })} />
+        )}
         {step.setup.length > 0 && step.key !== 'blocked_setup' && (
           <div style={{ ...small, color: tone.ink }}>Also needed before anything can be sent (app setup, not this lead): {step.setup.join(' ')}</div>
         )}
-        {step.action && (
+        {step.action && !(step.action.id === 'fix' && inlineFields.length > 0) && (
           <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', marginTop: 2 }}>
-            <button type="button" style={solidBtn(tone.border === '#94a3b8' ? '#475569' : tone.border, !!busy)} disabled={!!busy} onClick={primary}>
-              {primaryBusy ? <Loader2 size={14} className="spin" /> : <ArrowRight size={14} />} {step.action.label}
+            <button type="button" style={{ ...solidBtn(tone.border === '#94a3b8' ? '#475569' : tone.ink, !!busy), padding: '14px 28px', fontSize: 17, borderRadius: 12 }} disabled={!!busy} onClick={primary}>
+              {primaryBusy ? <Loader2 size={18} className="spin" /> : <ArrowRight size={18} />} {step.action.label}
             </button>
           </div>
         )}
@@ -353,7 +383,10 @@ export default function OutreachLeadDrawer({ leadId, meta, onClose, onChanged, o
 
       {message && <div style={{ ...card, padding: 10, color: busy ? soft : '#7c2d12', background: '#fff7ed', borderColor: '#fdba74', fontSize: 13.5 }}>{message}</div>}
 
-      <Section n={1} id="lead-facts" title="The lead" hint="Who they are and whether they fit (the score needs 4 of 5 to send).">
+      <Section n={1} id="lead-facts" title="The lead" hint="Who they are and whether they fit (the score needs 4 of 5 to send)."
+        open={sectionOpen(1)} onToggle={() => toggleSection(1)} now={current === 1}
+        done={step.reasons.length === 0 && !!lead.instagram_handle && !!lead.email && fit.good}
+        summary={`${person.text} · ${lead.email || 'no email'} · ${fit.text}`}>
         <div style={{ ...card, display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(170px, 1fr))', gap: 12 }}>
           <Fact name="Contact">{[lead.contact_name, lead.contact_role].filter(Boolean).join(', ')}</Fact>
           <Fact name="Email">{lead.email}</Fact>
@@ -484,7 +517,9 @@ export default function OutreachLeadDrawer({ leadId, meta, onClose, onChanged, o
       </Section>
 
       <Section n={2} id="lead-audit" title="The audit (what we found)"
-        hint="Claude looks at the website and the public Instagram, records only numbers it can see, and writes one observation plus 3 to 5 findings.">
+        hint="Claude looks at the website and the public Instagram, records only numbers it can see, and writes one observation plus 3 to 5 findings."
+        open={sectionOpen(2)} onToggle={() => toggleSection(2)} now={current === 2} done={!!manual}
+        summary={manual ? `${(manual.findings || []).length} findings, audited ${String(manual.audited_on || '').slice(0, 10)}` : 'Not done yet'}>
         <LiveAuditPanel lead={lead} onRunningChange={setLiveRunning} onFinished={() => { load(); if (onChanged) onChanged(); }} />
         {!manual && (
           <div style={{ ...card, display: 'flex', flexDirection: 'column', gap: 6 }}>
@@ -542,14 +577,16 @@ export default function OutreachLeadDrawer({ leadId, meta, onClose, onChanged, o
       </Section>
 
       <Section n={3} id="lead-emails" title="The emails (exactly what they will receive)"
-        hint="Day 1 is the first email. Day 4 is one follow-up sent 4 days later, only if they have not replied. There is never a third email.">
+        hint="Day 1 is the first email. Day 4 is one follow-up sent 4 days later, only if they have not replied. There is never a third email."
+        open={sectionOpen(3)} onToggle={() => toggleSection(3)} now={current === 3} done={emailsMade}
+        summary={emailsMade ? 'First email and follow-up written. Open to read them.' : 'Not made yet'}>
         {!emailsMade && (
           <div style={{ ...card, ...small }}>
             Not made yet. Once the audit is done, press <b>Make emails</b>: it writes both emails and the PDF here for you to read. Nothing is sent.
           </div>
         )}
         {emailsMade && (
-          <EmailCard title="First email" when="day 1, when you send its group" to={lead.email} subject={lead.subject_1} body={lead.body_1} />
+          <EmailCard title="First email" when="day 1, when you press Send" to={lead.email} subject={lead.subject_1} body={lead.body_1} />
         )}
         {lead.subject_2 && lead.body_2 && (
           <EmailCard title="Follow-up" when="day 4, only if they have not replied" to={lead.email} subject={lead.subject_2} body={day4Body}
@@ -577,7 +614,9 @@ export default function OutreachLeadDrawer({ leadId, meta, onClose, onChanged, o
         )}
       </Section>
 
-      <Section n={4} id="lead-send" title="Send" hint="Emails only go out when you send a group of ready leads of one country, from the top of the Review & send page.">
+      <Section n={4} id="lead-send" title="Send" hint="Emails only go out when you press Send on the Review & send page, after choosing who goes."
+        open={sectionOpen(4)} onToggle={() => toggleSection(4)} now={current === 4} done={!!lead.touch1_sent_at}
+        summary={lead.touch1_sent_at ? `First email sent ${fmtTime(lead.touch1_sent_at)}` : statusSentence(lead, { sending })}>
         {canQueue && (
           <div style={{ ...card, display: 'flex', flexDirection: 'column', gap: 8 }}>
             <div style={small}>First make the emails, then read them in step 3.</div>
@@ -595,9 +634,16 @@ export default function OutreachLeadDrawer({ leadId, meta, onClose, onChanged, o
             <b style={{ color: ink, fontSize: 14 }}>Ready to send</b>
             <ol style={{ margin: 0, paddingLeft: 20, color: ink, fontSize: 13.5, lineHeight: 1.6 }}>
               <li>Read both emails and the PDF in step 3.</li>
-              <li>Close this panel. At the top of the page, under <b>Send a group</b>, choose <b>{country}</b>.</li>
-              <li>Tick this lead (and any other ready ones of {country}) and press <b>Send first email</b>.</li>
+              <li>Press <b>Choose it for sending</b> below (or close this panel and tick it on the page).</li>
+              <li>On the <b>Send the first emails</b> card at the top of the page, read the sentence and press the green button.</li>
             </ol>
+            {onChooseForSend && lead.geography !== 'other' && (
+              <div>
+                <button type="button" style={{ ...solidBtn('#0e7a5c', !!busy), padding: '10px 18px', fontSize: 15 }} disabled={!!busy} onClick={() => onChooseForSend(lead)}>
+                  <ArrowRight size={15} /> Choose it for sending
+                </button>
+              </div>
+            )}
             <div style={small}>They go out one at a time, a few minutes apart, and every rule is checked again just before each one.</div>
             <div>
               <button type="button" style={btn('#a15c07', !!busy)} disabled={!!busy} onClick={unqueue}
