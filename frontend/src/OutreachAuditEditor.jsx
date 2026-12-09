@@ -112,12 +112,14 @@ export default function OutreachAuditEditor({ lead, onSaved, onDirty }) {
   const [problems, setProblems] = useState([]);
   const [message, setMessage] = useState('');
   const [note, setNote] = useState('');
+  const [suggestion, setSuggestion] = useState(null);
 
   const load = useCallback(async () => {
     setLoading(true);
     try {
       const data = await getAudit(leadId);
       const start = formFrom(data.manual || data.effective);
+      setSuggestion(data.suggested_observation || null);
       setManual(data.manual);
       setFromAuto(!data.manual && !!data.effective);
       setForm(start);
@@ -221,6 +223,19 @@ export default function OutreachAuditEditor({ lead, onSaved, onDirty }) {
           problems={problemsFor('brand_observation')}>
           <textarea style={{ ...darkInput, minHeight: 70, lineHeight: 1.5 }} value={form.brand_observation} readOnly={readOnly}
             onChange={(e) => set({ brand_observation: e.target.value })} />
+          {!readOnly && suggestion?.text && form.brand_observation.trim() !== suggestion.text && (
+            <span style={{ display: 'flex', gap: 8, alignItems: 'flex-start', color: '#cbd5e1', fontSize: 12.5, lineHeight: 1.45 }}>
+              <button type="button" onClick={() => set({ brand_observation: suggestion.text })}
+                style={{ flexShrink: 0, background: 'transparent', border: '1px solid #f0abfc', color: '#f5d0fe', borderRadius: 6,
+                  padding: '3px 9px', fontSize: 12, cursor: 'pointer' }}>
+                Use suggested note
+              </button>
+              <span>
+                From the automatic audit ({suggestion.from_label}): "{suggestion.text}". Check it on their Instagram and
+                make it your own before saving.
+              </span>
+            </span>
+          )}
           {obsWords > MAX_OBSERVATION_WORDS && <span style={{ color: '#fca5a5' }}>Too long: at most {MAX_OBSERVATION_WORDS} words.</span>}
           {obsDash && <span style={{ color: '#fbbf24' }}>Remove the dash: outreach copy allows no dashes (use a comma).</span>}
         </Field>

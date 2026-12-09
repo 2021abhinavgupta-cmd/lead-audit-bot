@@ -66,6 +66,10 @@ from outreach import service as outreach_service
 from outreach import runner as outreach_runner
 from outreach import sequence as outreach_sequence
 from outreach import analytics as outreach_analytics
+from outreach import leads as outreach_leads_rules
+from outreach import prospect as outreach_prospect
+from outreach import sheet_import as outreach_sheet_import
+from outreach import suggest as outreach_suggest
 from reporting import collect as reporting_collect
 from reporting import report as reporting_report
 from reporting import social_pdf as reporting_social_pdf
@@ -3657,9 +3661,14 @@ async def get_outreach_audit(
     _auth: None = Depends(require_api_key),
     _rl: None = Depends(OUTREACH_AUDIT_GET_RATE_LIMIT),
 ):
-    """The lead's manual audit, automatic audit and the effective one."""
+    """The lead's manual audit, automatic audit and the effective one, plus a
+    suggested brand_observation from the automatic findings (a starting
+    point for the hand written note, never saved or sent by itself)."""
     await _outreach_lead_or_404(lead_id)
-    return await asyncio.to_thread(outreach_audits.get_audits, lead_id)
+    result = await asyncio.to_thread(outreach_audits.get_audits, lead_id)
+    auto = result.get("auto") or {}
+    result["suggested_observation"] = outreach_suggest.suggest_observation(auto.get("findings") or [])
+    return result
 
 
 @app.post("/api/outreach/leads/{lead_id}/audit/screenshots")
@@ -3773,6 +3782,7 @@ def _live_audit_status() -> dict:
     from outreach import live_audit
     return {"enabled": live_audit.enabled(), "browser": live_audit.browser(),
             "problems": live_audit.setup_problems(), "prep_lock": prep_lock.state(),
+            "instagram_login_saved": live_audit.has_saved_login(), "model": live_audit.claude_model(), "effort": live_audit.claude_effort(), "account": live_audit.account(), "usage": live_audit.usage_summary(),
             "run": live_audit.current()}
 
 
@@ -3817,6 +3827,22 @@ async def live_audit_feed(
     run = live_audit.current()
     return {"run": run if run and run.get("lead_id") == lead_id else None,
             "progress": await asyncio.to_thread(live_audit.read_progress, lead_id)}
+
+
+@app.post("/api/outreach/live-audit/instagram-login")
+async def open_instagram_login(
+    request: Request,
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(LIVE_AUDIT_START_RATE_LIMIT),
+):
+    """Open a Chrome window on Instagram's sign in page with the audit browser's
+    saved profile. The owner signs in themselves; the app never sees the password."""
+    from outreach import live_audit
+    _live_audit_caller_ok(request)
+    try:
+        return await asyncio.to_thread(live_audit.open_instagram_login)
+    except live_audit.LiveAuditError as e:
+        raise HTTPException(status_code=e.status, detail=e.detail)
 
 
 @app.post("/api/outreach/live-audit/stop")
@@ -3897,6 +3923,106 @@ async def list_outreach_leads(
     return {"leads": [dict(_outreach_summary(r), has_manual_audit=r.get("id") in audited) for r in rows]}
 
 
+_CSV_COLUMNS = (
+    ("id", "Lead ID"), ("company", "Company"), ("contact_name", "Contact"), ("email", "Email"),
+    ("website", "Website"), ("instagram_handle", "Instagram"), ("industry", "Industry"),
+    ("geography", "Geography"), ("score", "Score (of 5)"), ("status", "Status"),
+    ("source", "Source"), ("created_at", "Added on"),
+)
+
+
+def _csv_cell(value) -> str:
+    """One CSV cell. A leading = + - @ (or tab / CR) is prefixed with an
+    apostrophe so a spreadsheet never runs scraped text as a formula."""
+    text = "" if value is None else str(value)
+    if text[:1] in ("=", "+", "-", "@", "\t", "\r"):
+        text = "'" + text
+    return text
+
+
+@app.get("/api/outreach/leads.csv")
+async def export_outreach_leads_csv(
+    status: str | None = None,
+    include_archived: bool = False,
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(OUTREACH_LIST_RATE_LIMIT),
+):
+    """Every outreach lead as a spreadsheet (no snapshot, no rendered copy)."""
+    import csv
+    import io
+
+    rows = await asyncio.to_thread(outreach_store.list_leads, status=status or None,
+                                   geography=None, include_archived=include_archived)
+    labels = {**outreach_service.STATUS_LABELS}
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow([title for _, title in _CSV_COLUMNS])
+    for r in rows:
+        out = []
+        for key, _ in _CSV_COLUMNS:
+            value = r.get(key)
+            if key == "status":
+                value = labels.get(value, value)
+            elif key == "industry":
+                value = outreach_leads_rules.INDUSTRIES.get(value, value)
+            elif key == "geography":
+                value = outreach_leads_rules.GEOGRAPHIES.get(value, value)
+            out.append(_csv_cell(value))
+        writer.writerow(out)
+    stamp = datetime.now().strftime("%Y-%m-%d")
+    return Response(content="﻿" + buf.getvalue(), media_type="text/csv; charset=utf-8",
+                    headers={"Content-Disposition": f'attachment; filename="outreach-leads-{stamp}.csv"'})
+
+
+# ---------------------------------------------------------------------------
+# Find leads (2026-11-23): one button from niche + city to scored outreach
+# leads. Logic in outreach/prospect.py; it never sends or queues anything.
+
+FIND_LEADS_START_RATE_LIMIT = rate_limit(6, 60)
+
+
+@app.post("/api/find-leads/start")
+async def find_leads_start(
+    payload: dict = Body(...),
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(FIND_LEADS_START_RATE_LIMIT),
+):
+    params, problems = outreach_prospect.clean_params(payload)
+    if problems:
+        raise HTTPException(status_code=422, detail={"message": "Please fix this first:", "code": "invalid_fields",
+                                                     "problems": problems})
+    try:
+        job = outreach_prospect.start(params)
+    except outreach_prospect.Busy as e:
+        raise HTTPException(status_code=409, detail={"message": str(e), "code": "find_leads_running"})
+    return {"job": job}
+
+
+@app.get("/api/find-leads/status")
+async def find_leads_status(
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(rate_limit(300, 60)),
+):
+    return outreach_prospect.status()
+
+
+@app.post("/api/find-leads/cancel")
+async def find_leads_cancel(
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(OUTREACH_WRITE_RATE_LIMIT),
+):
+    return {"cancelled": outreach_prospect.cancel(), **outreach_prospect.status()}
+
+
+@app.get("/api/find-leads/guess-industry")
+async def find_leads_guess_industry(
+    niche: str = Query("", max_length=120),
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(rate_limit(300, 60)),
+):
+    return {"industry": outreach_prospect.guess_industry(niche)}
+
+
 @app.post("/api/outreach/leads")
 async def create_outreach_lead(
     payload: dict = Body(...),
@@ -3905,6 +4031,41 @@ async def create_outreach_lead(
 ):
     """Add a lead (the Social / Full Audit "Add to outreach" button, or by hand)."""
     return {"lead": await _outreach_call(outreach_service.create_from_payload, payload)}
+
+
+@app.post("/api/outreach/leads/import-sheet")
+async def import_outreach_sheet(
+    request: Request,
+    filename: str = Query("", max_length=200),
+    geography: str = Query("india", max_length=20),
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(rate_limit(5, 60)),
+):
+    """Add leads from an Excel (.xlsx) or .csv file sent as the raw request body.
+    Adds leads only: nothing is audited or sent. Rows already in the list are skipped."""
+    declared = request.headers.get("content-length")
+    if declared and declared.isdigit() and int(declared) > outreach_sheet_import.MAX_BYTES:
+        raise HTTPException(status_code=413, detail={"message": "That file is too big (limit 5 MB).", "code": "sheet_too_big"})
+    data = await request.body()
+    try:
+        return await asyncio.to_thread(outreach_sheet_import.import_sheet, data, filename, geography)
+    except outreach_sheet_import.SheetError as e:
+        raise HTTPException(status_code=422, detail={"message": str(e), "code": "sheet_invalid"})
+
+
+@app.post("/api/outreach/leads/{lead_id}/lookup")
+async def lookup_outreach_lead(
+    lead_id: int = Path(ge=1),
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(rate_limit(60, 60)),
+):
+    """Fill the lead's empty Instagram handle and email from its own website.
+    Fills only empty fields; nothing is audited, queued or sent."""
+    from outreach import lookup as outreach_lookup
+    try:
+        return await outreach_lookup.lookup(lead_id)
+    except outreach_service.FlowError as e:
+        raise HTTPException(status_code=e.status_code, detail=e.detail)
 
 
 @app.post("/api/outreach/leads/from-import")
@@ -3937,6 +4098,16 @@ async def patch_outreach_lead(
 ):
     """Edit a lead. A queued lead goes back to ready (rendered copy and PDF cleared)."""
     return await _outreach_call(outreach_service.update_fields, lead_id, payload)
+
+
+@app.delete("/api/outreach/leads/{lead_id}")
+async def delete_outreach_lead(
+    lead_id: int = Path(ge=1),
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(OUTREACH_WRITE_RATE_LIMIT),
+):
+    """Delete a lead that was never emailed (a lead that was is refused, 409)."""
+    return await _outreach_call(outreach_service.delete, lead_id)
 
 
 @app.post("/api/outreach/leads/{lead_id}/archive")
@@ -4319,6 +4490,17 @@ os.makedirs(SCREENSHOTS_DIR, exist_ok=True)
 app.mount("/screenshots", _PublicScreenshots(directory=SCREENSHOTS_DIR), name="screenshots")
 
 # Mount Vite frontend (for production deployment on Railway)
+@app.middleware("http")
+async def _revalidate_html(request: Request, call_next):
+    """HTML pages (the app's index.html) are revalidated on every load, so
+    a browser never keeps showing an old build after an update. The hashed
+    JS/CSS files it points to still cache normally."""
+    response = await call_next(request)
+    if response.headers.get("content-type", "").startswith("text/html"):
+        response.headers.setdefault("Cache-Control", "no-cache")
+    return response
+
+
 frontend_dist = os.path.join(os.path.dirname(__file__), "frontend", "dist")
 if os.path.exists(frontend_dist):
     app.mount("/", StaticFiles(directory=frontend_dist, html=True), name="frontend")

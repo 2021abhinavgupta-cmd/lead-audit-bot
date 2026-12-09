@@ -1,8 +1,9 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
-import { Send, Loader2, X, RefreshCw, Archive, Plus, Clock, Megaphone, HelpCircle } from 'lucide-react';
+import { Send, Loader2, X, RefreshCw, Archive, Plus, Clock, Megaphone, Download, HelpCircle, Upload, Search } from 'lucide-react';
+import { downloadLeadsCsv } from './findLeadsApi';
 import {
   getMeta, listLeads, createLead, sendingStatus, startBatch, batchProgress, cancelBatch, followups, runFollowups,
-  followupsLastRun, offTargetPreview, archiveOffTarget, describeSendError,
+  followupsLastRun, offTargetPreview, archiveOffTarget, describeSendError, importSheet, lookupLead,
 } from './outreachApi';
 import { errText } from './apiErrors';
 import OutreachLeadDrawer from './OutreachLeadDrawer.jsx';
@@ -56,8 +57,15 @@ function DialogFrame({ label: name, onClose, children }) {
   );
 }
 
-export default function OutreachView({ unreadReplies = 0, onUnreadChange }) {
-  const [tab, setTab] = useState('leads');
+const TAB_TITLES = {
+  leads: ['Review & send', 'Four steps: find the lead, check it, read its emails, send. Open a lead to see its next step. The follow-up goes by itself 4 days later, only if there is no reply.'],
+  replies: ['Replies', 'Everyone who answered an outreach email. Tag each one so the hot leads do not get lost.'],
+  analytics: ['Results', 'One row per week: emails sent, replies and positive replies.'],
+};
+
+export default function OutreachView({ unreadReplies = 0, onUnreadChange, initialTab = 'leads' }) {
+  const [tab, setTab] = useState(initialTab);
+  const [csvBusy, setCsvBusy] = useState(false);
   const [meta, setMeta] = useState(null);
   const [leads, setLeads] = useState([]);
   const [group, setGroup] = useState('');
@@ -79,6 +87,11 @@ export default function OutreachView({ unreadReplies = 0, onUnreadChange }) {
   const [off, setOff] = useState(null);       // { loading } | { data, ticked: Set, busy, result, error }
   const [add, setAdd] = useState({ company: '', email: '', instagram_handle: '', geography: 'india' });
   const [adding, setAdding] = useState(false);
+  const [sheetBusy, setSheetBusy] = useState(false);
+  const [sheetResult, setSheetResult] = useState(null);
+  const [sheetError, setSheetError] = useState('');
+  const [lookupState, setLookupState] = useState(null);
+  const sheetInput = useRef(null);
   const mounted = useRef(true);
   const wasRunning = useRef(false);
 
@@ -251,6 +264,40 @@ export default function OutreachView({ unreadReplies = 0, onUnreadChange }) {
     }
   };
 
+  // One lead at a time (each reads its website), so the owner sees progress.
+  const lookupAll = async () => {
+    const ids = (sheetResult?.added || []).map((a) => a.id);
+    setLookupState({ done: 0, total: ids.length, foundHandle: 0, foundEmail: 0 });
+    let foundHandle = 0;
+    let foundEmail = 0;
+    for (let i = 0; i < ids.length; i += 1) {
+      try {
+        const r = await lookupLead(ids[i]);
+        if (r.found?.instagram_handle) foundHandle += 1;
+        if (r.found?.email) foundEmail += 1;
+      } catch { /* a lead with no website: skip it */ }
+      setLookupState({ done: i + 1, total: ids.length, foundHandle, foundEmail });
+    }
+    loadLeads();
+  };
+
+  const uploadSheet = async (e) => {
+    const file = e.target.files && e.target.files[0];
+    e.target.value = '';
+    if (!file) return;
+    setSheetBusy(true);
+    setSheetError('');
+    setSheetResult(null);
+    try {
+      setSheetResult(await importSheet(file, geography || 'india'));
+      loadLeads();
+    } catch (err) {
+      setSheetError(errText(err));
+    } finally {
+      setSheetBusy(false);
+    }
+  };
+
   const addLead = async (e) => {
     e.preventDefault();
     setAdding(true);
@@ -273,15 +320,16 @@ export default function OutreachView({ unreadReplies = 0, onUnreadChange }) {
   return (
     <div className="glass" style={{ padding: 24, display: 'flex', flexDirection: 'column', gap: 18 }}>
       <div>
-        <h2 style={{ margin: 0 }}><Megaphone size={22} style={{ verticalAlign: 'middle', marginRight: 8 }} />Outreach</h2>
-        <p style={{ color: '#64748b', margin: '6px 0 0', fontSize: 14 }}>
-          Research and audit each lead by hand, queue it to see the exact emails and PDF, then send a batch of one geography.
-          Day 1 asks one question; the day 4 follow-up goes only if there is no reply. Never a third email.
+        <h2 style={{ margin: 0, fontFamily: 'var(--display)', fontWeight: 600, fontSize: 30, color: 'var(--ink)' }}>
+          <Megaphone size={22} style={{ verticalAlign: 'middle', marginRight: 8 }} />{(TAB_TITLES[tab] || TAB_TITLES.leads)[0]}
+        </h2>
+        <p style={{ color: '#4a5370', margin: '6px 0 0', fontSize: 14, maxWidth: '72ch', lineHeight: 1.5 }}>
+          {(TAB_TITLES[tab] || TAB_TITLES.leads)[1]}
         </p>
         {tab === 'leads' && (
-        <button type="button" onClick={() => setTourOpen(true)} style={{ ...btn('#475569'), marginTop: 10 }}>
-          <HelpCircle size={14} /> How this page works
-        </button>
+          <button type="button" onClick={() => setTourOpen(true)} style={{ ...btn('#475569'), marginTop: 10 }}>
+            <HelpCircle size={14} /> How this page works
+          </button>
         )}
       </div>
 
@@ -370,6 +418,14 @@ export default function OutreachView({ unreadReplies = 0, onUnreadChange }) {
           <button type="button" style={btn('#475569')} onClick={() => { loadLeads(); loadStatus(); loadFollowups(); loadLastRun(); loadProgress(); }}>
             <RefreshCw size={13} /> Refresh
           </button>
+          <button type="button" style={btn('#0e7a5c', csvBusy)} disabled={csvBusy} onClick={async () => {
+            setCsvBusy(true);
+            try { await downloadLeadsCsv({ includeArchived: group === 'archived' }); }
+            catch (err) { setMessage(`Could not download the spreadsheet: ${errText(err)}`); }
+            finally { setCsvBusy(false); }
+          }}>
+            {csvBusy ? <Loader2 size={13} className="spin" /> : <Download size={13} />} Spreadsheet
+          </button>
           <button type="button" style={btn('#9a4a00')} onClick={openOffTarget}><Archive size={13} /> Archive off target</button>
         </div>
       </details>
@@ -387,6 +443,46 @@ export default function OutreachView({ unreadReplies = 0, onUnreadChange }) {
               : group ? <>No leads in this step. <button type="button" onClick={() => setGroup('')} style={{ background: 'none', border: 'none', padding: 0, color: '#1d4ed8', textDecoration: 'underline', cursor: 'pointer', font: 'inherit' }}>Show every lead</button></>
                 : <>No leads match. Change the country in More filters.</>}
           </p>
+        )}
+      </div>
+
+      <div style={{ ...card, display: 'flex', flexDirection: 'column', gap: 8 }}>
+        <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
+          <b style={{ fontSize: 13 }}>Add from a spreadsheet</b>
+          <span style={{ fontSize: 12.5, color: '#4a5370', flex: '1 1 260px' }}>
+            Pick an Excel (.xlsx) or .csv file. It needs a <b>Company</b> column; <b>Website</b>, Email, Instagram and Country are optional.
+            Companies already in your list are skipped. Nothing is audited or sent.
+          </span>
+          <input ref={sheetInput} type="file" accept=".xlsx,.csv" onChange={uploadSheet} style={{ display: 'none' }} aria-label="Spreadsheet file" />
+          <button type="button" style={btn('#0e7a5c', sheetBusy)} disabled={sheetBusy} onClick={() => sheetInput.current && sheetInput.current.click()}>
+            {sheetBusy ? <Loader2 size={13} className="spin" /> : <Upload size={13} />} Choose a spreadsheet
+          </button>
+        </div>
+        {sheetError && <div style={errorBox}>{sheetError}</div>}
+        {sheetResult && (
+          <div style={okBox} role="status">
+            Added {sheetResult.added.length} of {sheetResult.rows_read} companies.
+            {sheetResult.added.length > 0 && (
+              <div style={{ margin: '8px 0', display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+                <button type="button" style={btn('#0e7a5c', !!lookupState && lookupState.done < lookupState.total)}
+                  disabled={!!lookupState && lookupState.done < lookupState.total} onClick={lookupAll}>
+                  {lookupState && lookupState.done < lookupState.total ? <Loader2 size={13} className="spin" /> : <Search size={13} />}
+                  {' '}Find Instagram and email from their websites
+                </button>
+                {lookupState && (
+                  <span style={{ fontSize: 13 }}>
+                    {lookupState.done} of {lookupState.total} checked: found {lookupState.foundHandle} Instagram page{lookupState.foundHandle === 1 ? '' : 's'} and {lookupState.foundEmail} email{lookupState.foundEmail === 1 ? '' : 's'}.
+                    {lookupState.done === lookupState.total && ' Leads with an Instagram page are now ready to audit.'}
+                  </span>
+                )}
+              </div>
+            )}
+            {sheetResult.skipped.length > 0 && (
+              <ul style={{ margin: '6px 0 0', paddingLeft: 18, fontSize: 12.5 }}>
+                {sheetResult.skipped.map((s, i) => <li key={i}>{s.company}: {s.reason}</li>)}
+              </ul>
+            )}
+          </div>
         )}
       </div>
 
@@ -524,11 +620,11 @@ export default function OutreachView({ unreadReplies = 0, onUnreadChange }) {
 // per browser (a convenience only; it works without storage).
 function HowItWorks() {
   const [open, setOpen] = useState(() => {
-    try { return localStorage.getItem('outreach.howItWorks') === 'open'; } catch { return false; }
+    try { return localStorage.getItem('outreach.howItWorks.v2') === 'open'; } catch { return false; }
   });
   const toggle = (value) => {
     setOpen(value);
-    try { localStorage.setItem('outreach.howItWorks', value ? 'open' : 'closed'); } catch { /* storage blocked */ }
+    try { localStorage.setItem('outreach.howItWorks.v2', value ? 'open' : 'closed'); } catch { /* storage blocked */ }
   };
   return (
     <details open={open} onToggle={(e) => toggle(e.currentTarget.open)} style={{ ...card, background: '#fff' }}>

@@ -79,7 +79,7 @@ def test_prompt_requires_summary_file():
 
 def test_ps1_uses_claude_print_mode_with_configurable_model_and_allowlist():
     assert "claude" in PS1 and "-p" in PS1 and "PREP_CLAUDE_MODEL" in PS1 and "--model $model" in PS1
-    assert '"sonnet"' in PS1 and "opus" not in PS1.lower().replace("(claude -p", "") and "--allowedTools" in PS1
+    assert '"claude-sonnet-5-5"' in PS1 and "opus" not in PS1.lower().replace("(claude -p", "") and "--allowedTools" in PS1
     assert "dangerously-skip-permissions" not in PS1
     assert "curl" not in PS1 and "printf" not in PS1 and "base64" not in PS1
     assert "outreach_prep_client.py" in PS1 and "--max-turns" in PS1
@@ -102,7 +102,7 @@ def test_install_is_opt_in():
 
 def test_sh_parity():
     assert SH.startswith("#!/bin/sh")
-    assert "claude -p" in SH and '--model "$MODEL"' in SH and "PREP_CLAUDE_MODEL:-sonnet" in SH and "opus" not in SH.lower() and "--allowedTools" in SH
+    assert "claude -p" in SH and '--model "$MODEL"' in SH and "PREP_CLAUDE_MODEL:-claude-sonnet-5-5" in SH and "opus" not in SH.lower() and "--allowedTools" in SH
     assert "dangerously-skip-permissions" not in SH
     assert "curl" not in SH and "outreach_prep_client.py" in SH and "--max-turns" in SH
     assert "--install" in SH and "--uninstall" in SH and "crontab" in SH

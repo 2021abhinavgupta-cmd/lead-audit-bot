@@ -549,6 +549,15 @@ def init_db():
                 cursor.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
         cursor.execute("PRAGMA user_version = 27")
 
+    # Schema v28 (2026-11-23): outreach_leads.allow_override is the owner's per lead
+    # "send anyway" tick: it lets a lead through the industry, score and company
+    # size rules (never the safety rules: suppression, duplicates, already emailed).
+    if schema_version < 28:
+        existing = {row[1] for row in cursor.execute("PRAGMA table_info(outreach_leads)")}
+        if "allow_override" not in existing:
+            cursor.execute("ALTER TABLE outreach_leads ADD COLUMN allow_override INTEGER NOT NULL DEFAULT 0")
+        cursor.execute("PRAGMA user_version = 28")
+
     conn.commit()
     conn.close()
 

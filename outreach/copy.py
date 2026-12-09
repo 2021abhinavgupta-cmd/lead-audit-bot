@@ -53,6 +53,8 @@ SUBJECT_TAIL = "one thing I noticed"
 DAY1_OPENING = "I had a proper look at @{handle} recently."
 # The brief's "2-minute" wording has a dash, so the dash free version.
 DAY1_ASK = "Happy to send a quick breakdown of what I found, want it?"
+# Used instead when the audit PDF is attached to the day 1 email (OUTREACH_DAY1_ATTACH_PDF).
+DAY1_ASK_WITH_PDF = "I put what I found in the attached PDF, happy to talk it through if useful."
 DAY4_OPENING = "Just following up on this, sending over the breakdown regardless so it's useful either way."
 DAY4_PDF_LINE = "The full audit is attached as a PDF."
 DAY4_CLOSE = "If you want to talk about fixing any of this, happy to connect."
@@ -67,10 +69,10 @@ REVENUE_TIES: dict[str, dict[str, str]] = {
                 "DMs never happen.",
     },
     "healthcare_aesthetics": {
-        "india": "For a clinic in India, a gap like this can mean patients who might have messaged to book "
-                 "never get in touch.",
-        "intl": "For a clinic, a gap like this can mean patients who might have messaged to book never get in "
-                "touch.",
+        "india": "For a healthcare brand in India, a gap like this can mean people who might have messaged "
+                 "to ask or book never get in touch.",
+        "intl": "For a healthcare brand, a gap like this can mean people who might have messaged to ask or "
+                "book never get in touch.",
     },
     "real_estate": {
         "india": "For a property business in India, a gap like this can mean enquiries that never turn into "
@@ -88,6 +90,14 @@ REVENUE_TIES: dict[str, dict[str, str]] = {
         "intl": "For a course or coaching business, a gap like this can mean student enquiries that never "
                 "come in.",
     },
+}
+
+# Used only for a lead the owner ticked "send anyway" whose industry has no tie above.
+GENERAL_TIE = {
+    "india": "For a brand in India, a gap like this can mean customers who would have found you through "
+             "Instagram never get in touch.",
+    "intl": "For a brand, a gap like this can mean customers who would have found you through Instagram "
+            "never get in touch.",
 }
 
 # Stat thresholds (spec section 7).
@@ -151,6 +161,9 @@ def first_name(lead: dict) -> str:
     honorific, else "there" (no name, an odd one, or a role like "Info")."""
     tokens = rules.normalise(str((lead or {}).get("contact_name") or "")).split()
     if not tokens or tokens[0].lower().strip(".,") in _NOT_A_NAME:
+        return "there"
+    # The company name typed as the contact ("Loop") is not a person.
+    if " ".join(tokens).lower() == brand_name(lead or {}).lower():
         return "there"
     head = tokens[0].rstrip(".")
     if head.lower() in _HONORIFICS:
@@ -301,6 +314,12 @@ def variant_for(geography: str) -> str:
     return variant
 
 
+def _repeats(stat: str, observation: str) -> bool:
+    """True when every number in the stat sentence already appears in the observation."""
+    nums = re.findall(r"\d[\d,]*", stat or "")
+    return bool(nums) and all(n in (observation or "") for n in nums)
+
+
 def render_day1(lead: dict, audit: dict, today: date) -> tuple[str, str, str]:
     """(subject, body, variant) of the day 1 email. Raises ValueError when a
     required variable is empty, the geography has no copy, the industry is
@@ -313,19 +332,25 @@ def render_day1(lead: dict, audit: dict, today: date) -> tuple[str, str, str]:
     if missing:
         raise ValueError(f"missing variables: {', '.join(missing)}")
     ties = REVENUE_TIES.get(str(lead.get("industry") or ""))
+    if ties is None and lead.get("allow_override"):
+        ties = GENERAL_TIE  # owner chose "send anyway" for a lead outside the approved industries
     if ties is None:
         raise ValueError(f"no revenue tie for industry '{lead.get('industry')}'")
     tie = ties["india" if variant == VARIANTS["india"] else "intl"]
 
+    stat = instagram_stat(audit, today)
+    if _repeats(stat, _observation(audit)):
+        stat = ""  # the observation already says this number: say it once
     paragraphs = [
         f"Hi {first_name(lead)},",
         f"{DAY1_OPENING.format(handle=_handle(lead))} {_sentence(_observation(audit))}",
-        f"{_sentence(instagram_stat(audit, today))} {tie}",
+        f"{_sentence(stat)} {tie}".strip(),
     ]
     proof = _proof_line()
     if proof:
         paragraphs.append(proof)
-    paragraphs += [DAY1_ASK, _sign_off()]
+    ask = DAY1_ASK_WITH_PDF if getattr(config, "OUTREACH_DAY1_ATTACH_PDF", True) else DAY1_ASK
+    paragraphs += [ask, _sign_off()]
     body = "\n\n".join(paragraphs)
     words = _words(body)
     if words > DAY1_MAX_WORDS:

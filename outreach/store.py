@@ -23,11 +23,11 @@ _COLUMNS = (
     "subject_1", "body_1", "variant_1", "pdf_path", "pdf_sha256", "queued_at",
     "batch_id", "touch1_sent_at", "touch1_message_id", "touch1_history_id",
     "touch2_due_at", "touch2_sent_at", "touch2_history_id", "replied_at", "inactive_reason",
-    "reached_transport", "subject_2", "body_2", "allow_no_name",
+    "reached_transport", "subject_2", "body_2", "allow_no_name", "allow_override",
 )
 _WRITABLE = frozenset(_COLUMNS)
 _JSON_FIELDS = {"auto_snapshot_json": dict, "score_json": dict}
-_BOOL_FIELDS = ("sells_d2c", "brand_visible", "reached_transport", "allow_no_name")
+_BOOL_FIELDS = ("sells_d2c", "brand_visible", "reached_transport", "allow_no_name", "allow_override")
 # Statuses a lead may only hold while it has an Instagram handle.
 _NEEDS_HANDLE = ("ready", "queued")
 
@@ -213,6 +213,19 @@ def archive(lead_id: int, reason: str) -> None:
     if reason not in leads.ARCHIVE_REASONS:
         raise ValueError(f"Unknown archive reason: {reason!r}")
     update_lead(lead_id, archived_reason=reason, archived_at=now_sql())
+
+
+def delete_lead(lead_id: int) -> bool:
+    """Remove a lead and its audits (owner decision, 2026-11-23: only for a lead
+    that was never emailed; the service checks that). True when a row was removed."""
+    conn = _connect()
+    try:
+        conn.execute("DELETE FROM outreach_audits WHERE lead_id = ?", (lead_id,))
+        removed = conn.execute("DELETE FROM outreach_leads WHERE id = ?", (lead_id,)).rowcount > 0
+        conn.commit()
+        return removed
+    finally:
+        conn.close()
 
 
 def unarchive(lead_id: int) -> None:

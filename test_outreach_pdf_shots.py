@@ -60,13 +60,10 @@ def test_finding_shows_its_screenshot_and_caption_under_its_text():
     html = social_pdf.build_long_html(_long(issues))
     srcs = DATA_URI.findall(html)
     assert len(srcs) == 1
-    # under the finding's own text, before the next finding starts
-    start = html.index(high["detail"])
-    img = html.index(srcs[0])
-    nxt = html.find('class="finding"', start)
-    assert start < img and (nxt == -1 or img < nxt)
-    assert "The broken link in the bio" in html[img:]
-    assert "page-break-inside:avoid" in html
+    # on the finding's own page (card layout: one finding a page, the screenshot in its card)
+    own = next(pg for pg in html.split('<section class="page')[1:] if high["detail"] in pg)
+    assert srcs[0] in own and "The broken link in the bio" in own
+    assert sum(srcs[0] in pg for pg in html.split('<section class="page')[1:]) == 1
     assert "file:" not in html and "http://" not in html.replace("https://", "")
 
 
@@ -83,7 +80,7 @@ def test_unlinked_screenshots_get_a_more_evidence_section_at_the_end():
     html = social_pdf.build_long_html(_long(test_social_pdf.ISSUES, more_shots=[_shot("The grid on a phone")]))
     assert "More evidence" in html
     more = html.index("More evidence")
-    assert more > html.rindex('class="finding"')
+    assert more > html.rindex('class="fp"')
     assert more < html.index("What we'd do first")
     assert len(DATA_URI.findall(html)) == 1 and "The grid on a phone" in html[more:]
 
@@ -179,7 +176,8 @@ def test_queue_puts_each_screenshot_under_its_finding_and_none_in_the_day1_email
     gift = html.index("The old gift page link")
     contact = html.index("The phone line in the bio stops halfway")
     reel = html.index("A reel from another account")
-    assert first < gift < contact < reel < html.index("More evidence") < html.index("The full profile")
+    # each screenshot sits in its finding's card (left of the finding's text), findings in order
+    assert gift < first < contact < reel < html.index("More evidence") < html.index("The full profile")
     lead = store.get_lead(lead_id)
     for text in (lead["body_1"], lead["subject_1"], lead["body_2"]):
         assert "data:image" not in text and "<img" not in text
@@ -237,7 +235,9 @@ async def test_a_real_pdf_renders_with_the_screenshot_inside():
     pdf = await reporting_report.render_pdf(html, margin_mm=social_pdf.LONG_MARGIN_MM)
     assert pdf[:4] == b"%PDF"
     with pdfplumber.open(io.BytesIO(pdf)) as doc:
-        images = sum(len(p.images) for p in doc.pages)
+        # The MMGA logo (cover and page corners, aspect about 1.75) is not a screenshot.
+        images = sum(1 for p in doc.pages for im in p.images
+                     if abs((im["srcsize"][0] / im["srcsize"][1]) - 650 / 372) > 0.02)
         text = " ".join((p.extract_text() or "") for p in doc.pages)
     assert images == 2
     assert "The broken link in the bio" in text and "MORE EVIDENCE" in text.upper()

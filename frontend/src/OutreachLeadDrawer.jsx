@@ -1,10 +1,10 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import {
   X, Loader2, Check, Ban, Wand2, Undo2, RotateCcw, FileText, Archive, ArchiveRestore, Save, Download, ExternalLink,
-  ArrowRight, Paperclip, ChevronRight, ChevronDown,
+  ArrowRight, Paperclip, ChevronRight, ChevronDown, Search,
 } from 'lucide-react';
 import {
-  getLead, getAudit, sendingStatus, patchLead, queueLead, unqueueLead, archiveLead, unarchiveLead, retryLead,
+  getLead, getAudit, sendingStatus, patchLead, lookupLead, queueLead, unqueueLead, archiveLead, unarchiveLead, deleteLead, retryLead,
   resolveDelivery, pdfBlobUrl, describeSendError,
 } from './outreachApi';
 import { errText, errCode } from './apiErrors';
@@ -12,7 +12,7 @@ import OutreachAuditEditor from './OutreachAuditEditor.jsx';
 import OutreachScreenshots from './OutreachScreenshots.jsx';
 import LiveAuditPanel from './LiveAuditPanel.jsx';
 import { input, btn, solidBtn, LOCKED_STATUSES, wordCount, fmtTime, label, useDialog } from './outreachUi';
-import { nextStep, TONES, PLAIN_STATUS, missingFields, currentSection, fitLabel, contactLine, statusSentence } from './outreachNext';
+import { isGenericEmail, nextStep, TONES, PLAIN_STATUS, missingFields, currentSection, fitLabel, contactLine, statusSentence } from './outreachNext';
 import { InlineFix } from './OutreachGuide.jsx';
 
 // One lead, top to bottom: what happens next (one banner, one button), then
@@ -58,6 +58,7 @@ function fieldsFrom(lead) {
     ...out, industry: lead.industry || '', geography: lead.geography || 'other',
     revenue_band: lead.revenue_band || 'unknown', sells_d2c: !!lead.sells_d2c, brand_visible: !!lead.brand_visible,
     allow_no_name: !!lead.allow_no_name,
+    allow_override: !!lead.allow_override,
   };
 }
 
@@ -296,6 +297,21 @@ export default function OutreachLeadDrawer({ leadId, meta, onClose, onChanged, o
   }, describeSendError);
   const unqueue = () => run('unqueue', async () => { await unqueueLead(lead.id); return 'Back to draft: the emails and PDF were cleared. Change what you need, then press Make emails again.'; });
   const archive = () => run('archive', async () => { await archiveLead(lead.id, archiveReason); return 'Archived (kept, never deleted).'; });
+  const remove = async () => {
+    if (!window.confirm(`Delete ${lead.company || 'this lead'} for good?
+
+Its audit and screenshots go too. This cannot be undone. (Only leads that were never emailed can be deleted.)`)) return;
+    setBusy('delete');
+    setMessage('');
+    try {
+      await deleteLead(lead.id);
+      if (onChanged) onChanged();
+      close();
+    } catch (err) {
+      setMessage(errText(err));
+      setBusy('');
+    }
+  };
   const unarchive = () => run('unarchive', async () => { await unarchiveLead(lead.id); return 'Unarchived.'; });
   const retry = async () => {
     if (!window.confirm('Check every rule again and make the emails again? Nothing is sent until you send a group.')) return;
@@ -361,6 +377,20 @@ export default function OutreachLeadDrawer({ leadId, meta, onClose, onChanged, o
           <ul style={{ margin: 0, paddingLeft: 18, color: ink, fontSize: 13.5, lineHeight: 1.5 }}>
             {step.reasons.map((r, i) => <li key={i}>{r}</li>)}
           </ul>
+        )}
+        {lead.email && isGenericEmail(lead.email) && (
+          <div role="note" style={{ background: '#fff7ed', border: '1px solid #fdba74', borderRadius: 10, padding: '8px 12px', fontSize: 13.5, color: '#7c2d12', lineHeight: 1.5 }}>
+            <b>Warning:</b> {lead.email} is a shared inbox. You can still send, and the email will start "Hi there,". It may not reach a person, so replies are less likely than with a named founder or marketing head.
+          </div>
+        )}
+        {lead.website && (!lead.instagram_handle || !lead.email) && !LOCKED_STATUSES.includes(lead.status) && (
+          <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+            <button type="button" style={{ ...solidBtn('#0e7a5c', !!busy), padding: '12px 22px', fontSize: 15, borderRadius: 12 }} disabled={!!busy}
+              onClick={() => run('lookup', async () => (await lookupLead(lead.id)).message)}>
+              {busy === 'lookup' ? <Loader2 size={16} className="spin" /> : <Search size={16} />} Look it up from their website
+            </button>
+            <span style={{ fontSize: 13, color: ink }}>Reads {lead.website} for the Instagram link and an email. It only fills what is empty.</span>
+          </div>
         )}
         {inlineFields.length > 0 && (
           <InlineFix key={`${lead.id}-${inlineFields.join()}`} lead={lead} fields={inlineFields} busy={busy === 'fix'} disabled={!!busy && busy !== 'fix'}
@@ -490,6 +520,9 @@ export default function OutreachLeadDrawer({ leadId, meta, onClose, onChanged, o
             <label style={{ ...small, display: 'flex', gap: 8, alignItems: 'center' }}>
               <input type="checkbox" checked={fields.allow_no_name} onChange={(e) => set('allow_no_name', e.target.checked)} /> Email without a name (greeting "Hi there,")
             </label>
+            <label style={{ ...small, display: 'flex', gap: 8, alignItems: 'center', color: '#7c2d12', fontWeight: 600 }}>
+              <input type="checkbox" checked={fields.allow_override} onChange={(e) => set('allow_override', e.target.checked)} /> Send anyway: ignore the industry, score and company size rules for this lead (my decision)
+            </label>
           </fieldset>
           {locked && <div style={{ ...small, marginTop: 8 }}>This lead is being emailed, so its details cannot change now.</div>}
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center', marginTop: 10 }}>
@@ -511,6 +544,11 @@ export default function OutreachLeadDrawer({ leadId, meta, onClose, onChanged, o
                   <Archive size={13} /> Archive
                 </button>
               </>
+            )}
+            {!locked && !['sent_1', 'sent_2', 'sending_1', 'sending_2', 'check_delivery', 'replied', 'inactive'].includes(lead.status) && (
+              <button type="button" style={btn('#7f1d1d', !!busy)} disabled={!!busy} onClick={remove}>
+                {busy === 'delete' ? <Loader2 size={13} className="spin" /> : <X size={13} />} Delete lead
+              </button>
             )}
           </div>
         </Disclosure>

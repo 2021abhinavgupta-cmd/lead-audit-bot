@@ -619,6 +619,7 @@ def test_designed_draft_stores_html_body_and_design_json_and_status_drafted(monk
     use_temp_db(monkeypatch, tmp_path)
     client = client_with_key(monkeypatch)
     monkeypatch.setattr(app_module.config, "REPLY_TO_EMAIL", "reply@mmga.example")
+    monkeypatch.setattr(app_module, "_sender_reply_to", lambda sender: "reply@mmga.example")  # not the real .env sender
     calls = _designed_route(monkeypatch, _FlawAuditor([flaw_copy()]))
     lead_id = seed_lead()
     shots = make_flaw_shots(tmp_path, 2)

@@ -127,7 +127,7 @@ def test_over_50cr_says_it_in_plain_words_on_the_panel_and_the_row(results):
 def test_new_blockers_are_put_in_plain_words(results):
     src = MODULE.read_text(encoding="utf-8")
     assert "Too big for cold email: contact on LinkedIn instead." in src
-    assert "shared inbox" in src and "No person is named" in src
+    assert "No person is named" in src
 
 
 def test_module_is_pure_and_used_by_the_panel_and_the_rows():

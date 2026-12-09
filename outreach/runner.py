@@ -369,8 +369,20 @@ def _send_one(lead_id: int, batch_id: int, sender, geography: str | None = None)
         return "skipped:changed"
 
     subject, body = lead["subject_1"], lead["body_1"]
+    pdf_path = pdf_name = None
+    if getattr(config, "OUTREACH_DAY1_ATTACH_PDF", True):
+        pdf_path = service.pdf_file(lead_id)
+        if not pdf_path:
+            # The text says the PDF is attached: never send it without the file.
+            store.update_lead(lead_id, only_if_status=("sending_1",), status="queued", reached_transport=False,
+                              last_error=_err("Not sent: the audit PDF is missing. Press Make emails again."))
+            print(f"[Outreach] lead {lead_id} not sent: its PDF is missing")
+            return "skipped:blocked"
+        from outreach import sequence
+        pdf_name = sequence._pdf_name(lead)
     try:
-        message_id = sender.send_email(email, subject, body, send_kind="first_touch")
+        message_id = sender.send_email(email, subject, body, pdf_path=pdf_path, pdf_name=pdf_name,
+                                       send_kind="first_touch")
     except send_guard.SendRefused as e:
         # Raised before the transport (or before a retry of a transient
         # failure that delivered nothing): put the lead back.

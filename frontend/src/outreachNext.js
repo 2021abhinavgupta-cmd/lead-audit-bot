@@ -33,7 +33,6 @@ const REASONS = [
   [/^The industry is not on the approved list/i, 'The industry is not one we email: pick an approved industry under Edit details, or archive the lead.'],
   [/^The geography is Other/i, 'The country is set to Other, which has no approved email. Choose India, UAE or UK/Singapore under Edit details.'],
   [/^Too big for cold email|^Revenue over 50 Cr/i, 'Too big for cold email: contact on LinkedIn instead.'],
-  [/^Email goes to a generic inbox/i, 'The email goes to a shared inbox (like info@ or help@). Find the founder or marketing head by name and type their name and own email in the boxes below.'],
   [/^No named contact/i, 'No person is named to email. Type the founder or marketing head in the box below (or use the contact the audit found).'],
   [/^The score is (\d+); at least (\d+)/i, (m) => `The lead scores ${m[1]} of 5 and needs at least ${m[2]} (see the score under 1, The lead).`],
   [/^The outreach mailbox is not set up/i, 'The outreach email address is not set up yet (a one time setup step, see the bar at the top).'],
@@ -204,6 +203,16 @@ export function nextStep(lead, opts = {}) {
     case 'needs_research':
     case 'ready':
     default:
+      if (!l.instagram_handle && l.website) {
+        return out('needs_handle', 'todo', 'Find their Instagram, then audit',
+          'Press Audit with Claude: it opens their website, finds their Instagram page from it, and audits both. You can also try Look it up from their website first (free, quicker).',
+          { id: 'audit', label: 'Audit this lead' }, { reasons, setup });
+      }
+      if (!l.instagram_handle && !l.website && l.company) {
+        return out('needs_handle', 'todo', 'Find their website and Instagram, then audit',
+          'No website was given. Press Audit with Claude: it searches the web for the company, finds its website and Instagram page, and audits both. Or type them under Edit details.',
+          { id: 'audit', label: 'Audit this lead' }, { reasons, setup });
+      }
       if (!l.instagram_handle) {
         return out('needs_handle', 'todo', 'Find their Instagram first',
           'We only email brands with an Instagram page. Find the handle and add it under Edit details.',
@@ -219,14 +228,10 @@ export function nextStep(lead, opts = {}) {
         if (!String(l.email || '').trim()) {
           return out('blocked', 'warn', 'Needs an email address', 'Add their email under Edit details.', { id: 'fix', label: 'Fix it' });
         }
-        if (isGenericEmail(l.email)) {
-          return out('blocked', 'warn', 'Needs a named person to email',
-            'The email goes to a shared inbox (like info@). Add the founder or marketing head and their own email.', { id: 'fix', label: 'Fix it' });
-        }
         if (l.geography === 'other') {
           return out('blocked', 'warn', 'Choose a country', 'Country Other has no approved email.', { id: 'fix', label: 'Fix it' });
         }
-        if (typeof l.score === 'number' && l.score < 4) {
+        if (typeof l.score === 'number' && l.score < 4 && !l.allow_override) {
           return out('blocked', 'warn', `Score ${l.score} of 5: too low to email`, 'It needs at least 4.', { id: 'fix', label: 'Fix it' });
         }
         return out('audit_done', 'todo', 'Audit done: make the emails',
@@ -348,6 +353,8 @@ export function missingFields(lead, blockers) {
   const text = (blockers || []).join('\n');
   const has = (re) => re.test(text);
   const out = [];
+  // No website to read either: let the owner type it (the audit can also search for it).
+  if (!String(l.website || '').trim() && !String(l.instagram_handle || '').trim()) out.push('website');
   if (!String(l.instagram_handle || '').trim() || has(/^No Instagram handle/im)) out.push('instagram_handle');
   if (!String(l.email || '').trim() || has(/^No email address|^The email address is not valid|^Email goes to a generic inbox/im)) out.push('email');
   if (has(/^No named contact|^Email goes to a generic inbox/im)) out.push('contact_name');
@@ -356,7 +363,7 @@ export function missingFields(lead, blockers) {
 
 export const FIELD_NAMES = {
   email: 'Their email address', contact_name: 'Who to email (their name)', contact_role: 'Their role',
-  instagram_handle: 'Their Instagram handle',
+  instagram_handle: 'Their Instagram handle', website: 'Their website (if you know it)',
 };
 
 // Which numbered section of the lead panel is "now" for a next step key.

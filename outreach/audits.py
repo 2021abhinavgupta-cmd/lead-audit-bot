@@ -135,6 +135,10 @@ class ManualAuditIn(_Strict):
     findings: list[FindingIn] = Field(min_length=1, max_length=MAX_FINDINGS)
     contact: ContactIn | None = None
     company_size: CompanySizeIn | None = None
+    # Only used when the lead has no handle yet (a website only audit found it).
+    instagram_handle: str | None = Field(default=None, max_length=120)
+    # Only used when the lead has no website yet (found by searching the company name).
+    website: str | None = Field(default=None, max_length=300)
 
 
 def _loc(loc: tuple) -> str:
@@ -281,6 +285,18 @@ def validate_manual_audit(payload: dict, *, lead: dict) -> tuple[dict | None, li
     if model.company_size is not None:
         clean["company_size"], more = _company_size_clean(model.company_size)
         problems += more
+    if (model.website or "").strip():
+        url = model.website.strip()
+        if contact_rules.is_web_url(url):
+            clean["website"] = url
+        else:
+            problems.append("website: not an http or https link.")
+    if (model.instagram_handle or "").strip():
+        found = leads.normalise_handle(model.instagram_handle)
+        if found:
+            clean["instagram_handle"] = found
+        else:
+            problems.append("instagram_handle: not a valid Instagram username or profile link.")
 
     allowed = _allowed_for(numbers, model.audited_on, lead)
     obs = clean["brand_observation"]
@@ -396,7 +412,7 @@ def apply_to_lead(lead_id: int, audit: dict) -> dict:
       (the lead panel's "Use this contact" button does, after the owner confirms);
     - the company size band fills revenue_band while that is still `unknown`.
     Returns {"contact": bool, "revenue_band": bool, "contact_skipped": reason or None}."""
-    applied = {"contact": False, "revenue_band": False, "contact_skipped": None}
+    applied = {"contact": False, "revenue_band": False, "instagram_handle": False, "website": False, "contact_skipped": None}
     lead = store.get_lead(lead_id)
     if lead is None:
         return applied
@@ -420,6 +436,18 @@ def apply_to_lead(lead_id: int, audit: dict) -> dict:
                 fields = {"email": email, "contact_name": contact["name"],
                           "contact_role": contact.get("role") or None}
         applied["contact"] = bool(fields)
+    found = leads.normalise_handle(audit.get("instagram_handle") or "")
+    if found and not leads.normalise_handle(lead.get("instagram_handle")):
+        from outreach import service  # lazy: service imports this module
+        if not service._duplicate(None, found, exclude=lead_id):
+            fields["instagram_handle"] = found
+            if lead.get("status") == "needs_research":
+                fields["status"] = "ready"
+            applied["instagram_handle"] = True
+    site = str(audit.get("website") or "").strip()
+    if site and not (lead.get("website") or "").strip():
+        fields["website"] = site[:500]
+        applied["website"] = True
     band = (audit.get("company_size") or {}).get("band")
     if band in leads.REVENUE_BANDS and band != "unknown" and (lead.get("revenue_band") or "unknown") == "unknown":
         fields["revenue_band"] = band
@@ -471,10 +499,17 @@ def save_manual_audit(lead_id: int, clean: dict, *, auditor: str) -> dict:
     except Exception as e:  # the audit is saved; the score is shown, not a gate here
         print(f"[Outreach] rescoring lead {lead_id} after its audit failed: {e}")
     try:
-        applied = apply_to_lead(lead_id, saved)
+        applied = apply_to_lead(lead_id, dict(saved, instagram_handle=clean.get("instagram_handle"), website=clean.get("website")))
     except Exception as e:  # the audit is saved; the contact can be applied by hand in the panel
         print(f"[Outreach] applying the audit's contact and size to lead {lead_id} failed: {e}")
-        applied = {"contact": False, "revenue_band": False, "contact_skipped": "error"}
+        applied = {"contact": False, "revenue_band": False, "instagram_handle": False, "contact_skipped": "error"}
+    if applied.get("instagram_handle"):  # the score needs the handle
+        try:
+            fresh = store.get_lead(lead_id)
+            result = leads.score(fresh, leads.effective_numbers(fresh, saved))
+            store.update_lead(lead_id, score=result["score"], score_json=result)
+        except Exception as e:
+            print(f"[Outreach] rescoring lead {lead_id} after finding its handle failed: {e}")
     print(f"[Outreach] manual audit saved for lead {lead_id}"
           + (" (lead put back to ready)" if unqueued else ""))
     return dict(saved, unqueued=unqueued, applied=applied)

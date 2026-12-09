@@ -128,3 +128,15 @@ def _no_live_bio_link_fetch(monkeypatch):
     monkeypatch.setattr(social_link, "_default_hop_check", lambda url: "ok")
     monkeypatch.setattr(social_link, "_CACHE", {})
     monkeypatch.setattr(social_link, "_RETRY_PAUSE", 0)
+
+
+@pytest.fixture(autouse=True)
+def _sender_settings_for_tests(monkeypatch):
+    # The owner's real sender (OUTREACH_FROM_EMAIL, the SMTP and IMAP passwords,
+    # MAIN_SENDING_DOMAINS in .env) must never change what a test expects. Tests
+    # that need a sender set their own after this runs.
+    monkeypatch.setattr(config, "OUTREACH_FROM_EMAIL", "", raising=False)
+    monkeypatch.setattr(config, "OUTREACH_REPLY_TO", "", raising=False)
+    monkeypatch.setattr(config, "OUTREACH_SMTP_PASSWORD", "", raising=False)
+    monkeypatch.setattr(config, "OUTREACH_IMAP_PASSWORD", "", raising=False)
+    monkeypatch.setattr(config, "MAIN_SENDING_DOMAINS", list(config.DEFAULT_MAIN_SENDING_DOMAINS), raising=False)

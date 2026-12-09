@@ -175,7 +175,8 @@ def test_long_action_plan_runs_high_to_low(seen):
 
 
 def _page_numbers(html):
-    return [int(n) for n in re.findall(r'class="footer"><span>[^<]*</span><span>(\d+)</span>', html)]
+    return [int(n) for n in re.findall(
+        r'class="footer(?: line)?"><span>[^<]*</span>(?:<span class="rule"></span>)?<span>(\d+)</span>', html)]
 
 
 def test_long_is_built_in_the_website_report_theme(seen):
@@ -183,14 +184,14 @@ def test_long_is_built_in_the_website_report_theme(seen):
     _post(body("long"))
     html = seen["html"]
     assert theme.CSS in html                                   # the very same stylesheet
-    pages = re.findall(r'<section class="page( dark)?">', html)
-    assert pages[0] == " dark" and pages[-1] == " dark"        # dark cover and closing page
+    pages = re.findall(r'<section class="page( dark| cover)?">', html)
+    assert pages[0] == " cover" and pages[-1] == " dark"       # orange cover, blue closing page (MMGA deck look)
     assert all(p == "" for p in pages[1:-1])                   # cream pages between
-    assert len(pages) == 2 + 3 + 1                             # cover, short version, five findings two a page, closing
-    assert html.count('class="finding"') == len(ISSUES)
-    assert '<span class="num">01</span>' in html and '<span class="num">05</span>' in html
-    assert '<span class="tag t-serious">Fix first</span>' in html
-    assert "Where to start" in html and '<div class="cta"><h2>Want us to do it?</h2>' in html
+    assert len(pages) == 2 + 5 + 1                             # cover, short version, one finding a page, closing
+    assert html.count('class="fp"') == len(ISSUES)
+    assert '<span class="fpnum">01</span>' in html and '<span class="fpnum">05</span>' in html
+    assert '<span class="fpsev t-serious">Fix first</span>' in html
+    assert "Where to start" in html and re.search(r'<div class="cta"[^>]*><h2>Want us to do it\?</h2>', html)
     assert f"<span>{theme.BRAND_LINE}</span>" in html and theme.PREPARED_BY in html
     assert "Profile snapshot" in _visible(html) and "558" in _visible(html)
 
@@ -198,28 +199,30 @@ def test_long_is_built_in_the_website_report_theme(seen):
 def test_long_page_numbers_start_at_two_or_continue_from_start_page():
     data = body("long")
     # the cover is page one and, like the website cover, shows the findings count
-    assert _page_numbers(social_pdf.build_long_html(data)) == [2, 3, 4, 5, 6]
-    assert _page_numbers(social_pdf.build_long_html(data, start_page=9)) == [10, 11, 12, 13, 14]
+    assert _page_numbers(social_pdf.build_long_html(data)) == [2, 3, 4, 5, 6, 7, 8]  # one finding a page
+    assert _page_numbers(social_pdf.build_long_html(data, start_page=9)) == [10, 11, 12, 13, 14, 15, 16]
     assert "5 findings" in _visible(social_pdf.build_long_html(data))
 
 
-def test_long_findings_with_long_text_get_a_page_each_so_nothing_is_clipped():
-    # pages are fixed A4 with overflow hidden, so two long findings may not share one
+def test_long_findings_get_a_page_each_and_long_text_gets_smaller_type():
+    # pages are fixed A4 with overflow hidden: one finding a page, and the fit steps
+    # the card text down for long findings so nothing is clipped
     long_detail = ("The bio link opens a page that never finishes loading on a phone, " * 16)[:1000]
     issues = [dict(i, detail=long_detail) for i in ISSUES[:2]]
     html = social_pdf.build_long_html(body("long", issues=issues))
-    finding_pages = [p for p in html.split('<section class="page')[1:] if 'class="finding"' in p]
-    assert [p.count('class="finding"') for p in finding_pages] == [1, 1]
-    # short ones still pair up, two to a page like the website report
+    finding_pages = [p for p in html.split('<section class="page')[1:] if 'class="fp"' in p]
+    assert [p.count('class="fp"') for p in finding_pages] == [1, 1]
+    assert all("--bsize:15pt" not in p for p in finding_pages)
     html = social_pdf.build_long_html(body("long"))
-    finding_pages = [p for p in html.split('<section class="page')[1:] if 'class="finding"' in p]
-    assert [p.count('class="finding"') for p in finding_pages] == [2, 2, 1]
+    finding_pages = [p for p in html.split('<section class="page')[1:] if 'class="fp"' in p]
+    assert [p.count('class="fp"') for p in finding_pages] == [1, 1, 1, 1, 1]
+    assert all("--bsize:15pt" in p for p in finding_pages)
 
 
 def test_long_without_issues_or_numbers_still_renders():
     assert "Nothing urgent" in _visible(social_pdf.build_long_html(body("long", issues=[])))
     html = social_pdf.build_long_html(body("long", profile={}))
-    assert "Profile snapshot" not in _visible(html) and html.count('class="finding"') == len(ISSUES)
+    assert "Profile snapshot" not in _visible(html) and html.count('class="fp"') == len(ISSUES)
 
 
 # Internal material from body(): none of it may reach a client facing PDF.

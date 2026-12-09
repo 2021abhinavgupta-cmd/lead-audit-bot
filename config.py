@@ -378,6 +378,10 @@ OUTREACH_SIGN_OFF = (os.getenv("OUTREACH_SIGN_OFF") or "Kshitij").strip()
 # Attach the long client facing Instagram audit PDF to the day 4 follow-up
 # (D2). The follow-up body carries the numbered findings either way, so it
 # reads on its own when this is off.
+# Owner decision 2026-11-23: the day 1 email carries the audit PDF too (the brief's
+# D2 had the PDF only on the follow-up). Set false for the brief's original rule.
+OUTREACH_DAY1_ATTACH_PDF = os.getenv("OUTREACH_DAY1_ATTACH_PDF", "true").strip().lower() not in (
+    "false", "0", "no", "off")
 OUTREACH_FOLLOWUP_ATTACH_PDF = os.getenv("OUTREACH_FOLLOWUP_ATTACH_PDF", "true").strip().lower() not in (
     "false", "0", "no")
 # A manual audit older than this many days cannot be queued (or sent): the
@@ -464,7 +468,9 @@ LIVE_AUDIT_BROWSER = (os.getenv("LIVE_AUDIT_BROWSER") or "playwright").strip().l
 LIVE_AUDIT_APP_URL = (os.getenv("LIVE_AUDIT_APP_URL") or "http://127.0.0.1:8000").strip()
 # The model every Claude run uses (the weekly prep scripts read the same
 # variable from their own environment; the live audit button reads it here).
-PREP_CLAUDE_MODEL = (os.getenv("PREP_CLAUDE_MODEL") or "sonnet").strip()
+PREP_CLAUDE_MODEL = (os.getenv("PREP_CLAUDE_MODEL") or "claude-sonnet-5-5").strip()
+# Thinking effort for the audit runs: low | medium | high (medium keeps the 5 hour usage down).
+PREP_CLAUDE_EFFORT = (os.getenv("PREP_CLAUDE_EFFORT") or "medium").strip().lower()
 # Placeholder or test addresses on a lead (comma list of addresses, or @domain.tld
 # for a whole domain; default none). A contact the audit found for the lead may
 # replace one of these (and an empty email), never an address the owner typed.

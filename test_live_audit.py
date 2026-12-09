@@ -141,7 +141,7 @@ def test_refused_for_leads_it_must_not_touch(env, monkeypatch):
     _enable(monkeypatch)
     c = _client()
     sent = _lead(status="sent_1", instagram_handle="a1")
-    no_ig = _lead(instagram_handle="", email="x@y.in")
+    no_ig = _lead(instagram_handle="", email="x@y.in", website="", company="")
     archived = _lead(instagram_handle="a3", email="z@y.in")
     store.update_lead(archived, archived_at="2026-11-20 10:00:00")
     for lead, code in ((sent, "lead_in_sequence"), (no_ig, "no_instagram"), (archived, "lead_archived")):
@@ -193,19 +193,19 @@ def test_api_key_and_loopback(env, monkeypatch):
 
 # ---------------------------------------------------------------- a run
 
-def test_one_run_at_a_time_locks_sending_and_releases_on_stop(env, monkeypatch):
+def test_one_run_at_a_time_sets_no_sending_lock_and_stops(env, monkeypatch):
     _enable(monkeypatch)
     a, b = _lead(), _lead(instagram_handle="other", email="b@other.in")
     c = _client()
     r = c.post(f"/api/outreach/leads/{a}/live-audit")
     assert r.status_code == 200, r.text
     assert r.json()["run"]["state"] == "running" and r.json()["run"]["lead_id"] == a
-    assert len(env) == 1 and prep_lock.is_on()
-    # sending controls are locked for every key while it runs
-    assert c.post("/api/sending/weekly-cap", json={"cap": 20}).status_code == 423
+    assert len(env) == 1 and not prep_lock.is_on()
+    # no sending lock: the owner's controls stay usable while it runs
+    assert c.post("/api/sending/weekly-cap", json={"cap": 20}).status_code != 423
     # one at a time
     r = c.post(f"/api/outreach/leads/{b}/live-audit")
-    assert r.status_code == 409 and r.json()["detail"]["code"] in ("live_audit_running", "prep_running")
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "live_audit_running"
     assert len(env) == 1
     feed = c.get(f"/api/outreach/leads/{a}/live-audit").json()
     assert feed["run"]["state"] == "running" and feed["progress"][0]["step"] == "start"
@@ -387,3 +387,44 @@ def test_live_audit_uses_sonnet_by_default_and_the_configured_model(env, monkeyp
     assert model_of(live_audit.build_command(7, "playwright", "cfg.json", "2026-11-23")) == "haiku"
     monkeypatch.setattr(app_module.config, "PREP_CLAUDE_MODEL", "x; rm -rf", raising=False)
     assert model_of(live_audit.build_command(7, "chrome", "cfg.json", "2026-11-23")) == "sonnet"
+
+
+def test_final_json_result_gives_error_text_and_usage(tmp_path, monkeypatch):
+    monkeypatch.setattr(live_audit, "LIVE_DIR", str(tmp_path))
+    monkeypatch.setattr(live_audit, "USAGE_FILE", str(tmp_path / "usage.json"))
+    import json as _json
+    (tmp_path / "5.log").write_text(_json.dumps({
+        "is_error": False, "num_turns": 40, "result": "done" + chr(10) + "ok",
+        "usage": {"input_tokens": 3, "cache_creation_input_tokens": 1000,
+                  "cache_read_input_tokens": 9000, "output_tokens": 500}}), encoding="utf-8")
+    assert live_audit._log_tail(5) == "done ok"
+    live_audit._record_usage(5)
+    summary = live_audit.usage_summary()
+    assert summary["typical_tokens"] == 10503 and summary["runs"] == 1
+
+
+def test_usage_summary_is_empty_before_any_run(tmp_path, monkeypatch):
+    monkeypatch.setattr(live_audit, "USAGE_FILE", str(tmp_path / "none.json"))
+    assert live_audit.usage_summary() == {"runs": 0, "typical_tokens": None, "last_tokens": None}
+
+
+def test_audit_browser_uses_a_saved_profile_not_a_throwaway_one(tmp_path, monkeypatch):
+    monkeypatch.setattr(live_audit, "WORK_DIR", str(tmp_path / "work"))
+    monkeypatch.setattr(live_audit, "PROFILE_DIR", str(tmp_path / "profile"))
+    cfg = json.load(open(live_audit._write_mcp_config("playwright"), encoding="utf-8"))
+    args = cfg["mcpServers"]["playwright"]["args"]
+    assert "--isolated" not in args and "--headless" not in args
+    assert args[args.index("--user-data-dir") + 1] == str(tmp_path / "profile")
+
+
+def test_instagram_sign_in_window_opens_chrome_with_the_profile_and_never_during_a_run(tmp_path, monkeypatch):
+    started = []
+    monkeypatch.setattr(live_audit, "PROFILE_DIR", str(tmp_path / "profile"))
+    monkeypatch.setattr(live_audit, "_chrome_path", lambda: "chrome.exe")
+    monkeypatch.setattr(live_audit, "popen", lambda cmd, **kw: started.append(cmd))
+    monkeypatch.setattr(live_audit, "running", lambda: False)
+    assert live_audit.open_instagram_login() == {"opened": True}
+    assert f"--user-data-dir={tmp_path / 'profile'}" in started[0] and started[0][-1].endswith("/accounts/login/")
+    monkeypatch.setattr(live_audit, "running", lambda: True)
+    with pytest.raises(live_audit.LiveAuditError):
+        live_audit.open_instagram_login()

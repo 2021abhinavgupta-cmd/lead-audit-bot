@@ -5,9 +5,12 @@ import { parseInstagramUsername, normaliseWebsite, defaultCompany } from './full
 import ImportView from './ImportView.jsx';
 import SendingBanner from './SendingBanner.jsx';
 import OutreachView from './OutreachView.jsx';
+import FindLeadsView from './FindLeadsView.jsx';
+import Sidebar from './Sidebar.jsx';
+import './shell.css';
 import { createLead, unreadReplyCount } from './outreachApi';
 import { errText, errCode, isReviewWarning, stopsTheRun } from './apiErrors';
-import { Search, Zap, Send, Loader2, X, Check, Activity, BarChart, FileText, Home, Clock, DollarSign, LayoutDashboard, Calendar, FileEdit, MapPin, Eye, EyeOff, MessageSquare, MessageCircle, Megaphone, AlertTriangle, RefreshCw, Sprout, Shirt, HelpCircle, Bot, FileSpreadsheet, Layers } from 'lucide-react';
+import { Search, Zap, Send, Loader2, X, Check, Activity, BarChart, FileText, Clock, DollarSign, Calendar, FileEdit, MapPin, Eye, EyeOff, MessageSquare, MessageCircle, AlertTriangle, RefreshCw, Sprout, Shirt, Bot } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { NICHES, CITIES } from './searchOptions';
 import { AGRI_NICHES } from './agriNiches';
@@ -56,6 +59,31 @@ const LEAD_SORT_COMPARATORS = {
 // so the button always explains the page you're actually looking at rather
 // than one generic help screen nobody reads past the first line.
 const HELP_CONTENT = {
+  find: {
+    title: 'Find leads: from a search to leads ready to review',
+    tips: [
+      'Type the kind of business and a city, or click one of the suggestions, then press Find leads. That is the only click needed.',
+      'The app searches Google Maps, opens the Instagram linked from each business website, and scores it on the brief: a readable profile, 5,000 to 500,000 followers, at least 4 posts in the last 30 days, and selling straight to customers.',
+      'B2B, agriculture, textile and IT businesses are skipped before anything is read. Every skip shows its reason under "Why N were skipped".',
+      'Good leads go straight into Review & send with their numbers, the issues found on their Instagram and a suggested note. The email is only one the business publishes on its site or in its bio, never a guess.',
+      'Instagram is read gently (about 20 profiles an hour). When that limit is reached the run waits and carries on by itself; you can close this page.',
+      'Nothing is emailed from here. Each lead still needs your note and a Queue click in Review & send.',
+    ],
+  },
+  replies: {
+    title: 'Replies: answer the people who wrote back',
+    tips: [
+      'Every reply to an outreach email lands here and stops that lead\'s follow-up.',
+      'Tag each reply Hot, Follow-up, Not now or Unsubscribe. Unsubscribe also stops all future email to that address.',
+    ],
+  },
+  results: {
+    title: 'Results: is it working?',
+    tips: [
+      'One row per week: emails sent, replies and positive replies. Open rate shows only when open tracking is on.',
+      'The brief\'s bar for sending more each week is a reply rate above 10%.',
+    ],
+  },
   home: {
     title: 'Dashboard — finding & auditing leads',
     tips: [
@@ -116,9 +144,10 @@ const HELP_CONTENT = {
     ],
   },
   outreach: {
-    title: 'Outreach: researched leads, one geography per batch',
+    title: 'Review & send: researched leads, one geography per batch',
     tips: [
-      'Add leads with "Add to outreach" on an Instagram result in Social or Full Audit, with "Send to outreach" in Import, or by hand at the bottom of this page.',
+      'Leads arrive here from Find leads by themselves. You can also add them with "Add to outreach" in Social audit or Full audit, "Send to outreach" in CSV import, or by hand at the bottom of this page.',
+      'Open a lead and press "Use suggested note" to start the brand observation from what the automatic audit found, then check it on their Instagram and rewrite it in your own words.',
       'Open a lead to fill in the email, industry, geography and the two checkboxes. The score needs 4 of 5 to send; the list under Queue says exactly what still blocks it.',
       'Write the manual audit after looking at their Instagram in a real browser: one brand observation (35 words at most, no dashes), the numbers you counted, and 3 to 8 findings with why and fix. Only numbers you recorded can appear in the emails.',
       'Queue renders the day 1 email, the day 4 follow-up and the client PDF exactly as they will go out. Read them in the lead. Editing the lead or its audit puts it back to Ready.',
@@ -151,7 +180,7 @@ if (import.meta.env.VITE_API_KEY) {
 }
 
 function App() {
-  const [currentView, setCurrentView] = useState('home');
+  const [currentView, setCurrentView] = useState('find');
   // New reply badge on the Outreach nav button: unread genuine replies, polled once a minute.
   const [unreadReplies, setUnreadReplies] = useState(0);
   const [replyToast, setReplyToast] = useState('');
@@ -4377,110 +4406,28 @@ function App() {
   };
 
   return (
-    <div className="app-container" style={{ display: 'flex', flexDirection: 'column', minHeight: '100vh', padding: 0 }}>
-      <div className="bg-glow-left"></div>
-      <div className="bg-glow-right"></div>
-      
-      {/* Top Navigation */}
-      <nav style={{ background: 'rgba(15, 23, 42, 0.7)', backdropFilter: 'blur(20px)', border: '1px solid rgba(255,255,255,0.1)', padding: '12px 32px', display: 'flex', flexDirection: 'row', alignItems: 'center', gap: '32px', zIndex: 10, borderRadius: '50px', margin: '24px auto 0 auto', width: '92%', maxWidth: '1200px', boxShadow: '0 8px 32px rgba(0,0,0,0.2)' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '12px', color: '#fff' }}>
-          <Zap className="logo-icon" size={28} />
-          <h1 style={{ margin: 0, fontSize: '20px', letterSpacing: '-0.5px' }}>Lead Audit AI</h1>
-        </div>
-        
-        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', marginLeft: 'auto', flexWrap: 'wrap', justifyContent: 'flex-end' }}>
-          <button 
-            onClick={() => setCurrentView('home')}
-            style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '10px 16px', background: currentView === 'home' ? 'rgba(255,255,255,0.15)' : 'transparent', border: 'none', borderRadius: '8px', color: currentView === 'home' ? '#fff' : '#94a3b8', cursor: 'pointer', fontSize: '15px', fontWeight: currentView === 'home' ? 'bold' : 'normal', transition: 'all 0.2s' }}
-          >
-            <Home size={18} /> Dashboard
-          </button>
-          <button
-            onClick={() => setCurrentView('agriculture')}
-            style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '10px 16px', background: currentView === 'agriculture' ? 'rgba(255,255,255,0.15)' : 'transparent', border: 'none', borderRadius: '8px', color: currentView === 'agriculture' ? '#fff' : '#94a3b8', cursor: 'pointer', fontSize: '15px', fontWeight: currentView === 'agriculture' ? 'bold' : 'normal', transition: 'all 0.2s' }}
-          >
-            <Sprout size={18} /> Agriculture
-          </button>
-          <button
-            onClick={() => setCurrentView('social')}
-            style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '10px 16px', background: currentView === 'social' ? 'rgba(255,255,255,0.15)' : 'transparent', border: 'none', borderRadius: '8px', color: currentView === 'social' ? '#fff' : '#94a3b8', cursor: 'pointer', fontSize: '15px', fontWeight: currentView === 'social' ? 'bold' : 'normal', transition: 'all 0.2s' }}
-          >
-            <MessageCircle size={18} /> Social
-          </button>
-          <button
-            onClick={() => setCurrentView('fullaudit')}
-            style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '10px 16px', background: currentView === 'fullaudit' ? 'rgba(255,255,255,0.15)' : 'transparent', border: 'none', borderRadius: '8px', color: currentView === 'fullaudit' ? '#fff' : '#94a3b8', cursor: 'pointer', fontSize: '15px', fontWeight: currentView === 'fullaudit' ? 'bold' : 'normal', transition: 'all 0.2s' }}
-          >
-            <Layers size={18} /> Full Audit
-          </button>
-          <button
-            onClick={() => setCurrentView('drafts')}
-            style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '10px 16px', background: currentView === 'drafts' ? 'rgba(255,255,255,0.15)' : 'transparent', border: 'none', borderRadius: '8px', color: currentView === 'drafts' ? '#fff' : '#94a3b8', cursor: 'pointer', fontSize: '15px', fontWeight: currentView === 'drafts' ? 'bold' : 'normal', transition: 'all 0.2s' }}
-          >
-            <FileEdit size={18} /> Drafts
-          </button>
-          <button 
-            onClick={() => setCurrentView('cost')}
-            style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '10px 16px', background: currentView === 'cost' ? 'rgba(255,255,255,0.15)' : 'transparent', border: 'none', borderRadius: '8px', color: currentView === 'cost' ? '#fff' : '#94a3b8', cursor: 'pointer', fontSize: '15px', fontWeight: currentView === 'cost' ? 'bold' : 'normal', transition: 'all 0.2s' }}
-          >
-            <LayoutDashboard size={18} /> Costs
-          </button>
-          <button 
-            onClick={() => setCurrentView('history')}
-            style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '10px 16px', background: currentView === 'history' ? 'rgba(255,255,255,0.15)' : 'transparent', border: 'none', borderRadius: '8px', color: currentView === 'history' ? '#fff' : '#94a3b8', cursor: 'pointer', fontSize: '15px', fontWeight: currentView === 'history' ? 'bold' : 'normal', transition: 'all 0.2s' }}
-          >
-            <Clock size={18} /> History
-          </button>
-          <button
-            onClick={() => setCurrentView('outreach')}
-            style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '10px 16px', background: currentView === 'outreach' ? 'rgba(255,255,255,0.15)' : 'transparent', border: 'none', borderRadius: '8px', color: currentView === 'outreach' ? '#fff' : '#94a3b8', cursor: 'pointer', fontSize: '15px', fontWeight: currentView === 'outreach' ? 'bold' : 'normal', transition: 'all 0.2s' }}
-          >
-            <Megaphone size={18} /> Outreach
-            {unreadReplies > 0 && (
-              <span aria-label={`${unreadReplies} unread repl${unreadReplies === 1 ? 'y' : 'ies'}`}
-                style={{ background: '#dc2626', color: '#fff', borderRadius: '999px', fontSize: '11px', fontWeight: 700, padding: '1px 7px', minWidth: '18px', textAlign: 'center' }}>
-                {unreadReplies > 99 ? '99+' : unreadReplies}
-              </span>
-            )}
-          </button>
-          <button
-            onClick={() => setCurrentView('import')}
-            style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '10px 16px', background: currentView === 'import' ? 'rgba(255,255,255,0.15)' : 'transparent', border: 'none', borderRadius: '8px', color: currentView === 'import' ? '#fff' : '#94a3b8', cursor: 'pointer', fontSize: '15px', fontWeight: currentView === 'import' ? 'bold' : 'normal', transition: 'all 0.2s' }}
-          >
-            <FileSpreadsheet size={18} /> Import
-          </button>
-          
-          {/* Global Total Cost Pill in Navbar */}
-          <div 
-            style={{ marginLeft: '16px', background: 'rgba(16, 185, 129, 0.1)', padding: '6px 16px', borderRadius: '50px', border: '1px solid rgba(16, 185, 129, 0.3)', display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer' }}
-            onClick={() => setCurrentView('cost')}
-          >
-            <span style={{ fontSize: '11px', color: '#94a3b8', textTransform: 'uppercase', letterSpacing: '1px' }}>Cost</span>
-            <span style={{ fontSize: '16px', fontWeight: 'bold', color: '#10b981' }}>${totalAllTime.toFixed(5)}</span>
-          </div>
+    <div className="shell">
+      <Sidebar
+        currentView={currentView}
+        onNavigate={(view) => { setShowHelp(false); setCurrentView(view); }}
+        unreadReplies={unreadReplies}
+        totalCost={totalAllTime}
+        helpOpen={showHelp}
+        onHelp={() => setShowHelp(v => !v)}
+      />
 
-          <button
-            type="button"
-            onClick={() => setShowHelp(v => !v)}
-            title="How to use this page"
-            style={{ marginLeft: '12px', width: 34, height: 34, borderRadius: '50%', background: showHelp ? 'rgba(255,255,255,0.15)' : 'transparent', border: '1px solid rgba(255,255,255,0.2)', color: '#e2e8f0', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
-          >
-            <HelpCircle size={18} />
-          </button>
-        </div>
-      </nav>
-
+      <div className="shell-main">
       {showHelp && HELP_CONTENT[currentView] && (
         <>
           <div onClick={() => setShowHelp(false)} style={{ position: 'fixed', inset: 0, zIndex: 19 }} />
-          <div style={{
-            position: 'fixed', top: 92, right: '4%', maxWidth: 420, width: '92%',
-            background: 'rgba(15, 23, 42, 0.97)', border: '1px solid rgba(255,255,255,0.15)',
-            borderRadius: 16, padding: '20px 22px', boxShadow: '0 12px 40px rgba(0,0,0,0.4)', zIndex: 20,
+          <div role="dialog" aria-label={HELP_CONTENT[currentView].title} style={{
+            position: 'fixed', bottom: 24, left: 264, maxWidth: 440, width: 'calc(100% - 48px)',
+            background: '#1b2236', border: '1px solid #3a4360',
+            borderRadius: 14, padding: '20px 22px', boxShadow: '0 12px 40px rgba(0,0,0,0.3)', zIndex: 20,
           }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 12 }}>
               <h3 style={{ margin: 0, color: '#fff', fontSize: 16 }}>{HELP_CONTENT[currentView].title}</h3>
-              <button type="button" onClick={() => setShowHelp(false)} style={{ background: 'transparent', border: 'none', color: '#94a3b8', cursor: 'pointer', padding: 0 }}>
+              <button type="button" aria-label="Close help" onClick={() => setShowHelp(false)} style={{ background: 'transparent', border: 'none', color: '#94a3b8', cursor: 'pointer', padding: 0 }}>
                 <X size={18} />
               </button>
             </div>
@@ -4493,9 +4440,10 @@ function App() {
         </>
       )}
 
-      <SendingBanner />
+      <SendingBanner compact />
       {/* Main Content */}
-      <main className="main-content" style={{ flex: 1, padding: '40px', overflowY: 'auto' }}>
+      <main className="main-content shell-content">
+        {currentView === 'find' && <FindLeadsView onOpenReview={() => setCurrentView('outreach')} />}
         {currentView === 'home' && renderHome()}
         {currentView === 'agriculture' && renderAgriculture()}
         {currentView === 'social' && renderSocial()}
@@ -4505,13 +4453,16 @@ function App() {
         {currentView === 'cost' && renderCost()}
         {currentView === 'import' && <ImportView />}
         {replyToast && (
-          <div role="status" onClick={() => { setReplyToast(''); setCurrentView('outreach'); }}
-            style={{ position: 'fixed', bottom: '24px', right: '24px', zIndex: 1000, background: '#1e293b', color: '#fff', padding: '12px 18px', borderRadius: '10px', boxShadow: '0 6px 24px rgba(0,0,0,0.35)', cursor: 'pointer', fontSize: '14px' }}>
+          <div role="status" onClick={() => { setReplyToast(''); setCurrentView('replies'); }}
+            style={{ position: 'fixed', bottom: '24px', right: '24px', zIndex: 1000, background: '#1b2236', color: '#fff', padding: '12px 18px', borderRadius: '10px', boxShadow: '0 6px 24px rgba(0,0,0,0.35)', cursor: 'pointer', fontSize: '14px' }}>
             {replyToast}. Click to open.
           </div>
         )}
         {currentView === 'outreach' && <OutreachView unreadReplies={unreadReplies} onUnreadChange={applyUnread} />}
+        {currentView === 'replies' && <OutreachView key="replies" initialTab="replies" unreadReplies={unreadReplies} onUnreadChange={applyUnread} />}
+        {currentView === 'results' && <OutreachView key="results" initialTab="analytics" unreadReplies={unreadReplies} onUnreadChange={applyUnread} />}
       </main>
+      </div>
     </div>
   );
 }

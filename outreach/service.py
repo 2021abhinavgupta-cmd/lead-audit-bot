@@ -49,7 +49,7 @@ MAX_PDF_SHOT_BYTES = 8 * 1024 * 1024
 # and sequence columns are never taken from a request.
 EDITABLE = (
     "company", "contact_name", "contact_role", "email", "website", "instagram_handle",
-    "industry", "geography", "revenue_band", "sells_d2c", "brand_visible", "allow_no_name",
+    "industry", "geography", "revenue_band", "sells_d2c", "brand_visible", "allow_no_name", "allow_override",
 )
 CREATE_ONLY = ("source", "source_ref", "auto_snapshot")
 # What is kept of a Social / Full Audit result (the old AI email is not).
@@ -125,7 +125,7 @@ def _clean_fields(fields: dict, allowed: tuple) -> dict:
         problems.append(f"revenue_band: one of {', '.join(leads.REVENUE_BANDS)}")
     if "source" in out and out["source"] not in leads.SOURCES:
         problems.append(f"source: one of {', '.join(leads.SOURCES)}")
-    for name in ("sells_d2c", "brand_visible", "allow_no_name"):
+    for name in ("sells_d2c", "brand_visible", "allow_no_name", "allow_override"):
         if name in out and not isinstance(out[name], (bool, int, str)):
             problems.append(f"{name}: expected true or false")
     raw_handle = out.get("instagram_handle")
@@ -406,6 +406,32 @@ def off_target_preview() -> dict:
     return {"import": out_import, "outreach": out_outreach}
 
 
+def delete(lead_id: int) -> dict:
+    """Delete a lead that was never emailed (owner decision: the brief's D3 says
+    archive, but a test or wrong lead may be removed). A lead that was sent, is
+    sending, may have been delivered or whose address was emailed before is
+    refused: its history stops anyone being emailed twice, so archive it."""
+    import shutil
+    lead = _load(lead_id)
+    email = (lead.get("email") or "").strip().lower()
+    if (lead["status"] not in ("needs_research", "ready", "queued") or lead.get("touch1_sent_at")
+            or lead.get("reached_transport") or (email and db.has_been_emailed(email))):
+        raise _fail(409, "This lead was emailed (or is being emailed), so it cannot be deleted: its record stops "
+                    "anyone being emailed twice. Archive it instead.", "lead_was_emailed")
+    pdf = lead.get("pdf_path")
+    store.delete_lead(lead_id)
+    _remove_pdf(pdf)
+    try:
+        root = os.path.realpath(audits.SHOTS_DIR)
+        folder = os.path.realpath(os.path.join(root, str(int(lead_id))))
+        if os.path.dirname(folder) == root and os.path.isdir(folder):
+            shutil.rmtree(folder, ignore_errors=True)
+    except Exception as e:  # the lead is gone; leftover pictures are only clutter
+        print(f"[Outreach] could not remove the screenshots of lead {lead_id}: {e}")
+    print(f"[Outreach] lead {lead_id} deleted")
+    return {"deleted": lead_id}
+
+
 def archive_many(items: list[dict]) -> dict:
     """Archive exactly the leads the operator confirmed. Every item names its
     kind ("import" | "outreach"), id and reason; an unknown reason or kind
@@ -499,10 +525,10 @@ def _check(lead: dict, manual: dict | None, today: date) -> tuple[list[str], lis
         blockers.append("The email address is not valid.")
     elif db.is_suppressed(email):
         blockers.append("The email address is on the suppression list.")
-    if email and contact_rules.is_generic_email(email):
-        blockers.append(f"Email goes to a generic inbox ({email.split('@')[0]}@...): find a named person "
-                        "(the audit's contact search, or type the address in the lead).")
-    elif not (lead.get("contact_name") or "").strip() and not lead.get("allow_no_name"):
+    # A shared inbox (info@, help@) is only a warning (owner decision): it can be
+    # emailed, greeted "Hi there,"; the lead screen warns that no person may read it.
+    if (email and not contact_rules.is_generic_email(email)
+            and not (lead.get("contact_name") or "").strip() and not lead.get("allow_no_name")):
         blockers.append("No named contact: find the person to email (tick \"Email without a name\" on the "
                         "lead only if you accept the greeting \"Hi there,\").")
     if email and _already_emailed(lead, email):
@@ -510,15 +536,16 @@ def _check(lead: dict, manual: dict | None, today: date) -> tuple[list[str], lis
     other = _duplicate(email or None, handle or None, exclude=lead.get("id"))
     if other:
         blockers.append(f"Another active lead has this email or handle (outreach lead {other['id']}).")
-    if lead.get("industry") not in leads.INDUSTRIES:
+    override = bool(lead.get("allow_override"))  # the owner's "send anyway" tick
+    if lead.get("industry") not in leads.INDUSTRIES and not override:
         blockers.append("The industry is not on the approved list.")
     if lead.get("geography") not in leads.GEOGRAPHIES or lead.get("geography") == "other":
         blockers.append("The geography is Other, which has no approved copy (India, UAE or UK/Singapore).")
-    if lead.get("revenue_band") == "over_50cr":
+    if lead.get("revenue_band") == "over_50cr" and not override:
         blockers.append("Too big for cold email (over 50 Cr): contact on LinkedIn instead.")
     numbers = leads.effective_numbers(lead, manual)
     score = leads.score(lead, numbers)["score"]
-    if score < leads.MIN_SEND_SCORE:
+    if score < leads.MIN_SEND_SCORE and not override:
         blockers.append(f"The score is {score}; at least {leads.MIN_SEND_SCORE} is needed.")
     if not _contact_address():
         blockers.append("The outreach mailbox is not set up, so the PDF would have no contact address.")

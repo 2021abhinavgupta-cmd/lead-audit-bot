@@ -98,13 +98,13 @@ def test_one_card_action_per_lead(r):
 
 def test_a_shared_inbox_is_caught_on_the_list_row_too(r):
     assert r["generic"] == [True, True, False]
-    assert r["genericRow"] == "Needs a named person to email"
+    assert r["genericRow"] == "Audit done: make the emails"
 
 
 def test_inline_fix_fields_follow_the_reasons(r):
     m = r["missing"]
     assert m["none"] == [] and m["email"] == ["email"]
-    assert m["generic"] == ["email", "contact_name"] and m["name"] == ["contact_name"] and m["handle"] == ["instagram_handle"]
+    assert m["generic"] == ["email", "contact_name"] and m["name"] == ["contact_name"] and m["handle"] == ["website", "instagram_handle"]
 
 
 def test_current_section_of_the_panel(r):

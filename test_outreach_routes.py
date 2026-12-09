@@ -841,3 +841,42 @@ def test_prep_key_can_save_audit_and_screenshot(env, monkeypatch):
     assert r.status_code == 200, r.text
     assert prep.get(f"/api/outreach/leads/{lead['id']}/audit").status_code == 200
     assert prep.post(f"/api/outreach/leads/{lead['id']}/queue").status_code != 403
+
+
+def test_delete_removes_a_never_emailed_lead_and_frees_its_address(env):
+    first = _create(env, email="a@glow.in", instagram_handle="glow_a")
+    _save_audit(env, first["id"])
+    r = env.delete(f"/api/outreach/leads/{first['id']}")
+    assert r.status_code == 200 and r.json() == {"deleted": first["id"]}
+    assert env.get(f"/api/outreach/leads/{first['id']}").status_code == 404
+    assert _rows("outreach_audits") == 0
+    again = env.post("/api/outreach/leads", json=_payload(email="a@glow.in", instagram_handle="glow_a"))
+    assert again.status_code == 200
+
+
+def test_delete_refuses_a_lead_that_was_emailed(env):
+    lead = _create(env, email="b@glow.in", instagram_handle="glow_b")
+    store.update_lead(lead["id"], status="sent_1", touch1_sent_at="2026-11-20 10:00:00")
+    r = env.delete(f"/api/outreach/leads/{lead['id']}")
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "lead_was_emailed"
+    assert env.get(f"/api/outreach/leads/{lead['id']}").status_code == 200
+
+
+def test_send_anyway_lets_a_low_fit_lead_through_the_fit_rules_only(env):
+    lead = _create(env, email="o@glow.in", instagram_handle="glow_o", industry="d2c_ecommerce")
+    _save_audit(env, lead["id"])
+    store.update_lead(lead["id"], industry=None, revenue_band="over_50cr")
+    blocked = _blockers(env, lead["id"])
+    assert "industry" in blocked and "Too big" in blocked
+    assert env.patch(f"/api/outreach/leads/{lead['id']}", json={"allow_override": True}).status_code == 200
+    assert env.post(f"/api/outreach/leads/{lead['id']}/queue").status_code == 200
+    queued = store.get_lead(lead["id"])
+    assert queued["status"] == "queued" and "gap like this" in queued["body_1"]
+
+
+def test_send_anyway_never_skips_the_safety_rules(env):
+    lead = _create(env, email="s@glow.in", instagram_handle="glow_s")
+    _save_audit(env, lead["id"])
+    env.patch(f"/api/outreach/leads/{lead['id']}", json={"allow_override": True})
+    db.add_suppression("s@glow.in")
+    assert "suppression list" in _blockers(env, lead["id"])

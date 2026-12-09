@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback } from 'react';
 import axios from 'axios';
-import { AlertTriangle, Pause, Play, Loader2, PlugZap } from 'lucide-react';
+import { AlertTriangle, Pause, Play, Loader2, PlugZap, X } from 'lucide-react';
 
 const API_BASE = '';
 const POLL_MS = 30000;
@@ -15,7 +15,8 @@ function errorText(err) {
 }
 
 // Global sending pause (emailer/send_guard.py). Shown on every tab, above <main>.
-export default function SendingBanner() {
+export default function SendingBanner({ compact = false }) {
+  const [open, setOpen] = useState(false);
   const [status, setStatus] = useState(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -86,10 +87,41 @@ export default function SendingBanner() {
   // resume, the cap and every send (423 prep_running) until it ends.
   const prepLocked = !!status?.prep_lock?.on;
 
+  // Compact (the app shell): one quiet line until the owner opens it. A
+  // problem the owner just caused (an error) opens it by itself.
+  if (paused && compact && !open && !error) {
+    const setupLeft = blockers.length;
+    return (
+      <div role="status" style={{
+        background: '#fdf3e3', borderBottom: '1px solid #f0d9b5', color: '#6b3d05',
+        padding: '9px 40px', fontSize: 14, display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap',
+      }}>
+        <AlertTriangle size={16} style={{ flexShrink: 0 }} />
+        <span>
+          <strong>Sending is paused.</strong>{' '}
+          {setupLeft > 0
+            ? `${setupLeft} setup step${setupLeft === 1 ? '' : 's'} left before email can go out. Finding and reviewing leads works now.`
+            : prepLocked ? 'The weekly prep job is running.' : 'Ready to resume when you are.'}
+          {status?.ai_enabled === false && ' AI is off (not needed for outreach).'}
+        </span>
+        <button type="button" onClick={() => setOpen(true)} style={{
+          marginLeft: 'auto', background: 'transparent', border: '1px solid #c9a46b', color: '#6b3d05',
+          borderRadius: 8, padding: '4px 12px', fontSize: 13, cursor: 'pointer',
+        }}>
+          Show details
+        </button>
+      </div>
+    );
+  }
+
   if (paused) {
     return (
       <div role="status" style={{
-        background: '#b91c1c', color: '#fff', padding: '12px 24px', zIndex: 11,
+        // In the app shell the opened details stay calm amber (not alarm red).
+        ...(compact
+          ? { background: '#fdf3e3', color: '#6b3d05', borderBottom: '1px solid #f0d9b5', padding: '10px 40px', maxHeight: '38vh', overflowY: 'auto' }
+          : { background: '#b91c1c', color: '#fff', padding: '12px 24px' }),
+        zIndex: 11,
         display: 'flex', flexWrap: 'wrap', alignItems: 'flex-start', gap: 16, justifyContent: 'space-between',
       }}>
         <div style={{ display: 'flex', gap: 10, alignItems: 'flex-start', flex: '1 1 320px' }}>
@@ -105,20 +137,23 @@ export default function SendingBanner() {
             {error && <div style={{ marginTop: 6, fontWeight: 600 }}>{error}</div>}
             {connectionLine}
             <PrepLockNote status={status} />
-            <WeeklyCounter weekly={status?.weekly} onSaved={setStatus} locked={prepLocked} />
-            <AiOffNote status={status} />
+            <WeeklyCounter weekly={status?.weekly} onSaved={setStatus} locked={prepLocked} light={compact} />
+            {!compact && <AiOffNote status={status} />}
           </div>
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
           <BannerButton
             label="Test connection" icon={PlugZap} busy={testing} onClick={testConnection}
-            disabled={testing || !status?.outreach?.from_email}
+            disabled={testing || !status?.outreach?.from_email} onLight={compact}
           />
           <BannerButton
             label="Resume sending" icon={Play} busy={busy} onClick={() => setPaused(false)}
-            disabled={busy || !status || blockers.length > 0 || prepLocked}
+            disabled={busy || !status || blockers.length > 0 || prepLocked} onLight={compact}
           />
-          <BannerButton label="Pause now" icon={Pause} busy={busy} onClick={() => setPaused(true)} disabled={busy} />
+          <BannerButton label="Pause now" icon={Pause} busy={busy} onClick={() => setPaused(true)} disabled={busy} onLight={compact} />
+          {compact && (
+            <BannerButton label="Hide details" icon={X} busy={false} onClick={() => { setOpen(false); setError(''); }} disabled={false} onLight />
+          )}
         </div>
       </div>
     );
@@ -184,7 +219,7 @@ const DELIVERABILITY_NOTE = 'A new domain should start slow: about 5 to 10 a day
 
 // "N of CAP sent this week" (Monday 00:00 IST reset), amber from the warning
 // threshold, and the owner's control to change the cap.
-function WeeklyCounter({ weekly, onSaved, locked = false }) {
+function WeeklyCounter({ weekly, onSaved, locked = false, light = false }) {
   const [editing, setEditing] = useState(false);
   const [value, setValue] = useState('');
   const [saving, setSaving] = useState(false);
@@ -220,7 +255,7 @@ function WeeklyCounter({ weekly, onSaved, locked = false }) {
   const amber = weekly.warning || weekly.blocked;
   const pill = {
     display: 'inline-block', padding: '2px 10px', borderRadius: 999, fontWeight: 600,
-    background: amber ? '#f59e0b' : 'rgba(255,255,255,0.14)',
+    background: amber ? '#f59e0b' : (light ? 'rgba(107,61,5,0.12)' : 'rgba(255,255,255,0.14)'),
     color: amber ? '#1c1917' : 'inherit',
   };
 

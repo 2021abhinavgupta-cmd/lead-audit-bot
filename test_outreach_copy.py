@@ -27,10 +27,10 @@ TIES = {
                 "DMs never happen.",
     },
     "healthcare_aesthetics": {
-        "india": "For a clinic in India, a gap like this can mean patients who might have messaged to book "
-                 "never get in touch.",
-        "intl": "For a clinic, a gap like this can mean patients who might have messaged to book never get in "
-                "touch.",
+        "india": "For a healthcare brand in India, a gap like this can mean people who might have messaged "
+                 "to ask or book never get in touch.",
+        "intl": "For a healthcare brand, a gap like this can mean people who might have messaged to ask or "
+                "book never get in touch.",
     },
     "real_estate": {
         "india": "For a property business in India, a gap like this can mean enquiries that never turn into "
@@ -137,7 +137,8 @@ def test_brand_drops_a_legal_suffix(company, brand):
     assert oc.brand_name(_lead(company=company)) == brand
 
 
-def test_day1_body_shape():
+def test_day1_body_shape(monkeypatch):
+    monkeypatch.setattr(oc.config, "OUTREACH_DAY1_ATTACH_PDF", False)  # the brief's original day 1 (no PDF)
     subject, body, variant = oc.render_day1(_lead(), _audit(), TODAY)
     assert variant == "outreach-d1-india"
     assert body.startswith("Hi Priya,\n\nI had a proper look at @bloombotanics recently. ")
@@ -338,6 +339,7 @@ def test_allowed_numbers_include_the_audit_date():
 
 
 def test_proof_line_only_when_configured_and_word_for_word(monkeypatch):
+    monkeypatch.setattr(oc.config, "OUTREACH_DAY1_ATTACH_PDF", False)  # the brief's original day 1 (no PDF)
     _, body, _ = oc.render_day1(_lead(), _audit(), TODAY)
     line = "I helped a Pune skincare label answer DMs within the hour."
     assert line not in body
@@ -547,3 +549,30 @@ def test_copy_problems_catches_pricing_caps_subject_emoji_and_banned_phrases():
     assert found, p
     found, p = has(oc.copy_problems("", "", allowed=allowed), "empty")
     assert found, p
+
+
+def test_company_name_typed_as_the_contact_is_greeted_as_there():
+    from outreach import copy as c
+    assert c.first_name({"company": "Loop", "contact_name": "Loop"}) == "there"
+    assert c.first_name({"company": "Loop", "contact_name": "Asha Rao"}) == "Asha"
+
+
+def test_stat_that_only_repeats_the_observations_number_is_left_out_of_day_1():
+    from datetime import date
+    from outreach import copy as c
+    audit = {"audited_on": "2026-11-23", "stat_choice": "posts_30d",
+             "brand_observation": "Loop posted nine times, yet the page sits at 1,348 followers.",
+             "numbers": {"followers": 1348, "posts_last_30_days": 9, "last_post_date": "2026-11-20", "other": []}}
+    lead = {"company": "Loop", "instagram_handle": "loop", "industry": "healthcare_aesthetics",
+            "geography": "india", "contact_name": ""}
+    _, body, _ = c.render_day1(lead, audit, date(2026, 11, 23))
+    assert body.count("1,348") == 1 and "a gap like this" in body
+
+
+def test_day1_says_the_pdf_is_attached_by_default_and_the_runner_attaches_it():
+    _, body, _ = oc.render_day1(_lead(), _audit(), TODAY)
+    assert oc.DAY1_ASK_WITH_PDF in body and oc.DAY1_ASK not in body
+    from outreach import runner
+    import inspect
+    src = inspect.getsource(runner)
+    assert "pdf_path=pdf_path" in src and "OUTREACH_DAY1_ATTACH_PDF" in src

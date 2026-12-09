@@ -661,11 +661,22 @@ class BaseSender:
         # The warm-light theme (emailer/themed_email.py), the same look as the
         # Import designed email. Captions come from the images really present.
         lines = self._footer_lines(to_email)
-        themed = themed_email.render(
-            subject, reviewed_body,
-            [(cid, self._IMAGE_CAPTIONS[cid]) for cid, _ in attachments],
-            pixel=pixel,
-        ).replace(self._FOOTER_MARKER, self._footer_html(lines) if lines else "")
+        if attachments:
+            themed = themed_email.render(
+                subject, reviewed_body,
+                [(cid, self._IMAGE_CAPTIONS[cid]) for cid, _ in attachments],
+                pixel=pixel,
+            ).replace(self._FOOTER_MARKER, self._footer_html(lines) if lines else "")
+        else:
+            # No pictures (every outreach cold email): the same plain layout as the
+            # follow-up. No agency name or logo header and no empty footer panel
+            # (owner and brief: outreach never carries the agency name).
+            plain_html = html_escape(body, quote=False).replace(chr(10), "<br>")
+            themed = (
+                "<div style=\"font-family: -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, "
+                "Arial, sans-serif; max-width: 600px; color: #1a1a1a; line-height: 1.6;\">"
+                f"{plain_html}{pixel}</div>"
+            )
 
         if attachments:
             alt.attach(MIMEText(themed, "html", "utf-8"))

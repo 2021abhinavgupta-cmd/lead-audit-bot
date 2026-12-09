@@ -143,20 +143,59 @@ def test_over_50cr_lead_is_refused_with_plain_words(env):
     assert "Too big for cold email" in _blockers(env, lead["id"])
 
 
-def test_generic_inbox_and_missing_name_block_the_queue(env):
+def test_generic_inbox_only_warns_but_a_missing_name_on_a_personal_address_blocks(env):
     lead = _create(env, email="help@glowco.in")
     _save_audit(env, lead["id"])
-    assert "generic inbox (help@...): find a named person" in _blockers(env, lead["id"])
+    assert env.post(f"/api/outreach/leads/{lead['id']}/queue").status_code == 200  # a warning only
     named = _create(env, email="x@glowco.in", instagram_handle="nameless", contact_name="")
     _save_audit(env, named["id"])
     assert "No named contact" in _blockers(env, named["id"])
 
 
-def test_allow_no_name_tick_lets_a_nameless_lead_through_but_never_a_generic_inbox(env):
+def test_allow_no_name_tick_lets_a_nameless_lead_through(env):
     lead = _create(env, email="x@glowco.in", contact_name="")
     _save_audit(env, lead["id"])
     assert env.patch(f"/api/outreach/leads/{lead['id']}", json={"allow_no_name": True}).status_code == 200
     assert env.post(f"/api/outreach/leads/{lead['id']}/queue").status_code == 200
     generic = _create(env, email="info@glowco.in", instagram_handle="gen", allow_no_name=True)
     _save_audit(env, generic["id"])
-    assert "generic inbox" in _blockers(env, generic["id"])
+    assert env.post(f"/api/outreach/leads/{generic['id']}/queue").status_code == 200
+
+
+# ------------------------------------------------ website only audit finds the Instagram page
+
+def test_audit_fills_the_handle_of_a_lead_that_has_none_and_makes_it_ready(env):
+    lead = store.create_lead({"company": "Loop", "website": "https://loophealth.com", "geography": "india",
+                              "industry": "healthcare_aesthetics"})
+    assert store.get_lead(lead)["status"] == "needs_research"
+    r = _put(env, lead, instagram_handle="https://www.instagram.com/loophealthindia/")
+    assert r.status_code == 200, r.text
+    saved = store.get_lead(lead)
+    assert saved["instagram_handle"] == "loophealthindia" and saved["status"] == "ready"
+    assert r.json()["applied"]["instagram_handle"] is True
+
+
+def test_audit_never_replaces_an_existing_handle_or_takes_one_another_lead_has(env):
+    mine = _create(env)  # has a handle
+    r = _put(env, mine["id"], instagram_handle="someoneelse")
+    assert r.status_code == 200 and store.get_lead(mine["id"])["instagram_handle"] == mine["instagram_handle"]
+    other = store.create_lead({"company": "X", "website": "https://x.in", "geography": "india"})
+    r = _put(env, other, instagram_handle=mine["instagram_handle"])
+    assert r.status_code == 200 and not store.get_lead(other).get("instagram_handle")
+
+
+def test_a_bad_handle_in_the_audit_is_refused(env):
+    lead = store.create_lead({"company": "X", "website": "https://x.in", "geography": "india"})
+    assert _put(env, lead, instagram_handle="https://example.com/not-instagram").status_code == 422
+
+
+def test_audit_fills_a_missing_website_but_never_replaces_one(env):
+    bare = store.create_lead({"company": "MMGA", "geography": "india"})
+    r = _put(env, bare, website="https://mmga.agency", instagram_handle="mmga.agency")
+    assert r.status_code == 200, r.text
+    saved = store.get_lead(bare)
+    assert saved["website"] == "https://mmga.agency" and saved["instagram_handle"] == "mmga.agency"
+    has = store.create_lead({"company": "Y", "website": "https://y.in", "geography": "india"})
+    assert _put(env, has, website="https://other.in").status_code == 200
+    assert store.get_lead(has)["website"] == "https://y.in"
+    assert _put(env, has, website="not a link").status_code == 422

@@ -82,7 +82,8 @@ def test_main_domain_sender_refused_even_when_unpaused(fresh_db):
         assert exc.value.http_status == 409
 
 
-def test_a_lookalike_domain_is_not_a_main_domain():
+def test_a_lookalike_domain_is_not_a_main_domain(monkeypatch):
+    monkeypatch.setattr(send_guard.config, "MAIN_SENDING_DOMAINS", ["mmga.agency"])  # not the local .env
     assert send_guard.is_main_domain("mmga.agency") is True
     assert send_guard.is_main_domain("mail.mmga.agency") is True
     assert send_guard.is_main_domain("notmmga.agency") is False

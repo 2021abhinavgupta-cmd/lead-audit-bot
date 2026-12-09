@@ -53,7 +53,7 @@ STATUSES = (
     "replied_manual", "bounced", "unsubscribed", "failed", "check_delivery",
 )
 
-SOURCES = ("social", "full_audit", "import", "manual")
+SOURCES = ("social", "full_audit", "import", "manual", "find_leads")
 
 MIN_SEND_SCORE = 4
 FOLLOWERS_MIN = 5_000

@@ -84,7 +84,7 @@ if ($turns -notmatch '^\d+$') {
     exit 1
 }
 $model = $env:PREP_CLAUDE_MODEL
-if (-not $model) { $model = "sonnet" }
+if (-not $model) { $model = "claude-sonnet-5-5" }
 if ($model -notmatch '^[A-Za-z0-9._\[\]-]{1,60}$') {
     Write-Error "PREP_CLAUDE_MODEL must be a model alias or name such as sonnet, got '$model'."
     exit 1
@@ -168,7 +168,7 @@ if ($lockRc -ne 0 -or -not $lockToken) {
 $code = 1
 try {
     # claude writes progress to stderr; that must not stop the script.
-    & claude -p $prompt --model $model --max-turns $turns --strict-mcp-config --mcp-config $mcpConfig `
+    & claude -p $prompt --model $model --effort medium --max-turns $turns --strict-mcp-config --mcp-config $mcpConfig --setting-sources local --disable-slash-commands `
         --allowedTools $allowed --disallowedTools $denied 2>&1 |
         ForEach-Object { "$_" } | Tee-Object -FilePath $log -Append
     $code = $LASTEXITCODE

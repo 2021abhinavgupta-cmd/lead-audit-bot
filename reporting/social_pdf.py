@@ -368,11 +368,11 @@ _IMPACT = {"high": "serious", "medium": "moderate", "low": "minor"}
 
 _LONG_CSS = (
     f'.stats{{list-style:none;padding:0;margin:0}}'
-    f'.stats li{{font-size:10pt;line-height:1.5;padding:2.4mm 0;border-bottom:1px solid {theme.PANEL}}}'
+    f'.stats li{{font-size:12pt;line-height:1.5;padding:2.4mm 0;border-bottom:1px solid {theme.PANEL}}}'
     '.stats li.n{display:flex;justify-content:space-between;align-items:baseline;gap:5mm}'
-    '.stats .k{display:block;font-size:8pt;letter-spacing:1.5px;text-transform:uppercase;color:#8a7a68}'
+    '.stats .k{display:block;font-size:9.5pt;letter-spacing:1.5px;text-transform:uppercase;color:#3d465c}'
     '.stats li.t .k{margin-bottom:1mm}'
-    f'.stats b{{font-size:17pt;color:{theme.ACCENT};line-height:1.1}}'
+    f'.stats b{{font-size:20pt;color:{theme.ACCENT};line-height:1.1}}'
     '.finding .cols p + h4{margin-top:4mm}'
 )
 
@@ -395,17 +395,18 @@ def _stats(rows) -> str:
 
 # Room for findings on one page (A4 297 mm less the 18 mm top padding and the
 # footer band), and a rough height of one finding block in the theme's type:
-# about 44 characters a line in a half width column, 5.8 mm a line.
+# about 36 characters a line in a half width column, 6.7 mm a line (12.5 pt body
+# text, owner feedback 2026-11-26: the 10.5 pt text was a strain to read).
 _PAGE_BODY_MM = 245
 
 
 def _finding_mm(issue: dict) -> float:
-    def lines(text: str, per_line: int = 44) -> int:
+    def lines(text: str, per_line: int = 36) -> int:
         return max(1, -(-len(text or "") // per_line))
     label = issue.get("label") or ""
-    left = (lines(issue.get("detail")) + lines(why_text(issue))) * 5.8 + 18
-    right = lines(fix_text(issue)) * 5.8 + 6
-    head = max(13, 6 + lines(label, 30) * 7.3) + 4
+    left = (lines(issue.get("detail")) + lines(why_text(issue))) * 6.7 + 22
+    right = lines(fix_text(issue)) * 6.7 + 8
+    head = max(16, 7 + lines(label, 30) * 9.0) + 4
     return head + max(left, right) + 9
 
 
@@ -429,7 +430,7 @@ _SHOT_SRC_RE = re.compile(r"data:image/(?:png|jpeg);base64,[A-Za-z0-9+/]+={0,2}"
 _SHOT_CSS = (
     '.shots{display:flex;gap:4mm;align-items:flex-start;margin-top:4mm;page-break-inside:avoid;break-inside:avoid}'
     '.shot{margin:0;page-break-inside:avoid;break-inside:avoid}'
-    f'.shot img{{display:block;border:1px solid {theme.PANEL};border-radius:1.5mm}}'
+    '.shot img{display:block;border-radius:3mm;box-shadow:0 0.8mm 3mm rgba(18,37,66,.14);background:#fff}'
     '.shot .cap{line-height:1.35}'
 )
 
@@ -450,11 +451,11 @@ def _clean_shots(shots) -> list[dict]:
 
 
 def _cap_mm(caption: str, width_mm: float) -> float:
-    """Rough height of a caption in .cap type (8.5 pt, about 1.65 mm a character)."""
+    """Rough height of a caption in .cap type (10 pt, about 1.95 mm a character)."""
     if not caption:
         return 0.0
-    per_line = max(8, int(width_mm / 1.65))
-    return 2 + 4.2 * -(-len(caption) // per_line)
+    per_line = max(8, int(width_mm / 1.95))
+    return 2 + 4.9 * -(-len(caption) // per_line)
 
 
 def _shot_row(shots: list[dict], max_h: float) -> tuple[str, float]:
@@ -485,6 +486,102 @@ def _shot_budget(issues: list[dict], more) -> tuple[list[list[dict]], list[dict]
     return per, _clean_shots(more)[:left]
 
 
+# ---- fitting one finding page (card layout). Rough sizes in mm: Arial is
+# about 0.5 em a character, the bold title about 0.55 em; 1 pt = 0.3528 mm.
+_FP_BUDGET_MM = 248      # A4 297 less the top padding, the logo and the footer band
+_FP_HEAD_MM = 28         # number, severity and their margins
+_FP_GAP_MM = 5
+_FP_CONTENT_MM = 174
+
+
+def _text_mm(text: str, width_mm: float, pt: float, *, em: float = 0.5, leading: float = 1.45) -> float:
+    per_line = max(10, int(width_mm / (pt * 0.3528 * em)))
+    return -(-len(text or " ") // per_line) * pt * leading * 0.3528
+
+
+def _card_mm(text: str, width_mm: float, pt: float) -> float:
+    return 12 + 10 + _text_mm(text, width_mm - 13, pt)
+
+
+def _split_for(aspect: float) -> tuple[str, float]:
+    """The column split for a screenshot of this shape (width / height): a wide
+    desktop capture gets 7 of 12 columns, a tall phone capture 4 of 12, the rest
+    half. Returns (css grid columns, the screenshot's share of the width)."""
+    if aspect >= 1.25:
+        return "7fr 5fr", 7 / 12
+    if aspect <= 0.8:
+        return "4fr 8fr", 4 / 12
+    return "1fr 1fr", 0.5
+
+
+def _fit_finding(issue: dict, shots: list[dict]) -> dict:
+    """Text sizes, the column split and screenshot places for one finding page:
+    the largest type that fits (13 pt is the floor for the first tries, because
+    the PDF is mostly read on a phone)."""
+    found, why, fix = issue.get("detail") or "", why_text(issue), fix_text(issue)
+    usable = _FP_CONTENT_MM - _FP_GAP_MM
+    half = usable / 2
+    title = issue.get("label") or ""
+    first, rest = (shots[0], shots[1:]) if shots else (None, [])
+    cols, share = _split_for(first["aspect"]) if first else ("1fr 1fr", 0.5)
+    shot_w, text_w = usable * share, usable * (1 - share)
+    portrait = bool(first) and cols == "4fr 8fr"
+    for extras_here in ([True, False] if rest else [False]):
+        for body, tpt, max_shot in ((15, 34, 120), (14, 31.7, 100), (13, 29, 88), (12, 27, 70), (11, 25, 56)):
+            title_h = _text_mm(title, 165, tpt, em=0.55, leading=1.1) + 8.5
+            if portrait:
+                natural = (shot_w - 6.4) / first["aspect"]
+                cap = _text_mm(first["caption"], shot_w - 8, 10.4, leading=1.4) + 2 if first["caption"] else 0
+                stack = (_card_mm(found, text_w, body) + _card_mm(why, text_w, body)
+                         + _card_mm(fix, text_w, body) + 2 * _FP_GAP_MM)
+                total = _FP_HEAD_MM + title_h + max(min(max_shot, natural) + 6.4 + cap, stack)
+                if extras_here and rest:
+                    total += _FP_GAP_MM + 44 + 6.4 + 10
+                if total <= _FP_BUDGET_MM:
+                    return {"shot": first, "extras": rest if extras_here else [], "later": [] if extras_here else rest,
+                            "body_pt": body, "title_pt": tpt, "shot_mm": round(max_shot, 1), "cols": cols,
+                            "layout": "portrait"}
+                continue
+            if first:
+                natural = (shot_w - 6.4) / first["aspect"]
+                shot_h = min(max_shot, natural)
+                cap = _text_mm(first["caption"], shot_w - 8, 10.4, leading=1.4) + 2 if first["caption"] else 0
+                row1 = max(shot_h + 6.4 + cap, _card_mm(found, text_w, body))
+            else:
+                row1 = _card_mm(found, _FP_CONTENT_MM, body * 1.12)
+            row2 = max(_card_mm(why, half, body), _card_mm(fix, half, body))
+            total = _FP_HEAD_MM + title_h + row1 + _FP_GAP_MM + row2
+            if extras_here and rest:
+                total += _FP_GAP_MM + 44 + 6.4 + 10
+            if total <= _FP_BUDGET_MM:
+                return {"shot": first, "extras": rest if extras_here else [], "later": [] if extras_here else rest,
+                        "body_pt": body, "title_pt": tpt, "shot_mm": round(max_shot, 1), "cols": cols,
+                        "layout": "split"}
+    # Very long text: the cards alone at the smallest size, every screenshot on the next page.
+    return {"shot": None, "extras": [], "later": shots, "body_pt": 10.5, "title_pt": 24, "shot_mm": 56, "cols": "1fr 1fr",
+            "layout": "split"}
+
+
+def _fit_summary(steps: list[tuple[str, str]], lead: str, n_lines: int) -> tuple[list[tuple[str, str]], bool]:
+    """The 'Do these first' list for the summary page: full at 13 pt, tighter at
+    11.5 pt, or the titles only when the fixes are long (each one is on its page)."""
+    def height(pt_title: float, pt_body: float, with_fix: bool) -> float:
+        h = 0.0
+        for t, x in steps:
+            h += _text_mm(t, 140, pt_title, em=0.52, leading=1.3) + 6.35
+            if with_fix:
+                h += _text_mm(x, 140, pt_body, leading=1.45)
+        return h
+    fixed = (8 + 20 + _text_mm(lead, 160, 16.25, leading=1.45) + 6 + 30 + 10.6
+             + (26 + 8 * n_lines + 16 if n_lines >= 0 else 0) + 25)
+    room = 258 - fixed
+    if height(16.25, 13, True) <= room:
+        return steps, False
+    if height(13, 11.5, True) <= room:
+        return steps, True
+    return [(t, "") for t, _ in steps], False
+
+
 def build_long_html(data: dict, *, sender_name: str = "", sender_email: str = "", start_page: int = 1) -> str:
     """The client facing audit. start_page is the page number of the cover: 1 on
     its own, the website report's page count plus one inside the combined PDF."""
@@ -500,63 +597,57 @@ def build_long_html(data: dict, *, sender_name: str = "", sender_email: str = ""
     n = max(1, int(start_page or 1))
     pages: list[str] = []
 
+    sev_counts = [(k, sum(1 for i in issues if _IMPACT.get(i.get("severity"), "minor") == k))
+                  for k in ("serious", "moderate", "minor")]
+    cover_stats = [(str(len(issues)), "Findings" if len(issues) != 1 else "Finding"),
+                   (str(sev_counts[0][1]), "To fix first")]
+    if profile.get("followers") is not None:
+        cover_stats.append((_num(profile["followers"]), "Followers"))
     pages.append(theme.cover(
         kicker=f"{platform} audit" + (f" · {when}" if when else ""), name=company, subline=handle,
         intro=(f"What a new visitor sees on your {platform} profile, what makes them trust you, "
                "and what stands between them and getting in touch."),
-        footer_right=f"{len(issues)} finding{'s' if len(issues) != 1 else ''}"))
+        footer_right=f"{len(issues)} finding{'s' if len(issues) != 1 else ''}", stats=cover_stats))
     n += 1
 
     fixes = [(i.get("label") or "", fix_text(i)) for i in issues]
     top = fixes[:3]
-    firsts = theme.first_list(top or [("Nothing urgent", "We found nothing that clearly needs fixing on this profile.")])
-    stats = _stats(_snapshot_rows(profile, internal=False))
-    snap = (f'<div><h4>Profile snapshot</h4>{stats}'
-            '<p class="cap">Numbers as read from the profile on the day of this audit.</p></div>') if stats else ""
-    pages.append(theme.page(
-        '<p class="kicker">The short version</p>'
-        f'<h1>{len(issues)} thing{"s" if len(issues) != 1 else ""} worth fixing</h1>'
-        f'<p style="max-width:150mm">We looked at the {_e(platform)} profile of {_e(who)} the way a new visitor '
-        'would and read the numbers on it. Every point below rests on what the profile shows, not on opinion.</p>'
-        f'<div class="cols" style="margin-top:8mm"><div class="box"><h4>Do these first</h4>{firsts}</div>{snap}</div>'
-        + theme.footer(theme.BRAND, n)))
+    rows = _snapshot_rows(profile, internal=False)
+    snap_nums = [(k, v) for k, v in rows if k in _BIG_STATS and v not in (None, "")]
+    snap_lines = [(k, v) for k, v in rows if k not in _BIG_STATS and v not in (None, "")]
+    lead = (f"We looked at the {platform} profile of {who} the way a new visitor would and read the numbers "
+            "on it. Every point below rests on what the profile shows, not on opinion.")
+    steps, tight = _fit_summary(top or [("Nothing urgent", "We found nothing that clearly needs fixing on this profile.")],
+                                lead, len(snap_lines) if (snap_nums or snap_lines) else -1)
+    pages.append(theme.summary_page(
+        title=f'{len(issues)} thing{"s" if len(issues) != 1 else ""} worth fixing', lead=lead,
+        severities=sev_counts, snapshot_nums=snap_nums, snapshot_lines=snap_lines, steps=steps,
+        number=n, tight=tight))
     n += 1
 
-    # Units laid out on the finding pages: (html, height mm, counts as a finding).
-    units: list[tuple[str, float, bool]] = []
+    # One finding a page in the card layout (owner's mock, 2026-11-26). The fit
+    # picks the text size so the cards never run past the footer; extra
+    # screenshots move to a page of their own when they do not fit.
     for k, (i, shots) in enumerate(zip(issues, shots_per), 1):
-        text_h = _finding_mm(i)
-        extra, after = "", None
-        if shots:
-            room = _PAGE_BODY_MM - text_h - 14
-            if room >= SHOT_MIN_H_MM:
-                row, row_h = _shot_row(shots, min(SHOT_MAX_H_MM, room - 12))
-                extra, text_h = row, text_h + row_h
-            else:  # the finding's text fills most of a page: its screenshots follow
-                row, row_h = _shot_row(shots, SHOT_MAX_H_MM)
-                after = (f'<div class="finding"><p class="kicker">Screenshots for finding {k:02d}</p>{row}</div>',
-                         row_h + 18, False)
-        units.append((theme.finding_block(
-            number=k, impact=_IMPACT.get(i.get("severity"), "minor"),
-            tag=_TAG.get(i.get("severity"), "Worth doing"), title=i.get("label") or "",
-            columns=[[("What we found", i.get("detail") or ""), ("Why it matters", why_text(i))],
-                     [("What we would do", fix_text(i))]], extra=extra), text_h, True))
-        if after:
-            units.append(after)
-    # Two findings a page, like the website report, unless together they would
-    # run past the footer (pages are fixed A4 with overflow hidden).
-    queue, used, count = [], 0.0, 0
-    for html, h, is_finding in units:
-        if queue and ((is_finding and count == 2) or used + h > _PAGE_BODY_MM):
+        fit = _fit_finding(i, shots)
+        pages.append(theme.finding_page(
+            number=k, impact=_IMPACT.get(i.get("severity"), "minor"), tag=_TAG.get(i.get("severity"), "Worth doing"),
+            title=i.get("label") or "", found=i.get("detail") or "", why=why_text(i), fix=fix_text(i),
+            shot=fit["shot"], extras=fit["extras"], body_pt=fit["body_pt"], title_pt=fit["title_pt"],
+            shot_mm=fit["shot_mm"], cols=fit["cols"], layout=fit["layout"], of_total=len(issues), page_number=n))
+        n += 1
+        if fit["later"]:
+            queue, used = [f'<p class="kicker">Screenshots for finding {k:02d}</p><h2>{_e(i.get("label") or "")}</h2>'], 30.0
+            for s_ in fit["later"]:
+                row, h = _shot_row([s_], SHOT_MAX_H_MM)
+                if used + h > _PAGE_BODY_MM:
+                    pages.append(theme.page("".join(queue) + theme.footer(theme.BRAND, n)))
+                    n += 1
+                    queue, used = [], 0.0
+                queue.append(row)
+                used += h
             pages.append(theme.page("".join(queue) + theme.footer(theme.BRAND, n)))
             n += 1
-            queue, used, count = [], 0.0, 0
-        queue.append(html)
-        used += h
-        count += is_finding
-    if queue:
-        pages.append(theme.page("".join(queue) + theme.footer(theme.BRAND, n)))
-        n += 1
 
     if more_shots:
         head = ('<p class="kicker">More evidence</p><h2>Other screenshots from the audit</h2>'
@@ -576,4 +667,4 @@ def build_long_html(data: dict, *, sender_name: str = "", sender_email: str = ""
     pages.append(theme.closing_page(top, contact_email=(sender_email or "").strip(), number=n,
                                     sign=(sender_name or "").strip()))
     return theme.document(f"{platform} audit for {company}", pages,
-                          extra_css=_LONG_CSS + (_SHOT_CSS if any_shots else ""))
+                          extra_css=_LONG_CSS + theme.FINDING_PAGE_CSS + (_SHOT_CSS if any_shots else ""))

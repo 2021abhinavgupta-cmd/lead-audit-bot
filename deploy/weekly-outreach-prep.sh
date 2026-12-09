@@ -64,7 +64,7 @@ TURNS="${WEEKLY_PREP_MAX_TURNS:-400}"
 case "$TURNS" in
   ''|*[!0-9]*) echo "WEEKLY_PREP_MAX_TURNS must be a whole number, got '$TURNS'." >&2; exit 1 ;;
 esac
-MODEL="${PREP_CLAUDE_MODEL:-sonnet}"
+MODEL="${PREP_CLAUDE_MODEL:-claude-sonnet-5-5}"
 case "$MODEL" in
   *[!A-Za-z0-9._\[\]-]*) echo "PREP_CLAUDE_MODEL must be a model alias or name such as sonnet, got '$MODEL'." >&2; exit 1 ;;
 esac
@@ -130,7 +130,7 @@ LOCKED=1
 # or the database by the file tools or the read-only shell commands (gitignore-style
 # Read rules as Claude Code documents them). A dedicated OS user that cannot read the
 # repo .env is still the strongest guard.
-claude -p "$PROMPT" --model "$MODEL" --max-turns "$TURNS" --strict-mcp-config --mcp-config "$MCP_CONFIG" --allowedTools   "Read(docs/**)" "Read(deploy/weekly-outreach-prompt.md)" "Read(data/weekly-prep/**)"   "Write(data/weekly-prep/**)" "Edit(data/weekly-prep/**)"   "mcp__$BROWSER" "Bash(${CLIENT}:*)" "Bash(${ANNOTATE}:*)" \
+claude -p "$PROMPT" --model "$MODEL" --effort medium --max-turns "$TURNS" --strict-mcp-config --mcp-config "$MCP_CONFIG" --setting-sources local --disable-slash-commands --allowedTools   "Read(docs/**)" "Read(deploy/weekly-outreach-prompt.md)" "Read(data/weekly-prep/**)"   "Write(data/weekly-prep/**)" "Edit(data/weekly-prep/**)"   "mcp__$BROWSER" "Bash(${CLIENT}:*)" "Bash(${ANNOTATE}:*)" \
   --disallowedTools "Grep" "Glob" "PowerShell" \
   "Read(./.env)" "Read(./.env.*)" "Read(**/.env)" "Read(**/.env.*)" \
   "Read(./data/*.db*)" "Read(./data/*.sqlite*)" \

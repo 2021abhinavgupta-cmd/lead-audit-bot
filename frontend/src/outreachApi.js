@@ -20,7 +20,18 @@ export const createLead = (payload) => axios.post(`${BASE}/leads`, payload).then
 export const createFromImport = (ids) => axios.post(`${BASE}/leads/from-import`, { import_lead_ids: ids })
   .then((r) => r.data);
 // { lead, unqueued }
+// Add leads from an Excel (.xlsx) or .csv file; the file goes as the raw body.
+export const importSheet = (file, geography = 'india') => axios.post(
+  `${BASE}/leads/import-sheet`, file,
+  { params: { filename: file.name, geography }, headers: { 'Content-Type': 'application/octet-stream' } },
+).then((r) => r.data);
+
+// Fill the lead's empty Instagram handle and email from its own website.
+export const lookupLead = (id) => axios.post(`${BASE}/leads/${id}/lookup`).then((r) => r.data);
+
 export const patchLead = (id, fields) => axios.patch(`${BASE}/leads/${id}`, fields).then((r) => r.data);
+// Delete a lead that was never emailed (409 for one that was).
+export const deleteLead = (id) => axios.delete(`${BASE}/leads/${id}`).then((r) => r.data);
 export const archiveLead = (id, reason) => axios.post(`${BASE}/leads/${id}/archive`, { reason }).then((r) => r.data.lead);
 export const unarchiveLead = (id) => axios.post(`${BASE}/leads/${id}/unarchive`).then((r) => r.data.lead);
 export const queueLead = (id) => axios.post(`${BASE}/leads/${id}/queue`).then((r) => r.data.lead);
@@ -84,6 +95,8 @@ export const liveAuditStatus = () => axios.get(`${BASE}/live-audit`).then((r) =>
 export const startLiveAudit = (id) => axios.post(`${BASE}/leads/${id}/live-audit`).then((r) => r.data.run);
 // { run (this lead's run or null), progress: [{ time, step, text, shot? }] }
 export const liveAuditFeed = (id) => axios.get(`${BASE}/leads/${id}/live-audit`).then((r) => r.data);
+// Opens a Chrome window on Instagram's sign in page (the owner signs in themselves).
+export const openInstagramLogin = () => axios.post(`${BASE}/live-audit/instagram-login`).then((r) => r.data);
 export const stopLiveAudit = () => axios.post(`${BASE}/live-audit/stop`).then((r) => r.data.run);
 
 export const startBatch = (ids) => axios.post(`${BASE}/batches`, { lead_ids: ids }).then((r) => r.data);
@@ -113,7 +126,7 @@ export const weeklyAnalytics = (weeks = 12) => axios.get(`${BASE}/analytics/week
 // A refused send, batch or retry as plain sentences: the server's own
 // message (and its list of blockers), then what to do about it.
 const SEND_ERROR_HINT = {
-  sending_paused: 'Nothing was sent. Resume sending in the red banner at the top once the outreach mailbox is ready.',
+  sending_paused: 'Nothing was sent. Resume sending from the bar at the top (Show details) once the outreach mailbox is ready.',
   main_domain_sender: 'Nothing was sent. Cold email never goes from the main company domain.',
   outreach_sender_missing: 'Nothing was sent. Set up the outreach mailbox first.',
   outreach_not_ready: 'Nothing was sent. Finish setting up the outreach mailbox first.',

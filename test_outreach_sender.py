@@ -945,3 +945,15 @@ def test_banner_has_a_test_connection_button():
     src = (ROOT / "frontend" / "src" / "SendingBanner.jsx").read_text(encoding="utf-8")
     assert "/api/sending/test-connection" in src
     assert "Test connection" in src
+
+
+def test_a_picture_free_first_email_has_no_agency_header_or_empty_footer_panel():
+    from emailer.smtp_sender import SMTPSender
+    nl = chr(10)
+    sender = SMTPSender(host="smtp.example-host.com", port=587, user="o@outreach-x.example", password="",
+                        from_email="o@outreach-x.example")
+    msg = sender._build_initial_message("a@b.in", "Subject", "Hi there," + nl + nl + "Body.", "<id@x.example>")
+    html = [p.get_payload(decode=True).decode() for p in msg.walk() if p.get_content_type() == "text/html"][0]
+    assert "MMGA" not in html and "background-color" not in html and "Body." in html
+    plain = [p.get_payload(decode=True).decode() for p in msg.walk() if p.get_content_type() == "text/plain"][0]
+    assert plain.startswith("Hi there,")
