@@ -16,6 +16,7 @@ from PIL import Image
 
 import config
 from analyzer import design_review
+from analyzer.ai_switch import ai_enabled, guarded
 from security_utils import UnsafeNavigationError, browser_url_allowed, link_probe_verdict
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -1766,6 +1767,7 @@ _VISUALLY_APPARENT_AXE_RULES = frozenset({
 # `violations` list (accessibility flaw text/counts) is unaffected.
 
 
+@guarded
 def _call_vision_gate_raw(prompt: str, image_bytes: bytes) -> str | None:
     """
     Fixed-preference-order vision call (Gemini -> Claude -> GPT-4o-mini),
@@ -1861,8 +1863,12 @@ def _vision_confirms_visible_defect(image_bytes: bytes, axe_description: str) ->
     convention as every other blocking call in an async route in this
     codebase. Same silent-degradation contract as every AI call here: never
     raises, degrades to False (the existing "no candidates" outcome) on any
-    error or missing provider.
+    error or missing provider, and when AI_CALLS_ENABLED is off.
     """
+    if not ai_enabled():
+        # Fail closed: a skipped vision check is "not confirmed", never "confirmed".
+        print("[Visuals] Vision gate skipped: AI is off (AI_CALLS_ENABLED=false); no box for this candidate.")
+        return False
     if not (config.GEMINI_API_KEY or config.ANTHROPIC_API_KEY or config.OPENAI_API_KEY):
         return False
 

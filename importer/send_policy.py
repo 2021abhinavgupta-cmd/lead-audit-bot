@@ -1,5 +1,6 @@
 """
-Gates for sending an imported lead through /api/send: status and identity,
+Gates for sending an imported lead through /api/send: archived (off target,
+D3), status and identity,
 state that changed since approval, the CAN-SPAM address requirement, the
 bounce pause, and warning acknowledgement. Pure functions; app.py supplies
 the facts.
@@ -40,6 +41,9 @@ def check_import_send(
 ) -> None:
     if lead is None:
         raise SendBlocked(404, "Import lead not found")
+    if lead.get("archived_at"):
+        # Owner rule D3: archived (off target) leads are kept but never sent.
+        raise SendBlocked(409, "This lead is archived (off target) and cannot be sent.")
     if lead["status"] != "approved":
         raise SendBlocked(409, f"This lead is '{lead['status']}'; only approved leads can be sent.")
     if (req_email or "").strip().lower() != lead["email"].strip().lower():

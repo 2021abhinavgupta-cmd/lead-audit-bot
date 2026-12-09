@@ -1,12 +1,23 @@
 """
-Scheduler — runs the lead ingestion and email batch processes automatically.
+Scheduler: runs lead ingestion, the reply check and the outreach follow-up
+automatically.
+
+The old Sheets drip (main.run_followups) and the Sheets batch sender
+(main.run_batch) are no longer scheduled (outreach rework, spec section 8):
+cold first touches start only from the Outreach tab's batch, and the only
+automated email is the outreach day 4 follow-up (outreach/sequence.py). The
+functions stay in main.py for manual use.
 """
 
 import asyncio
+import functools
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
 from apscheduler.schedulers.blocking import BlockingScheduler
 from apscheduler.triggers.cron import CronTrigger
+from apscheduler.triggers.date import DateTrigger
 
-from main import run_batch, run_followups
 from scrapers.google_maps import GoogleMapsScraper
 from scrapers.shopify_dork import ShopifyDorkScraper
 from scrapers.startup_dork import StartupDorkScraper
@@ -15,7 +26,7 @@ from scrapers.indiamart_dork import IndiaMartDorkScraper
 from scrapers.krishi_maharashtra import KrishiMaharashtraScraper
 from storage.sheets import SheetsStorage
 from warmup_send import run_warmup
-from emailer.reply_checker import check_replies
+from emailer.reply_checker import check_replies, mailbox_labels
 import config
 
 
@@ -32,6 +43,61 @@ def _safe_check_replies():
         print(f"[Replies] Daily check: {summary}")
     except Exception as e:
         print(f"[Replies] Daily check failed (non-fatal): {e}")
+
+
+# Outreach follow-up runs: twice a weekday; a run skipped because another
+# process held the outreach lease is retried every 15 minutes until 18:00 IST.
+# The times live in outreach/sequence.py because the web app runs the same
+# job in process (app._followup_job, OUTREACH_FOLLOWUPS_IN_APP); the shared
+# lease means only one of the two ever sends a given follow-up.
+from outreach.sequence import (  # noqa: E402
+    FOLLOWUP_RETRY_MINUTES, FOLLOWUP_RETRY_UNTIL_IST, FOLLOWUP_RUN_TIMES_IST, busy_retry_at,
+)
+_IST = ZoneInfo("Asia/Kolkata")
+# A job that could not start on time (the process was busy or restarting)
+# still runs if it is at most this late, instead of being silently skipped
+# (APScheduler's default grace is one second).
+MISFIRE_GRACE_S = 300
+
+
+def _now_ist() -> datetime:
+    return datetime.now(_IST)
+
+
+def _safe_outreach_followups(scheduler=None, now=_now_ist):
+    """
+    The outreach day 4 follow-up run (outreach/sequence.run_due_followups).
+    It scans the reply mailboxes itself right before every send and holds
+    the shared outreach lease, so a web app process running follow-ups or a
+    day 1 batch at the same moment never sends the same follow-up twice.
+    When it was skipped as busy (another process held the lease), it is
+    retried in FOLLOWUP_RETRY_MINUTES as long as that is no later than
+    18:00 IST. Never raises: one bad run must not take the scheduler down.
+    """
+    summary = None
+    try:
+        from outreach import sequence
+        summary = sequence.run_due_followups()
+        print(f"[Outreach] Scheduled follow-up run: {summary}")
+    except Exception as e:
+        print(f"[Outreach] Scheduled follow-up run failed (non-fatal): {e}")
+    if scheduler is None or not isinstance(summary, dict) or summary.get("skipped") != "busy":
+        return
+    try:
+        retry_at = busy_retry_at(now())
+        if retry_at is None:
+            print("[Outreach] Follow-ups were busy; no retry after 18:00 IST, the next scheduled run picks them up.")
+            return
+        local = retry_at.astimezone(_IST)
+        scheduler.add_job(
+            functools.partial(_safe_outreach_followups, scheduler, now),
+            DateTrigger(run_date=retry_at),
+            name="outreach_followups_retry",
+            misfire_grace_time=MISFIRE_GRACE_S,
+        )
+        print(f"[Outreach] Follow-ups were busy; retrying at {local.strftime('%H:%M')} IST.")
+    except Exception as e:
+        print(f"[Outreach] Could not schedule the follow-up retry: {e}")
 
 
 async def ingest_leads():
@@ -111,53 +177,69 @@ async def ingest_leads():
     print("--- Lead Ingestion Complete ---")
 
 
+def _enforce_send_readiness():
+    """
+    The scheduler is its own process with its own sender (main.ses), built
+    from the env vars of THIS start. If sending is on but that sender is not
+    the ready outreach mailbox any more, pause sending (and log why) before
+    any job can run.
+    """
+    import main
+    from emailer import send_guard
+
+    try:
+        send_guard.pause_if_not_ready(live_from=getattr(main.ses, "from_email", "") or "")
+    except Exception as e:
+        print(f"[SendGuard] Readiness check at scheduler start failed: {e}")
+
+
 def start_scheduler():
     """
     Start the blocking APScheduler.
     """
+    _enforce_send_readiness()
     scheduler = BlockingScheduler(timezone="Asia/Kolkata")
     
-    # 1) Send emails Mon-Fri at 10:00 AM IST
-    scheduler.add_job(
-        lambda: asyncio.run(run_batch()),
-        CronTrigger(day_of_week="mon-fri", hour=10, minute=0),
-        name="run_batch_weekdays"
-    )
-    
-    # 1b) Check for replies Mon-Fri at 8:55 AM IST, just before follow-ups
-    # run. run_followups() has no way to know a lead already replied unless
-    # this has run first — check_replies() is the only thing that marks a
-    # lead's Sheet row "replied" (see emailer/reply_checker.py), and without
-    # it a follow-up sequence would happily mail someone who already said
-    # yes or no. Gated on IMAP actually being configured so this doesn't
-    # fire (and log a failure every single day) on a deployment that never
-    # set it up — matches the WARMUP_ENABLED gating pattern just below.
-    if config.IMAP_HOST and config.IMAP_USER and config.IMAP_PASSWORD:
+    # 1) Check for replies Mon-Fri at 8:55 AM IST. The outreach follow-up
+    # scans again right before every send (it never relies on this one), so
+    # this is the daily refresh of the Replies data. Gated on a mailbox
+    # actually being configured so it doesn't fire (and log a failure every
+    # single day) on a deployment that never set one up: either the outreach
+    # mailbox (OUTREACH_IMAP_*) or the legacy IMAP_* one.
+    legacy_imap = config.IMAP_HOST and config.IMAP_USER and config.IMAP_PASSWORD
+    if legacy_imap or "outreach" in mailbox_labels():
         scheduler.add_job(
             _safe_check_replies,
             CronTrigger(day_of_week="mon-fri", hour=8, minute=55),
             name="check_replies_weekdays",
+            misfire_grace_time=MISFIRE_GRACE_S,
         )
-        print("Reply checking enabled: daily at 08:55 IST, before follow-ups.")
+        print("Reply checking enabled: daily at 08:55 IST.")
     else:
-        print("Reply checking NOT configured (IMAP_HOST/IMAP_USER/IMAP_PASSWORD) — "
-              "follow-ups cannot detect replies automatically until this is set.")
+        print("Reply checking NOT configured (OUTREACH_IMAP_* or IMAP_HOST/IMAP_USER/IMAP_PASSWORD): "
+              "the outreach follow-up will not send until the outreach mailbox can be scanned.")
 
-    # 2) Send follow-ups Mon-Fri at 9:00 AM IST
-    scheduler.add_job(
-        lambda: asyncio.run(run_followups()),
-        CronTrigger(day_of_week="mon-fri", hour=9, minute=0),
-        name="run_followups_weekdays"
-    )
-    
-    # 2) Ingest new leads every Sunday at 8:00 PM IST
+    # 2) Outreach day 4 follow-ups Mon-Fri at 10:30 and 15:30 IST (due from
+    # 10:00 IST on day 4). The run refuses while paused, on weekends, outside
+    # 09:00 to 19:00 IST, when the reply scan fails, and while another process
+    # holds the outreach lease (then it is retried every 15 minutes until 18:00).
+    for hour, minute in FOLLOWUP_RUN_TIMES_IST:
+        scheduler.add_job(
+            functools.partial(_safe_outreach_followups, scheduler),
+            CronTrigger(day_of_week="mon-fri", hour=hour, minute=minute),
+            name=f"outreach_followups_weekdays_{hour:02d}{minute:02d}",
+            misfire_grace_time=MISFIRE_GRACE_S,
+        )
+
+    # 3) Ingest new leads every Sunday at 8:00 PM IST
     scheduler.add_job(
         lambda: asyncio.run(ingest_leads()),
         CronTrigger(day_of_week="sun", hour=20, minute=0),
-        name="ingest_leads_sunday"
+        name="ingest_leads_sunday",
+        misfire_grace_time=MISFIRE_GRACE_S,
     )
 
-    # 3) Reputation warm-up send, once daily — opt-in via WARMUP_ENABLED so
+    # 4) Reputation warm-up send, once daily — opt-in via WARMUP_ENABLED so
     # deploying this scheduler doesn't silently start sending warm-up mail.
     # This replaces a local Task Scheduler entry that only fired while that
     # machine happened to be on (see CLAUDE.md §13, 2026-08-06 entry) — this
@@ -169,6 +251,7 @@ def start_scheduler():
             run_warmup,
             CronTrigger(hour=config.WARMUP_HOUR, minute=0),
             name="warmup_send_daily",
+            misfire_grace_time=MISFIRE_GRACE_S,
         )
         print(f"Warm-up sending enabled: daily at {config.WARMUP_HOUR:02d}:00 IST.")
 

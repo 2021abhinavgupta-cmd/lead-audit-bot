@@ -15,6 +15,11 @@ ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY")
 # paid providers above all fail or run out of quota.
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
 
+# Global AI switch (owner decision D8). OFF unless explicitly "true"/"1"/"yes":
+# no AI provider request is made anywhere in the app, keys or not. AI routes
+# answer 409 ai_disabled; the outreach flow needs no AI. See analyzer/ai_switch.py.
+AI_CALLS_ENABLED = os.getenv("AI_CALLS_ENABLED", "false").strip().lower() in ("true", "1", "yes")
+
 # === AWS Credentials (SES) ===
 AWS_ACCESS_KEY = os.getenv("AWS_ACCESS_KEY")
 AWS_SECRET_KEY = os.getenv("AWS_SECRET_KEY")
@@ -137,6 +142,90 @@ WARMUP_HOUR = int(os.getenv("WARMUP_HOUR", "13"))  # 24h, Asia/Kolkata — match
 # env var — if DAILY_EMAIL_LIMIT is already set in Railway, this code
 # default won't change production behavior until that's updated too.
 DAILY_EMAIL_LIMIT = int(os.getenv("DAILY_EMAIL_LIMIT", "50"))
+
+# Weekly cap across every send path (emailer/send_guard.py), counted from
+# email_history; the week starts Monday 00:00 Asia/Kolkata. The owner can
+# change it from the UI (app_settings `weekly_send_cap`, 1 to 500), which wins
+# over this env value. The warning shows at floor(cap * 5 / 6) (25 of 30)
+# unless WEEKLY_SEND_WARN is set explicitly.
+WEEKLY_SEND_CAP_MIN = 1
+WEEKLY_SEND_CAP_MAX = 500
+
+
+def _env_int(name: str, default: int | None) -> int | None:
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = (os.getenv(name) or "").strip()
+    try:
+        return float(raw) if raw else default
+    except ValueError:
+        return default
+
+
+WEEKLY_SEND_CAP = _env_int("WEEKLY_SEND_CAP", 30)
+WEEKLY_SEND_WARN = _env_int("WEEKLY_SEND_WARN", None)   # None -> derived from the cap
+
+# The old Dashboard / Import / Social / manual follow-up routes may only email
+# someone who has genuinely replied; cold first touches go through Outreach.
+# Agriculture and textile leads are never cold emailed, even when this is on.
+LEGACY_COLD_SENDS = os.getenv("LEGACY_COLD_SENDS", "false").strip().lower() in ("true", "1", "yes")
+
+# === Outreach sender (emailer/send_guard.py) ===
+# Domains cold outreach must never be sent from (the agency's own domain and
+# every subdomain of it). Comma separated. Never empty: a blank or malformed
+# value falls back to the default instead of silently allowing every domain.
+DEFAULT_MAIN_SENDING_DOMAINS = ("mmga.agency",)
+
+
+def parse_main_sending_domains(raw) -> list[str]:
+    """Normalise a comma separated string (or a list) of domains: trimmed,
+    lower case, no leading "@" or surrounding dots, no empties, no repeats.
+    An empty result falls back to DEFAULT_MAIN_SENDING_DOMAINS."""
+    items = raw.split(",") if isinstance(raw, str) else list(raw or [])
+    domains = []
+    for item in items:
+        d = str(item or "").strip().lower().strip(".").lstrip("@").strip().strip(".")
+        if d and d not in domains:
+            domains.append(d)
+    return domains or list(DEFAULT_MAIN_SENDING_DOMAINS)
+
+
+MAIN_SENDING_DOMAINS = parse_main_sending_domains(os.getenv("MAIN_SENDING_DOMAINS", "mmga.agency"))
+# The mailbox on the separate outreach domain. Empty -> sending stays paused.
+OUTREACH_FROM_EMAIL = (os.getenv("OUTREACH_FROM_EMAIL") or "").strip()
+# When on (the default), every send must come From the outreach domain and
+# never from a MAIN_SENDING_DOMAINS address.
+OUTREACH_REQUIRED = os.getenv("OUTREACH_REQUIRED", "true").strip().lower() not in ("false", "0", "no")
+
+# The outreach mailbox itself (emailer/outreach_config.py). Credentials live in
+# env vars only (Railway variables); the UI shows readiness and can test the
+# connection but never stores or returns a secret. The defaults that depend on
+# another value (Reply-To and the SMTP/IMAP logins default to the From address,
+# the IMAP password to the SMTP one, since a Workspace App Password works for
+# both) are applied at call time by outreach_config.identity(), so these hold
+# only what the environment actually set.
+#   OUTREACH_PROVIDER: "smtp" (Google Workspace, Zoho, any SMTP host) or "ses".
+OUTREACH_PROVIDER = (os.getenv("OUTREACH_PROVIDER") or "smtp").strip().lower()
+OUTREACH_FROM_NAME = (os.getenv("OUTREACH_FROM_NAME") or os.getenv("YOUR_NAME") or "Kshitij Gupta").strip()
+OUTREACH_REPLY_TO = (os.getenv("OUTREACH_REPLY_TO") or "").strip()
+OUTREACH_SMTP_HOST = (os.getenv("OUTREACH_SMTP_HOST") or "smtp.gmail.com").strip()
+try:
+    OUTREACH_SMTP_PORT = int(os.getenv("OUTREACH_SMTP_PORT") or "587")
+except ValueError:
+    OUTREACH_SMTP_PORT = 587
+OUTREACH_SMTP_USER = (os.getenv("OUTREACH_SMTP_USER") or "").strip()
+OUTREACH_SMTP_PASSWORD = os.getenv("OUTREACH_SMTP_PASSWORD") or ""
+OUTREACH_IMAP_HOST = (os.getenv("OUTREACH_IMAP_HOST") or "imap.gmail.com").strip()
+OUTREACH_IMAP_USER = (os.getenv("OUTREACH_IMAP_USER") or "").strip()
+OUTREACH_IMAP_PASSWORD = os.getenv("OUTREACH_IMAP_PASSWORD") or ""
 LEAD_SOURCE = os.getenv("LEAD_SOURCE", "maps").lower() # options: maps, ecommerce, startups, b2b, agriculture, agriculture_gov
 
 # Self-consistency: generate the audit copy twice and keep only the claims
@@ -277,6 +366,58 @@ MCA_COMPANY_MASTER_RESOURCE_ID = os.getenv("MCA_COMPANY_MASTER_RESOURCE_ID", "")
 # loading in under 2s." Left unset, the original generic line is used.
 SOCIAL_PROOF_LINE = os.getenv("SOCIAL_PROOF_LINE", "")
 
+# === Outreach copy (outreach/copy.py, owner decisions D1 and D2) ===
+# One real, checkable client result, placed word for word before the day 1
+# ask. Empty (the default) means no proof line at all: no result or benchmark
+# claim goes out until the owner supplies a real one (D1). SOCIAL_PROOF_LINE
+# above is never used in outreach copy. The line still has to pass the copy
+# rules (no dashes, no "3x", no pricing words) and the 100 word limit.
+OUTREACH_PROOF_LINE = (os.getenv("OUTREACH_PROOF_LINE") or "").strip()
+# The name every outreach email is signed with. No agency name (no MMGA intro).
+OUTREACH_SIGN_OFF = (os.getenv("OUTREACH_SIGN_OFF") or "Kshitij").strip()
+# Attach the long client facing Instagram audit PDF to the day 4 follow-up
+# (D2). The follow-up body carries the numbered findings either way, so it
+# reads on its own when this is off.
+# Owner decision 2026-11-23: the day 1 email carries the audit PDF too (the brief's
+# D2 had the PDF only on the follow-up). Set false for the brief's original rule.
+OUTREACH_DAY1_ATTACH_PDF = os.getenv("OUTREACH_DAY1_ATTACH_PDF", "true").strip().lower() not in (
+    "false", "0", "no", "off")
+OUTREACH_FOLLOWUP_ATTACH_PDF = os.getenv("OUTREACH_FOLLOWUP_ATTACH_PDF", "true").strip().lower() not in (
+    "false", "0", "no")
+# A manual audit older than this many days cannot be queued (or sent): the
+# profile has moved on, so the observation and the numbers may no longer be
+# true. Re-audit the lead instead.
+OUTREACH_AUDIT_MAX_AGE_DAYS = _env_int("OUTREACH_AUDIT_MAX_AGE_DAYS", 14)
+# Day 1 batches (outreach/runner.py): a random gap of this many seconds
+# between two sends (none after the last one), so a batch never looks like a
+# blast.
+OUTREACH_SEND_GAP_MIN_S = _env_int("OUTREACH_SEND_GAP_MIN_S", 60)
+OUTREACH_SEND_GAP_MAX_S = _env_int("OUTREACH_SEND_GAP_MAX_S", 240)
+# A running batch's lease: its process refreshes outreach_batches.heartbeat_at
+# every few seconds. Another process (a second app or a restart) treats the
+# batch as live, refuses a new batch and leaves its leads alone until the
+# heartbeat is older than this many seconds.
+OUTREACH_BATCH_LEASE_S = _env_int("OUTREACH_BATCH_LEASE_S", 300)
+# The day 4 follow-up (outreach/sequence.py) is due at 10:00 IST on day 4
+# (day 1 = the IST date of the day 1 send) and may go out through the end of
+# this day (owner decision 2026-11-18: day 5), weekdays 09:00 to 19:00 IST
+# only. After it the lead goes Inactive without the follow-up. So a day 4 on a
+# Saturday with day 5 on a Sunday means no follow-up at all (owner's choice).
+# Never below 4.
+OUTREACH_FOLLOWUP_LAST_DAY = max(4, _env_int("OUTREACH_FOLLOWUP_LAST_DAY", 5) or 5)
+# The web app scans the reply mailboxes every this many minutes while the
+# outreach IMAP mailbox is configured (app.py _reply_poller), so a reply tags
+# its lead "Replied - Manual" within minutes. 0 turns the in-app poller off
+# (the scheduler's 08:55 scan and the scan before every follow-up still run).
+REPLY_POLL_MINUTES = _env_int("REPLY_POLL_MINUTES", 15)
+
+# The web app also runs the outreach day 4 follow-up job itself (app.py
+# _followup_job), at the scheduler's times (10:30 and 15:30 IST weekdays, busy
+# runs retried every 15 minutes until 18:00), because the default laptop deploy
+# (docker compose up -d) leaves the scheduler container off. The shared outreach
+# lease means a scheduler running too can never double send. Default on.
+OUTREACH_FOLLOWUPS_IN_APP = os.getenv("OUTREACH_FOLLOWUPS_IN_APP", "true").strip().lower() not in ("false", "0", "no")
+
 # Probe a guessed contact address against its mail server before trusting it
 # (enrichment/decision_maker.py). When a name comes from LinkedIn but no
 # published address does, the tool builds "first.last@domain" and flags it
@@ -301,6 +442,41 @@ VERIFY_EMAIL_SMTP = os.getenv("VERIFY_EMAIL_SMTP", "false").strip().lower() in (
 # Required header (X-API-Key) for all /api/* routes. If unset, the API is
 # wide open — set this before deploying anywhere reachable from the internet.
 API_KEY = os.getenv("API_KEY")
+# A second, narrow key for the weekly headless outreach prep job (deploy/README.md).
+# It is accepted only on the seven read/audit/queue routes and the prep lock route in app.py
+# PREP_KEY_ROUTES and answers 403 everywhere else, so it can never send.
+# Empty (the default) disables it.
+OUTREACH_PREP_API_KEY = (os.getenv("OUTREACH_PREP_API_KEY") or "").strip()
+
+# The prep lock (emailer/prep_lock.py): the weekly prep launcher turns it on
+# with the prep key before starting claude and off after; while it is on no
+# key can send or change sending, cap or delivery state (423 prep_running).
+# It expires on its own after this many hours (default 10, kept 0.25 to 24),
+# so a crashed launcher cannot lock the owner out for long.
+OUTREACH_PREP_LOCK_HOURS = _env_float("OUTREACH_PREP_LOCK_HOURS", 10.0)
+
+# "Audit with Claude" (outreach/live_audit.py): a per lead button that starts ONE
+# headless Claude Code run on the machine running the app, with a visible
+# browser, in the weekly prep job's single lead mode (same prompt, client, prep
+# key, prep lock and deny rules). Off unless OUTREACH_LIVE_AUDIT=true; it needs
+# the claude command (logged in), python and OUTREACH_PREP_API_KEY.
+OUTREACH_LIVE_AUDIT = os.getenv("OUTREACH_LIVE_AUDIT", "false").strip().lower() in ("true", "1", "yes")
+# playwright (default: the weekly job's Playwright MCP, a headed window) or
+# chrome (the owner's own Chrome via the Claude in Chrome extension, best effort).
+LIVE_AUDIT_BROWSER = (os.getenv("LIVE_AUDIT_BROWSER") or "playwright").strip().lower()
+# The address the run's client uses to reach this app (default the local app).
+LIVE_AUDIT_APP_URL = (os.getenv("LIVE_AUDIT_APP_URL") or "http://127.0.0.1:8000").strip()
+# The model every Claude run uses (the weekly prep scripts read the same
+# variable from their own environment; the live audit button reads it here).
+PREP_CLAUDE_MODEL = (os.getenv("PREP_CLAUDE_MODEL") or "claude-sonnet-5-5").strip()
+# Thinking effort for the audit runs: low | medium | high (medium keeps the 5 hour usage down).
+PREP_CLAUDE_EFFORT = (os.getenv("PREP_CLAUDE_EFFORT") or "medium").strip().lower()
+# Placeholder or test addresses on a lead (comma list of addresses, or @domain.tld
+# for a whole domain; default none). A contact the audit found for the lead may
+# replace one of these (and an empty email), never an address the owner typed.
+OUTREACH_TEST_EMAILS = (os.getenv("OUTREACH_TEST_EMAILS") or "").strip()
+# A run is stopped after this many minutes (and the sending lock released).
+LIVE_AUDIT_MAX_MINUTES = _env_int("LIVE_AUDIT_MAX_MINUTES", 30)
 
 # === CORS ===
 # Comma-separated list of allowed origins, e.g. "https://myapp.up.railway.app".

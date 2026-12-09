@@ -19,11 +19,12 @@ from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.mime.image import MIMEImage
 from email.mime.application import MIMEApplication
-from email.utils import make_msgid, formatdate, getaddresses
+from email.utils import make_msgid, formatdate, formataddr, getaddresses
 from urllib.parse import quote
 
 import config
 from storage import db
+from emailer import send_guard
 from emailer import themed_email
 from emailer.tracking import pixel_html, tracking_id_for
 
@@ -46,15 +47,29 @@ class BaseSender:
     # Human-readable name of the transport, used in log lines.
     provider_name = "base"
 
-    def __init__(self, from_email: str | None = None):
+    def __init__(self, from_email: str | None = None, *, from_name: str = "", reply_to: str = ""):
         self.from_email = from_email or config.FROM_EMAIL
+        # Display name for the From header ("Name <address>"). Collapsed to one
+        # line so an env value can never smuggle a header break in.
+        self.from_name = " ".join((from_name or "").split())
+        # A per-sender Reply-To (the outreach mailbox's own). Wins over the
+        # legacy REPLY_TO_EMAIL, which points at the main domain.
+        self._reply_to_override = (reply_to or "").strip()
+
+    def _from_header(self) -> str:
+        """The From header: "Name <address>" when a display name is set."""
+        name = getattr(self, "from_name", "")
+        if name and self.from_email:
+            return formataddr((name, self.from_email))
+        return self.from_email
 
     @property
     def reply_to(self) -> str | None:
         """
-        Where replies should land. Falls back to the sending address, so an
-        environment that has never heard of REPLY_TO_EMAIL behaves exactly as
-        before.
+        Where replies should land: the sender's own override first (the
+        outreach mailbox sets one), then REPLY_TO_EMAIL, then the sending
+        address, so an environment that has never heard of REPLY_TO_EMAIL
+        behaves exactly as before.
 
         Derived on every read rather than frozen in __init__. As a stored
         attribute it silently desynchronised the moment anything reassigned
@@ -65,7 +80,7 @@ class BaseSender:
         class of deliverability damage this file exists to avoid — and it
         would have been invisible, since nothing compares the two.
         """
-        return config.REPLY_TO_EMAIL or self.from_email
+        return getattr(self, "_reply_to_override", "") or config.REPLY_TO_EMAIL or self.from_email
 
     @staticmethod
     def _envelope_recipients(to_email: str, msg=None) -> list[str]:
@@ -607,7 +622,7 @@ class BaseSender:
         body = self._with_footer(body, to_email)   # the text/plain part carries the footer
         msg = MIMEMultipart("mixed")
         msg["Subject"] = subject
-        msg["From"] = self.from_email
+        msg["From"] = self._from_header()
         # Same reasoning as the unsubscribe mailto: omit the header rather
         # than emit a literal "None" for it.
         if self.reply_to:
@@ -646,11 +661,22 @@ class BaseSender:
         # The warm-light theme (emailer/themed_email.py), the same look as the
         # Import designed email. Captions come from the images really present.
         lines = self._footer_lines(to_email)
-        themed = themed_email.render(
-            subject, reviewed_body,
-            [(cid, self._IMAGE_CAPTIONS[cid]) for cid, _ in attachments],
-            pixel=pixel,
-        ).replace(self._FOOTER_MARKER, self._footer_html(lines) if lines else "")
+        if attachments:
+            themed = themed_email.render(
+                subject, reviewed_body,
+                [(cid, self._IMAGE_CAPTIONS[cid]) for cid, _ in attachments],
+                pixel=pixel,
+            ).replace(self._FOOTER_MARKER, self._footer_html(lines) if lines else "")
+        else:
+            # No pictures (every outreach cold email): the same plain layout as the
+            # follow-up. No agency name or logo header and no empty footer panel
+            # (owner and brief: outreach never carries the agency name).
+            plain_html = html_escape(body, quote=False).replace(chr(10), "<br>")
+            themed = (
+                "<div style=\"font-family: -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, "
+                "Arial, sans-serif; max-width: 600px; color: #1a1a1a; line-height: 1.6;\">"
+                f"{plain_html}{pixel}</div>"
+            )
 
         if attachments:
             alt.attach(MIMEText(themed, "html", "utf-8"))
@@ -728,7 +754,7 @@ class BaseSender:
 
         msg = MIMEMultipart("mixed")
         msg["Subject"] = subject
-        msg["From"] = self.from_email
+        msg["From"] = self._from_header()
         if self.reply_to:
             msg["Reply-To"] = self.reply_to
         msg["To"] = to_email
@@ -752,10 +778,16 @@ class BaseSender:
         return msg
 
     def _build_followup_message(
-        self, to_email: str, subject: str, body: str, in_reply_to: str = ""
+        self, to_email: str, subject: str, body: str, in_reply_to: str = "", *,
+        pdf_path: str | None = None, pdf_name: str | None = None, message_id: str | None = None,
     ) -> MIMEMultipart:
+        """The follow-up: multipart/alternative (text + HTML), threaded to
+        `in_reply_to`. With `pdf_path` it becomes multipart/mixed holding that
+        alternative plus the PDF as an application/pdf attachment (the file
+        must exist: a follow-up whose body mentions the PDF never goes without
+        it). Without a PDF the structure is exactly as before."""
         body = self._with_footer(body, to_email)
-        message_id = make_msgid(domain=self._msgid_domain())
+        message_id = message_id or make_msgid(domain=self._msgid_domain())
         html_body = html_escape(body, quote=False).replace("\n", "<br>")
         pixel = pixel_html(tracking_id_for(message_id))
         html_template = f"""
@@ -765,9 +797,21 @@ class BaseSender:
                 </div>
                 """
 
-        msg = MIMEMultipart("alternative")
+        alt = MIMEMultipart("alternative")
+        alt.attach(MIMEText(body, "plain", "utf-8"))
+        alt.attach(MIMEText(html_template, "html", "utf-8"))
+        if pdf_path:
+            with open(pdf_path, "rb") as f:
+                pdf = MIMEApplication(f.read(), _subtype="pdf")
+            pdf.add_header("Content-Disposition", "attachment", filename=pdf_name or os.path.basename(pdf_path))
+            msg = MIMEMultipart("mixed")
+            msg.attach(alt)
+            msg.attach(pdf)
+        else:
+            msg = alt
+
         msg["Subject"] = subject
-        msg["From"] = self.from_email
+        msg["From"] = self._from_header()
         # Same reasoning as the unsubscribe mailto: omit the header rather
         # than emit a literal "None" for it.
         if self.reply_to:
@@ -780,9 +824,6 @@ class BaseSender:
             msg["References"] = in_reply_to
         for header, value in self._unsubscribe_headers(to_email).items():
             msg[header] = value
-
-        msg.attach(MIMEText(body, "plain", "utf-8"))
-        msg.attach(MIMEText(html_template, "html", "utf-8"))
         return msg
 
     # --- sending --------------------------------------------------------
@@ -790,11 +831,12 @@ class BaseSender:
     def send_email(self, to_email: str, subject: str, body: str, image_path: str = None,
                    mobile_image_path: str = None, closeup_image_path: str = None,
                    extra_to: list[str] | None = None, pdf_path: str = None,
-                   pdf_name: str = None):
+                   pdf_name: str = None, send_kind: str = "first_touch"):
         """
         Send the first-touch cold email.
 
         pdf_path: optional report PDF attached to the message as a file.
+        send_kind: what kind of send this is, passed to send_guard.check.
 
         Args:
             extra_to:           Other people on the same To line (addresses from
@@ -813,9 +855,12 @@ class BaseSender:
             email, False if the recipient is on the suppression list.
 
         Raises:
+            send_guard.SendRefused: sending is paused or this From is not
+            allowed (checked before anything else).
             Exception: if the transport rejected or failed the send, with the
             server's real error message preserved.
         """
+        send_guard.check(self.from_email, to_email, kind=send_kind, reply_to=self.reply_to)
         if db.is_suppressed(to_email):
             print(f"Skipping {to_email}: on the unsubscribe/suppression list")
             return False
@@ -839,15 +884,21 @@ class BaseSender:
                 **({"extra_to": extras} if extras else {}),
                 **({"pdf_path": pdf_path, "pdf_name": pdf_name} if pdf_path else {}),
             ),
+            send_kind=send_kind,
         )
 
-    def _send_with_retry(self, to_email: str, build):
+    def _send_with_retry(self, to_email: str, build, send_kind: str = "first_touch"):
         """
         Shared first-touch send loop: build (fresh Message-ID per attempt),
         hand to the transport, retry a TransientSendError, re-raise anything
         else with the server's real error. Returns the Message-ID.
+
+        The guard is checked again before every retry, so "Pause now" pressed
+        during the retry wait stops the retry (raises send_guard.SendRefused).
         """
         for attempt in range(self._RETRIES + 1):
+            if attempt:
+                send_guard.check(self.from_email, to_email, kind=send_kind, reply_to=self.reply_to)
             message_id = make_msgid(domain=self._msgid_domain())
             msg = build(message_id)
             try:
@@ -861,17 +912,26 @@ class BaseSender:
                 raise Exception(str(e)) from e
             except Exception as e:
                 print(f"[{self.provider_name}] Error sending email: {e}")
+                # The Message-ID this attempt carried: after a "delivery
+                # unknown" failure the caller logs it, so a reply threaded to
+                # it is still matched.
+                if getattr(e, "message_id", None) is None:
+                    try:
+                        e.message_id = message_id
+                    except Exception:
+                        pass
                 raise
 
     def send_designed_email(
         self, to_email: str, subject: str, text_body: str, html_body: str,
-        images: list[tuple[str, bytes]],
+        images: list[tuple[str, bytes]], send_kind: str = "first_touch",
     ):
         """
-        Send the designed HTML first-touch email. Same suppression check,
-        retry and error behavior as send_email; returns the Message-ID, or
-        False for a suppressed recipient.
+        Send the designed HTML first-touch email. Same guard, suppression
+        check, retry and error behavior as send_email; returns the Message-ID,
+        or False for a suppressed recipient.
         """
+        send_guard.check(self.from_email, to_email, kind=send_kind, reply_to=self.reply_to)
         if db.is_suppressed(to_email):
             print(f"Skipping {to_email}: on the unsubscribe/suppression list")
             return False
@@ -879,7 +939,46 @@ class BaseSender:
             to_email,
             lambda message_id: self._build_designed_message(
                 to_email, subject, text_body, html_body, images, message_id),
+            send_kind=send_kind,
         )
+
+    def send_followup_message(self, to_email: str, subject: str, body: str, in_reply_to: str, *,
+                              pdf_path: str | None = None, pdf_name: str | None = None):
+        """
+        Send the outreach day 4 follow-up exactly as given (the subject is
+        used as is, already "Re: ..."), threaded to `in_reply_to` (the day 1
+        Message-ID), with the PDF attached when `pdf_path` is given.
+
+        Unlike send_followup this raises, like send_email: the caller records
+        every outcome. Returns the Message-ID, or False when the recipient is
+        on the suppression list (nothing sent).
+
+        Raises:
+            send_guard.SendRefused: paused, wrong sender or a cap (kind
+            "followup"), checked first and again before a retry.
+            Exception: the transport's error (smtp_sender's
+            DeliveryUnknownError / NotDeliveredError pass through), with the
+            Message-ID it carried on e.message_id.
+        """
+        send_guard.check(self.from_email, to_email, kind="followup", reply_to=self.reply_to)
+        if db.is_suppressed(to_email):
+            print(f"Skipping follow-up to {to_email}: on the unsubscribe/suppression list")
+            return False
+        return self._send_with_retry(
+            to_email,
+            lambda message_id: self._build_followup_message(
+                to_email, subject, body, in_reply_to, pdf_path=pdf_path, pdf_name=pdf_name,
+                message_id=message_id),
+            send_kind="followup",
+        )
+
+    def _followup_allowed(self, to_email: str) -> bool:
+        try:
+            send_guard.check(self.from_email, to_email, kind="followup", reply_to=self.reply_to)
+            return True
+        except send_guard.SendRefused as e:
+            print(f"[{self.provider_name}] Follow-up refused ({e.code}): {e.message}")
+            return False
 
     def send_followup(
         self, to_email: str, original_subject: str, body: str, in_reply_to: str = ""
@@ -893,8 +992,12 @@ class BaseSender:
 
         Unlike send_email this swallows every failure to False, matching the
         original SES behaviour — its only caller is main.py's batch runner,
-        which has no error path to surface a raise into.
+        which has no error path to surface a raise into. A send_guard refusal
+        (paused, wrong From) is printed and returns False too, including one
+        found when re-checking before a retry.
         """
+        if not self._followup_allowed(to_email):
+            return False
         if db.is_suppressed(to_email):
             print(f"Skipping follow-up to {to_email}: on the unsubscribe/suppression list")
             return False
@@ -904,6 +1007,8 @@ class BaseSender:
             subject = f"Re: {subject}"
 
         for attempt in range(self._RETRIES + 1):
+            if attempt and not self._followup_allowed(to_email):
+                return False
             try:
                 msg = self._build_followup_message(to_email, subject, body, in_reply_to)
                 self._transport_send(msg, to_email)

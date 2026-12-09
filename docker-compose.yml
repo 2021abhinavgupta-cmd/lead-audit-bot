@@ -26,11 +26,16 @@ services:
     ports:
       - "127.0.0.1:8000:8000"   # only the tunnel (and you) can reach it
 
-  # Same image, scheduler role: cron sends, follow-ups, reply checks.
-  # Run exactly ONE scheduler anywhere — if Railway's is still on, two will
-  # double-send follow-ups.
-  # OFF by default via a profile, so plain `docker compose up -d` (and the
-  # auto-update script) never starts automatic sending. Turn it on deliberately:
+  # Same image, scheduler role. The web service already runs the outreach
+  # day 4 follow-ups itself (OUTREACH_FOLLOWUPS_IN_APP, default true: 10:30 and
+  # 15:30 IST weekdays, busy retries until 18:00) and polls replies
+  # (REPLY_POLL_MINUTES), so plain `docker compose up -d` (and the auto-update
+  # script) sends due follow-ups once sending is resumed. Running this
+  # scheduler too is safe for outreach follow-ups: both hold the shared
+  # outreach lease (outreach_batches), so a follow-up is never sent twice.
+  # What the scheduler profile still adds: the 08:55 IST weekday reply scan
+  # (also the legacy IMAP_* mailbox), Sunday lead ingestion and the optional
+  # WARMUP_ENABLED warm-up send. OFF by default via a profile; turn it on with:
   #   docker compose --profile scheduler up -d scheduler
   scheduler:
     <<: *app

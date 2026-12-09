@@ -13,6 +13,7 @@ import re
 from pathlib import Path
 
 from analyzer import design_review, visuals
+from analyzer.ai_switch import AIDisabled, ai_enabled, require_ai
 from importer import email_images
 from analyzer.visuals import generate_audit_screenshot
 from urllib.parse import urlparse
@@ -31,6 +32,7 @@ _CHROME_SELECTOR = re.compile(
     r"|onetrust|cookiebot|cookieconsent|intercom|tawk|livechat|zendesk|hubspot-messages"
 )
 _NO_VERIFIED = "no flaw with a verified screenshot"
+_AI_OFF_REASON = "vision check skipped: AI is off (AI_CALLS_ENABLED=false), so the screenshot is not verified"
 _ERROR_MAX = 300
 
 _task: asyncio.Task | None = None
@@ -116,6 +118,10 @@ async def verify_shots(shots: list[dict], judge) -> tuple[list[dict], list[dict]
         except Exception as exc:
             drop(f"the image could not be prepared for email ({type(exc).__name__}), so no box can be shown")
             continue
+        if not ai_enabled():
+            # Fail closed: the paid vision check is off, so nothing is verified.
+            drop(_AI_OFF_REASON)
+            continue
         try:
             confirmed = await asyncio.to_thread(judge, image, desc)
         except Exception as exc:  # fail closed
@@ -154,6 +160,10 @@ async def audit_one(lead: dict, capture=generate_audit_screenshot,
     def result(status, shots=None, dropped=None, error=None):
         return {"audit_status": status, "flaw_shots": shots or [],
                 "dropped_shots": dropped or [], "audit_error": error}
+
+    # No verdict without the paid vision check: refuse (AIDisabled) rather than
+    # return a text_only / no_flaws result that would replace a real one.
+    require_ai()
 
     domain = (lead.get("domain") or "").strip().lower()
     if not domain:
@@ -200,8 +210,8 @@ async def _run(lead_ids: list[int], capture, judge) -> None:
     try:
         try:
             for lead_id in lead_ids:
-                if _cancel:
-                    break
+                if _cancel or not ai_enabled():
+                    break  # AI off: the finally below gives each lead its earlier audit back
                 lead = import_store.get_lead(lead_id)
                 if not lead or lead.get("audit_status") != "queued":
                     continue
@@ -215,6 +225,8 @@ async def _run(lead_ids: list[int], capture, judge) -> None:
                 try:
                     res = await asyncio.wait_for(
                         audit_one(lead, capture=capture, judge=judge), timeout=AUDIT_TIMEOUT_S)
+                except AIDisabled:
+                    break  # no verdict is written; the finally restores this lead
                 except asyncio.TimeoutError:
                     res = {"audit_status": "failed", "flaw_shots": [],
                            "audit_error": f"the audit took longer than {AUDIT_TIMEOUT_S} seconds and was stopped"}
@@ -255,6 +267,9 @@ def start_audit(lead_ids: list[int], *, capture=generate_audit_screenshot, judge
     """Queue eligible leads (status ready/drafted) and start the single background run.
     Returns False if a run is already active or nothing is eligible. Call from the event loop."""
     global _task, _running, _cancel
+    # AI off: raise AIDisabled before anything is queued or written, so a done
+    # (or designed) lead keeps its verified shots and draft (the route answers 409).
+    require_ai()
     if _running:
         return False
     eligible, prior = [], {}

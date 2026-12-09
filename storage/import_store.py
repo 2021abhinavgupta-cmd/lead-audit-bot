@@ -74,6 +74,7 @@ def create_batch(filename: str, leads: list[dict]) -> int:
 
 
 def list_batches() -> list[dict]:
+    """Batches newest first; status_counts leave out archived (off target) leads (D3)."""
     conn = _connect()
     try:
         batches = [dict(r) for r in conn.execute("SELECT * FROM import_batches ORDER BY id DESC")]
@@ -81,7 +82,8 @@ def list_batches() -> list[dict]:
             batch["status_counts"] = {
                 r["status"]: r["n"]
                 for r in conn.execute(
-                    "SELECT status, COUNT(*) AS n FROM import_leads WHERE batch_id = ? GROUP BY status",
+                    "SELECT status, COUNT(*) AS n FROM import_leads WHERE batch_id = ? AND archived_at IS NULL "
+                    "GROUP BY status",
                     (batch["id"],),
                 )
             }
@@ -101,9 +103,14 @@ def get_lead(lead_id: int) -> dict | None:
 
 def list_leads(
     batch_id: int, *, status=None, skip_reason=None, industry=None, seniority=None,
-    state=None, q=None, audit_status=None, limit: int = 50, offset: int = 0,
+    state=None, q=None, audit_status=None, include_archived: bool = False,
+    limit: int = 50, offset: int = 0,
 ) -> dict:
+    """One page of a batch's leads. Archived (off target) leads are left out
+    unless include_archived=True (owner rule D3: archived, never deleted)."""
     where, params = ["batch_id = ?"], [batch_id]
+    if not include_archived:
+        where.append("archived_at IS NULL")
     for column, value in (
         ("status", status), ("skip_reason", skip_reason), ("industry", industry),
         ("person_seniority", seniority), ("state", state),
@@ -141,12 +148,13 @@ def batch_exists(batch_id: int) -> bool:
 
 
 def next_leads_to_audit(batch_id: int, limit: int) -> list[int]:
-    """Ids of the first `limit` leads of the batch that are ready and not yet audited, by id."""
+    """Ids of the first `limit` leads of the batch that are ready, not yet audited
+    and not archived, by id."""
     conn = _connect()
     try:
         rows = conn.execute(
             "SELECT id FROM import_leads WHERE batch_id = ? AND status = 'ready' "
-            "AND audit_status = 'none' ORDER BY id LIMIT ?",
+            "AND audit_status = 'none' AND archived_at IS NULL ORDER BY id LIMIT ?",
             (batch_id, limit),
         ).fetchall()
         return [r["id"] for r in rows]
@@ -155,15 +163,16 @@ def next_leads_to_audit(batch_id: int, limit: int) -> list[int]:
 
 
 def lead_ids_in_batch(batch_id: int, lead_ids: list[int], statuses: tuple | None = None) -> list[int]:
-    """The given ids that belong to the batch (and, if given, have one of `statuses`),
-    de-duplicated, in the order given."""
+    """The given ids that belong to the batch, are not archived (and, if given,
+    have one of `statuses`), de-duplicated, in the order given."""
     wanted = list(dict.fromkeys(lead_ids))
     if not wanted:
         return []
     conn = _connect()
     try:
         marks = ", ".join("?" * len(wanted))
-        sql, params = f"SELECT id FROM import_leads WHERE batch_id = ? AND id IN ({marks})", [batch_id, *wanted]
+        sql = f"SELECT id FROM import_leads WHERE batch_id = ? AND id IN ({marks}) AND archived_at IS NULL"
+        params = [batch_id, *wanted]
         if statuses:
             sql += f" AND status IN ({', '.join('?' * len(statuses))})"
             params.extend(statuses)
@@ -174,6 +183,7 @@ def lead_ids_in_batch(batch_id: int, lead_ids: list[int], statuses: tuple | None
 
 
 def facets(batch_id: int) -> dict:
+    """Filter counts for a batch, archived (off target) leads left out like list_leads."""
     out = {}
     conn = _connect()
     try:
@@ -184,7 +194,7 @@ def facets(batch_id: int) -> dict:
         ):
             rows = conn.execute(
                 f"SELECT {column} AS v, COUNT(*) AS n FROM import_leads "
-                f"WHERE batch_id = ? AND {column} IS NOT NULL AND {column} != '' "
+                f"WHERE batch_id = ? AND archived_at IS NULL AND {column} IS NOT NULL AND {column} != '' "
                 f"GROUP BY {column} ORDER BY n DESC, v",
                 (batch_id,),
             )
@@ -224,6 +234,53 @@ def update_lead(lead_id: int, *, only_if_status: tuple | None = None,
         changed = conn.execute(sql, params).rowcount > 0
         conn.commit()
         return changed
+    finally:
+        conn.close()
+
+
+def archive_lead(lead_id: int, reason: str) -> bool:
+    """Archive an import lead as off target (one of outreach.leads.ARCHIVE_REASONS).
+    The row and its data stay; it leaves default lists and sends. True if a row changed."""
+    from outreach.leads import ARCHIVE_REASONS
+
+    if reason not in ARCHIVE_REASONS:
+        raise ValueError(f"Unknown archive reason: {reason!r}")
+    conn = _connect()
+    try:
+        changed = conn.execute(
+            "UPDATE import_leads SET archived_reason = ?, archived_at = ? WHERE id = ?",
+            (reason, now_sql(), lead_id),
+        ).rowcount > 0
+        conn.commit()
+        return changed
+    finally:
+        conn.close()
+
+
+def unarchive_lead(lead_id: int) -> bool:
+    """Undo archive_lead. True if a row changed."""
+    conn = _connect()
+    try:
+        changed = conn.execute(
+            "UPDATE import_leads SET archived_reason = NULL, archived_at = NULL WHERE id = ?",
+            (lead_id,),
+        ).rowcount > 0
+        conn.commit()
+        return changed
+    finally:
+        conn.close()
+
+
+def unarchived_targeting_rows() -> list[dict]:
+    """id, person_name, organization, industry and status of every import lead
+    that is not archived, by id: what the off target preview reads."""
+    conn = _connect()
+    try:
+        rows = conn.execute(
+            "SELECT id, person_name, organization, industry, status FROM import_leads "
+            "WHERE archived_at IS NULL ORDER BY id"
+        ).fetchall()
+        return [dict(r) for r in rows]
     finally:
         conn.close()
 

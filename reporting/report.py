@@ -185,7 +185,7 @@ def render_html(report: dict) -> str:
         "<li>We found nothing we could confirm as a clear strength from measurements alone.</li>")
     pages.append(
         f'<section class="page"><p class="kicker">The short version</p>'
-        f'<h1>{len(findings)} thing{"s" if len(findings) != 1 else ""} worth fixing</h1>'
+        f'<h1>{theme._digits(f"{len(findings)} thing" + ("s" if len(findings) != 1 else "") + " worth fixing")}</h1>'
         f'<p style="max-width:150mm">We looked at your home page the way a new visitor would, on a desktop and on a '
         f'phone, and measured what we saw. Every point below rests on a number or a screenshot, not on opinion.</p>'
         f'<div class="cols" style="margin-top:8mm"><div class="box"><h4>Do these first</h4>'

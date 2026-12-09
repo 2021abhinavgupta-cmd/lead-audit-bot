@@ -17,8 +17,12 @@ class SESSender(BaseSender):
 
     provider_name = "SES"
 
-    def __init__(self):
-        super().__init__(from_email=config.FROM_EMAIL)
+    def __init__(self, from_email: str | None = None, *, from_name: str = "", reply_to: str = ""):
+        # from_email lets SES send as the outreach address (its domain must be
+        # verified in SES). No argument keeps the legacy FROM_EMAIL behaviour.
+        super().__init__(
+            from_email=from_email or config.FROM_EMAIL, from_name=from_name, reply_to=reply_to,
+        )
         self.client = boto3.client(
             "ses",
             region_name=config.AWS_REGION,

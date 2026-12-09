@@ -26,6 +26,7 @@ _HAS_AI_KEY = bool(config.ANTHROPIC_API_KEY or config.GEMINI_API_KEY or config.O
 
 
 @pytest.mark.integration
+@pytest.mark.live_ai
 @pytest.mark.skipif(not _HAS_AI_KEY, reason="No AI provider API key configured (ANTHROPIC/GEMINI/OPENAI_API_KEY)")
 async def test_full_audit_pipeline():
     image_path, html_content, extra_audit_data = await generate_audit_screenshot(TEST_URL, TEST_COMPANY)

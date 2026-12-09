@@ -33,9 +33,10 @@ class FakeIMAP:
     messages: list = []
     instances: list = []
 
-    def __init__(self, host, port):
+    def __init__(self, host, port, **kw):
         self.host = host
         self.port = port
+        self.kw = kw
         self.logged_in_as = None
         self.selected = None
         self.readonly = None
@@ -58,7 +59,7 @@ class FakeIMAP:
     def fetch(self, number, command):
         self.fetch_commands.append(command)
         raw = FakeIMAP.messages[int(number) - 1]
-        return ("OK", [(b"1 (BODY[HEADER]", raw), b")"])
+        return ("OK", [(f"{int(number)} (BODY[HEADER]".encode(), raw), b")"])
 
     def logout(self):
         self.logged_out = True
@@ -379,7 +380,12 @@ def test_one_unparseable_message_does_not_abort_the_scan(imap, temp_db, monkeypa
 
     monkeypatch.setattr(FakeIMAP, "fetch", flaky_fetch)
 
-    assert check_replies()["replies"] == 1, "a bad message must not cost us the good ones"
+    # The good reply is still recorded, but the scan is not "ok" any more
+    # (Task 9 review): a message that could not be read might be a reply,
+    # so the follow-up must not rely on this scan.
+    with pytest.raises(Exception, match="1 message failed"):
+        check_replies()
+    assert temp_db.get_email_history()[0]["replied"] is True, "a bad message must not cost us the good ones"
 
 
 def test_unconfigured_imap_explains_itself(monkeypatch):

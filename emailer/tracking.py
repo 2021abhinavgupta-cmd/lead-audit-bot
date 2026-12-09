@@ -25,8 +25,36 @@ No extra column, no plumbing, and the two can't fall out of sync.
 """
 
 import hashlib
+import threading
+from collections import OrderedDict
 
 import config
+
+# Tracking IDs whose pixel was put into a message this process built (see
+# pixel_html). db.log_email reads it to record email_history.open_tracked, so
+# an open rate is only ever computed over sends that really carried a pixel.
+# Bounded: the send is logged right after the message is built.
+_EMBEDDED: "OrderedDict[str, None]" = OrderedDict()
+_EMBEDDED_MAX = 10_000
+_EMBEDDED_LOCK = threading.Lock()
+
+
+def _mark_embedded(tracking_id: str) -> None:
+    with _EMBEDDED_LOCK:
+        _EMBEDDED[tracking_id] = None
+        _EMBEDDED.move_to_end(tracking_id)
+        while len(_EMBEDDED) > _EMBEDDED_MAX:
+            _EMBEDDED.popitem(last=False)
+
+
+def was_embedded(message_id: str) -> bool:
+    """True when this process built a message with this Message-ID that
+    carries the tracking pixel."""
+    tracking_id = tracking_id_for(message_id or "")
+    if not tracking_id:
+        return False
+    with _EMBEDDED_LOCK:
+        return tracking_id in _EMBEDDED
 
 # A 1x1 fully transparent GIF — the smallest valid image that renders as
 # nothing. 43 bytes.
@@ -89,6 +117,7 @@ def pixel_html(tracking_id: str) -> str:
     if not url:
         return ""
 
+    _mark_embedded(tracking_id)
     return f'<img src="{url}" width="1" height="1" border="0" alt="">'
 
 

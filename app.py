@@ -3,19 +3,21 @@ import functools
 import html as _html
 import os
 import random
+import hmac
 import re
 import time
+import sqlite3
 import uuid
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, Literal
 from urllib.parse import quote as _urlquote
-from fastapi import FastAPI, HTTPException, BackgroundTasks, Header, Depends, Request, Query
+from fastapi import FastAPI, HTTPException, BackgroundTasks, Header, Depends, Request, Query, Body, Path
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool, StrictInt
 
 import config
 from scrapers.google_maps import GoogleMapsScraper
@@ -24,8 +26,12 @@ from scrapers.krishi_maharashtra import KrishiMaharashtraScraper
 from scrapers.apollo_free import ApolloFreeScraper, ApolloError
 from scrapers.website import WebsiteScraper
 from scrapers.instagram import InstagramScraper
+from analyzer import ai_switch
 from analyzer.ai_audit import AIAuditor
+from analyzer.ai_switch import AIDisabled
 from emailer import get_sender
+from emailer import send_guard
+from emailer import prep_lock
 from emailer.tracking import TRANSPARENT_GIF, hash_ip, looks_automated
 from enrichment.decision_maker import DecisionMaker
 from analyzer.visuals import (
@@ -54,6 +60,16 @@ from importer import service as import_service
 from importer import send_policy as import_send_policy
 from importer import audit_runner
 from importer import presend_gate
+from outreach import audits as outreach_audits
+from outreach import store as outreach_store
+from outreach import service as outreach_service
+from outreach import runner as outreach_runner
+from outreach import sequence as outreach_sequence
+from outreach import analytics as outreach_analytics
+from outreach import leads as outreach_leads_rules
+from outreach import prospect as outreach_prospect
+from outreach import sheet_import as outreach_sheet_import
+from outreach import suggest as outreach_suggest
 from reporting import collect as reporting_collect
 from reporting import report as reporting_report
 from reporting import social_pdf as reporting_social_pdf
@@ -71,10 +87,221 @@ async def _lifespan(_app: FastAPI):
         await asyncio.to_thread(audit_runner.reset_stale_running)
     except Exception as e:
         print(f"[Import] Could not reset stale audit state: {e}")
-    yield
+    # Outreach leads a crashed process left mid send (sending_1) are never
+    # re-queued: failed, or check_delivery when History shows a send.
+    try:
+        await asyncio.to_thread(outreach_runner.reset_interrupted)
+    except Exception as e:
+        print(f"[Outreach] Could not settle interrupted sends: {e}")
+    # Env vars can change across a restart: if sending is on but the outreach
+    # sender is no longer ready (or this process sends as another address),
+    # pause it now and log why.
+    try:
+        await asyncio.to_thread(send_guard.pause_if_not_ready, _sender_address(ses))
+    except Exception as e:
+        print(f"[SendGuard] Readiness check at startup failed: {e}")
+    # Outreach audit screenshots used to live inside the public /screenshots
+    # folder; move any that are still there to the private folder.
+    try:
+        await asyncio.to_thread(outreach_audits.migrate_legacy_screenshots)
+    except Exception as e:
+        print(f"[Outreach] Could not move legacy audit screenshots: {e}")
+    poller = asyncio.get_running_loop().create_task(_reply_poller())
+    followups = asyncio.get_running_loop().create_task(_followup_job())
+    try:
+        yield
+    finally:
+        poller.cancel()
+        followups.cancel()
+
+
+def _reply_poll_minutes() -> int:
+    try:
+        return max(0, int(getattr(config, "REPLY_POLL_MINUTES", 15) or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+async def _reply_poller(*, check=None, sleep=asyncio.sleep) -> None:
+    """Scan the reply mailboxes every REPLY_POLL_MINUTES while the outreach
+    IMAP mailbox is configured, so a reply tags its lead "Replied - Manual"
+    within minutes (0 or no outreach mailbox: returns at once). Waits first,
+    then scans, in a thread. Never raises except when cancelled (shutdown).
+    The follow-up does not rely on this: it scans right before every send."""
+    from emailer import reply_checker
+
+    minutes = _reply_poll_minutes()
+    try:
+        configured = "outreach" in reply_checker.mailbox_labels()
+    except Exception:
+        configured = False
+    if minutes <= 0 or not configured:
+        print("[Replies] In-app reply polling is off "
+              + ("(REPLY_POLL_MINUTES is 0)." if minutes <= 0 else "(the outreach mailbox is not configured)."))
+        return
+    run = check or reply_checker.check_replies
+    print(f"[Replies] In-app reply polling every {minutes} minutes.")
+    while True:
+        await sleep(minutes * 60)
+        try:
+            await asyncio.to_thread(run)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            print(f"[Replies] In-app reply poll failed (will retry): {e}")
+
+
+def _run_followups_in_app() -> dict:
+    """One follow-up run with the app's own sender (blocking; the job runs it
+    in a thread). Holds the shared outreach lease like every run."""
+    return outreach_sequence.run_due_followups(sender=ses)
+
+
+def _now_ist() -> datetime:
+    return datetime.now(outreach_sequence.IST)
+
+
+# The longest single wait of the follow-up job: it re-reads the clock at least
+# this often, so a laptop that slept through 10:30 runs as soon as it wakes.
+FOLLOWUP_JOB_MAX_SLEEP_S = 300
+
+
+async def _followup_job(*, run=None, now=None, sleep=asyncio.sleep) -> None:
+    """The outreach day 4 follow-up job inside the web process
+    (OUTREACH_FOLLOWUPS_IN_APP, default on), because the default laptop deploy
+    runs no scheduler container. Same times as scheduler.py: 10:30 and 15:30
+    IST on weekdays, and a run skipped as busy (another process holds the
+    outreach lease: a day 1 batch, the Send due follow-ups button, or a
+    scheduler container doing the same job) is retried every 15 minutes
+    until 18:00 IST. run_due_followups itself refuses while paused, outside
+    sending hours and when the reply scan fails, and the lease means it can
+    never double send. Never raises except when cancelled (shutdown)."""
+    if not getattr(config, "OUTREACH_FOLLOWUPS_IN_APP", True):
+        print("[Outreach] In-app follow-up job is off (OUTREACH_FOLLOWUPS_IN_APP); "
+              "only the scheduler or the Send due follow-ups button sends them.")
+        return
+    run = run or _run_followups_in_app
+    now = now or _now_ist
+    retry_at = None
+    print("[Outreach] In-app follow-up job: weekdays at 10:30 and 15:30 IST.")
+    while True:
+        target = outreach_sequence.next_followup_run(now())
+        if retry_at is not None and retry_at < target:
+            target = retry_at
+        while True:
+            left = (target - now()).total_seconds()
+            if left <= 0:
+                break
+            await sleep(min(left, FOLLOWUP_JOB_MAX_SLEEP_S))
+        retry_at = None
+        # The flag the follow-ups route reports ("running"), so the Outreach
+        # button shows this run and a click meanwhile answers 409. Cleared
+        # only when this job set it (a run the button started keeps its own).
+        mine = not outreach_sequence._route_running
+        if mine:
+            outreach_sequence._route_running = True
+        try:
+            summary = await asyncio.to_thread(run)
+            print(f"[Outreach] In-app follow-up run: {summary}")
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            print(f"[Outreach] In-app follow-up run failed (will run again at the next time): {e}")
+            continue
+        finally:
+            if mine:
+                outreach_sequence._route_running = False
+        if isinstance(summary, dict) and summary.get("skipped") == "busy":
+            retry_at = outreach_sequence.busy_retry_at(now())
+            if retry_at is None:
+                print("[Outreach] Follow-ups were busy; no retry after 18:00 IST, the next run picks them up.")
 
 
 app = FastAPI(title="Lead Audit Bot Web App", lifespan=_lifespan)
+
+
+@app.exception_handler(AIDisabled)
+async def _ai_disabled_handler(request: Request, exc: AIDisabled):
+    """AI_CALLS_ENABLED is off (owner decision D8): any route whose work needs a
+    paid AI call answers 409 ai_disabled instead of a 500 or a silent empty
+    result. The refusal comes from the provider call helpers (analyzer/ai_switch.py)."""
+    return JSONResponse(status_code=409, content={"detail": exc.to_detail()})
+
+
+# Request body size limits, checked before the body is read: by Content-Length
+# when it is sent, else by counting the streamed body (buffered up to the
+# limit, then handed to the app). Larger bodies get 413.
+BODY_LIMIT_DEFAULT = 1 * 1024 * 1024
+BODY_LIMITS = (
+    # base64 of a 5 MB screenshot plus the JSON around it
+    (re.compile(r"^/api/outreach/leads/\d+/audit/screenshots/?$"), 8 * 1024 * 1024),
+    # the CSV import sends up to 5.3M characters of CSV text inside JSON
+    (re.compile(r"^/api/import/upload/?$"), 16 * 1024 * 1024),
+)
+
+
+def body_limit_for(path: str) -> int:
+    for pattern, limit in BODY_LIMITS:
+        if pattern.match(path or ""):
+            return limit
+    return BODY_LIMIT_DEFAULT
+
+
+class BodySizeLimitMiddleware:
+    def __init__(self, app):
+        self.app = app
+
+    @staticmethod
+    async def _reject(scope, receive, send, limit: int, status: int = 413):
+        from fastapi.responses import JSONResponse
+        message = ("The request body is too large." if status == 413 else "Bad Content-Length header.")
+        response = JSONResponse(status_code=status, content={"detail": {
+            "message": message, "code": "body_too_large" if status == 413 else "bad_content_length",
+            "limit_bytes": limit}})
+        await response(scope, receive, send)
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            return await self.app(scope, receive, send)
+        limit = body_limit_for(scope.get("path", ""))
+        length = None
+        for name, value in scope.get("headers") or []:
+            if name == b"content-length":
+                length = value
+                break
+        if length is not None:
+            try:
+                declared = int(length)
+            except ValueError:
+                return await self._reject(scope, receive, send, limit, status=400)
+            if declared > limit:
+                return await self._reject(scope, receive, send, limit)
+            return await self.app(scope, receive, send)
+
+        # No Content-Length (chunked): read the body up to the limit first.
+        messages, total = [], 0
+        while True:
+            message = await receive()
+            if message["type"] != "http.request":
+                messages.append(message)
+                break
+            total += len(message.get("body", b""))
+            if total > limit:
+                return await self._reject(scope, receive, send, limit)
+            messages.append(message)
+            if not message.get("more_body", False):
+                break
+
+        async def replay():
+            if messages:
+                return messages.pop(0)
+            return await receive()
+
+        return await self.app(scope, replay, send)
+
+
+# Added before CORS so CORS stays the outer layer and a 413 still carries its headers.
+app.add_middleware(BodySizeLimitMiddleware)
 
 app.add_middleware(
     CORSMiddleware,
@@ -92,15 +319,85 @@ if not config.API_KEY:
     )
 
 
-async def require_api_key(x_api_key: str | None = Header(default=None)) -> None:
+if config.OUTREACH_PREP_API_KEY and config.OUTREACH_PREP_API_KEY == config.API_KEY:
+    print(
+        "[Auth] WARNING: OUTREACH_PREP_API_KEY equals API_KEY. The prep key equals the main key; "
+        "the weekly job would have full access. Give it its own value."
+    )
+
+
+def _prep_key_misconfigured() -> bool:
+    return bool(config.OUTREACH_PREP_API_KEY) and config.OUTREACH_PREP_API_KEY == config.API_KEY
+
+
+# The weekly prep job's key (config.OUTREACH_PREP_API_KEY) may call only these
+# method and path pairs. Anything else is 403, so a run that misuses the prep
+# key still cannot send, change the cap or pause state, or reach other routes.
+# This limits the prep key only. The job's browser can still load the app
+# itself (the SPA at / carries the main key in its bundle, VITE_API_KEY), and
+# blocking the app's origins in the browser MCP is a soft layer. The server
+# side guard against that is the prep lock (emailer/prep_lock.py,
+# refuse_while_prep_locked below): the launcher turns it on through the 8th
+# route here, and while it is on no key can send or change sending state.
+PREP_KEY_ROUTES = (
+    ("GET", re.compile(r"^/api/outreach/meta$")),
+    ("GET", re.compile(r"^/api/sending/status$")),
+    ("GET", re.compile(r"^/api/outreach/leads$")),
+    ("GET", re.compile(r"^/api/outreach/leads/[0-9]+/audit$")),
+    ("PUT", re.compile(r"^/api/outreach/leads/[0-9]+/audit$")),
+    ("POST", re.compile(r"^/api/outreach/leads/[0-9]+/audit/screenshots$")),
+    ("POST", re.compile(r"^/api/outreach/leads/[0-9]+/queue$")),
+    # Set or clear the prep lock: the launcher scripts only (deploy/prep_launcher.py),
+    # never the Claude run's client (deploy/outreach_prep_client.py has no such call).
+    ("POST", re.compile(r"^/api/outreach/prep-lock$")),
+)
+
+
+def _prep_key_allows(method: str, path: str) -> bool:
+    return any(method == m and rx.match(path) for m, rx in PREP_KEY_ROUTES)
+
+
+async def require_api_key(request: Request, x_api_key: str | None = Header(default=None)) -> None:
     """
     Gate on X-API-Key. No-op (open) if API_KEY isn't configured, so local dev
     without a .env still works — but that means auth is OFF until you set it.
+    The optional prep key is accepted on PREP_KEY_ROUTES only (403 elsewhere).
     """
+    prep = config.OUTREACH_PREP_API_KEY
+    if prep and prep != config.API_KEY and x_api_key and hmac.compare_digest(x_api_key.encode(), prep.encode()):
+        if _prep_key_allows(request.method, request.scope.get("path", "")):
+            return
+        raise HTTPException(status_code=403, detail={
+            "message": "This key can only read leads and save audits; it cannot do that.",
+            "code": "prep_key_forbidden"})
     if not config.API_KEY:
         return
     if x_api_key != config.API_KEY:
         raise HTTPException(status_code=401, detail="Missing or invalid X-API-Key header")
+
+
+def _is_prep_key(x_api_key: str | None) -> bool:
+    """True only for the configured prep key, and only when it differs from
+    the main key (otherwise the two cannot be told apart)."""
+    prep = config.OUTREACH_PREP_API_KEY
+    return bool(prep and prep != config.API_KEY and x_api_key
+                and hmac.compare_digest(x_api_key.encode(), prep.encode()))
+
+
+def _refuse_if_prep_locked() -> None:
+    """423 prep_running while the weekly prep job's lock is on
+    (emailer/prep_lock.py), for any key. The one check every route that sends,
+    starts sending or changes sending, cap or delivery state runs: through
+    the refuse_while_prep_locked dependency, or called in the route where only
+    part of it is locked (resume, the confirmed off target archive)."""
+    if prep_lock.is_on():
+        raise HTTPException(status_code=423, detail=prep_lock.refusal_detail())
+
+
+async def refuse_while_prep_locked() -> None:
+    """Dependency form of _refuse_if_prep_locked (declare it after the auth
+    dependency, so a bad key still gets 401 first)."""
+    await asyncio.to_thread(_refuse_if_prep_locked)
 
 
 # In-memory sliding-window rate limiter, keyed by API key (or "anonymous" if
@@ -901,6 +1198,9 @@ async def audit_lead(
     _auth: None = Depends(require_api_key),
     _rl: None = Depends(rate_limit(5, 60)),
 ):
+    # The audit always ends in an AI draft: refuse before the minutes long
+    # capture rather than after it (the provider helpers refuse too).
+    ai_switch.require_ai()
     if req.async_mode and req.website:
         # Fire the real work as a detached task and return immediately —
         # see AuditRequest.async_mode's docstring for why. A fresh,
@@ -1209,7 +1509,7 @@ async def _audit_lead_impl(req: AuditRequest, background_tasks: BackgroundTasks)
         result = {
             "email": email,
             "extra_emails": extra_emails,
-            "sender_email": config.FROM_EMAIL,
+            "sender_email": _sender_address(ses),
             "subject": subject,
             "body": body,
             "page_speed_score": web_data.page_speed_score,
@@ -1237,6 +1537,8 @@ async def _audit_lead_impl(req: AuditRequest, background_tasks: BackgroundTasks)
         if req.website:
             _audit_cache_set(req.website, result)
         return result
+    except AIDisabled:
+        raise  # 409 ai_disabled (the app handler), not a 500
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
     finally:
@@ -1391,6 +1693,56 @@ def _enforce_presend_gate(to_email: str, subject: str, body: str) -> None:
         })
 
 
+async def _guard_send(from_email: str, to_email: str, kind: str, reply_to: str | None = None,
+                      daily_cap_message=None) -> None:
+    """The global send guard, first thing in every send route: 423 while
+    sending is paused, 409 for a From (or Reply-To) the guard will not allow,
+    429 at the weekly or daily cap. Runs before any claim or Sheets read, so a
+    refusal changes nothing. `daily_cap_message(sent, limit)` keeps a route's
+    existing plain-string daily cap answer (the frontends match its words)."""
+    try:
+        await asyncio.to_thread(send_guard.check, from_email, to_email, kind=kind, reply_to=reply_to)
+    except send_guard.SendRefused as e:
+        if e.code == "daily_cap" and daily_cap_message is not None:
+            raise HTTPException(
+                status_code=429,
+                detail=daily_cap_message(e.extra.get("sent", 0), e.extra.get("limit", config.DAILY_EMAIL_LIMIT)),
+            )
+        raise HTTPException(status_code=e.http_status, detail=e.to_detail())
+
+
+async def _guard_legacy_route(to_email: str, sector: str = "") -> None:
+    """409 legacy_cold_disabled when a legacy route would cold email someone
+    who has never replied (emailer/send_guard.check_legacy_route)."""
+    try:
+        await asyncio.to_thread(send_guard.check_legacy_route, to_email, sector=sector or "")
+    except send_guard.SendRefused as e:
+        raise HTTPException(status_code=e.http_status, detail=e.to_detail())
+
+
+def _send_daily_cap_message(sent: int, limit: int) -> str:
+    return (
+        f"Daily sending limit reached ({sent}/{limit} in the last 24h). "
+        "This cap protects sender reputation while the domain warms up — raise DAILY_EMAIL_LIMIT "
+        "gradually once Postmaster Tools shows spam placement improving."
+    )
+
+
+def _followup_daily_cap_message(sent: int, limit: int) -> str:
+    return f"Daily sending limit reached ({sent}/{limit} in the last 24h)."
+
+
+def _sender_address(sender) -> str:
+    """The From a sender will use (tests swap in fakes without one)."""
+    return getattr(sender, "from_email", None) or config.FROM_EMAIL or ""
+
+
+def _sender_reply_to(sender) -> str:
+    """Where replies to this sender land: the address shown as the contact on
+    PDFs, cards and designed emails (the outreach mailbox once configured)."""
+    return getattr(sender, "reply_to", None) or _sender_address(sender)
+
+
 async def _prepare_import_send(req: SendRequest) -> tuple[dict, list[tuple[str, bytes]] | None]:
     """
     Load an import lead and apply every import gate; raise HTTPException on a
@@ -1426,9 +1778,15 @@ async def send_email(
     req: SendRequest,
     background_tasks: BackgroundTasks,
     _auth: None = Depends(require_api_key),
+    _prep: None = Depends(refuse_while_prep_locked),
     _rl: None = Depends(rate_limit(10, 60)),
 ):
     try:
+        # Global pause / sender identity first: before the cap check and,
+        # above all, before an import lead is claimed approved -> sent.
+        await _guard_send(_sender_address(ses), req.email, "first_touch", _sender_reply_to(ses),
+                          daily_cap_message=_send_daily_cap_message)
+
         # Enforce the daily sending cap HERE, because this is the only path
         # emails actually go out on. main.py's batch loop has its own
         # DAILY_EMAIL_LIMIT check, but that loop only ever drafts (its
@@ -1441,11 +1799,7 @@ async def send_email(
         if sent_today >= config.DAILY_EMAIL_LIMIT:
             raise HTTPException(
                 status_code=429,
-                detail=(
-                    f"Daily sending limit reached ({sent_today}/{config.DAILY_EMAIL_LIMIT} in the last 24h). "
-                    "This cap protects sender reputation while the domain warms up — raise DAILY_EMAIL_LIMIT "
-                    "gradually once Postmaster Tools shows spam placement improving."
-                ),
+                detail=_send_daily_cap_message(sent_today, config.DAILY_EMAIL_LIMIT),
             )
 
         # CSV Import page sends: load the stored lead and apply the import
@@ -1478,6 +1832,12 @@ async def send_email(
         # cite findings that are no longer true. Both now need one explicit
         # acknowledgement rather than passing silently.
         draft = None if import_lead is not None else await asyncio.to_thread(db.get_draft_by_website, req.website)
+
+        # Legacy routes cannot cold email (cold first touches go through the
+        # Outreach tab). Before the claim below, so a refused import lead
+        # stays approved. Import leads have no sector.
+        await _guard_legacy_route(send_to, (draft or {}).get("sector") or "")
+
         if draft and not req.acknowledge_warnings:
             blockers = list(draft.get("review_warnings") or [])
 
@@ -1511,6 +1871,9 @@ async def send_email(
             [] if import_lead is not None
             else await asyncio.to_thread(_clean_extra_recipients, req.extra_emails, draft, send_to)
         )
+        # Everyone on the To line is a recipient: none of them may be cold.
+        for extra_address in extra_to:
+            await _guard_legacy_route(extra_address, (draft or {}).get("sector") or "")
 
         # Use existing screenshots (same collision-safe names
         # generate_audit_screenshot wrote). All three captures are attached
@@ -1590,6 +1953,19 @@ async def send_email(
                     closeup_image_path=closeup_image_path,
                     **extra_kwargs,
                 )
+        except send_guard.SendRefused as refused:
+            # Paused (or the From changed) between the route guard and the
+            # transport: BaseSender refused before anything left. Nothing was
+            # sent, so an import lead goes back to approved, not failed.
+            if import_lead is not None:
+                try:
+                    await asyncio.to_thread(
+                        import_store.update_lead, import_lead["id"], only_if_status=("sent",),
+                        status="approved", sent_at=None, error=None,
+                    )
+                except Exception as db_error:
+                    print(f"[Send] Could not put import lead {import_lead['id']} back to approved: {db_error}")
+            raise HTTPException(status_code=refused.http_status, detail=refused.to_detail())
         except Exception as send_error:
             if import_lead is not None:   # IMPORT: keep the real transport error on the lead
                 try:
@@ -1649,24 +2025,33 @@ async def send_email(
                     import_send_policy.IMPORT_DESIGNED_VARIANT if designed
                     else import_send_policy.IMPORT_VARIANT
                 )
-            await asyncio.to_thread(
-                db.log_email, log_company, log_website, send_to, config.FROM_EMAIL,
-                send_subject, send_body, message_id=message_id,   # IMPORT
-                variant=variant_sent,
-                sector=(draft.get("sector") or "") if draft else "",
-                niche=(draft.get("niche") or "") if draft else "",
-                extra_emails=extra_to,
-            )
-
-            if import_lead is not None:   # IMPORT: link the history row (status was set to sent before sending)
-                history_row = await asyncio.to_thread(db.get_email_history_by_message_id, message_id)
+            # The email has gone out. From here on a bookkeeping error is
+            # printed, never turned into a failure: the caller must not be
+            # told "not sent" (and retry) for an email that was delivered.
+            try:
                 await asyncio.to_thread(
-                    import_store.update_lead, import_lead["id"],
-                    history_id=history_row["id"] if history_row else None,
+                    db.log_email, log_company, log_website, send_to, _sender_address(ses),
+                    send_subject, send_body, message_id=message_id,   # IMPORT
+                    variant=variant_sent,
+                    sector=(draft.get("sector") or "") if draft else "",
+                    niche=(draft.get("niche") or "") if draft else "",
+                    extra_emails=extra_to,
                 )
-            else:
-                # Remove from drafts since it's sent
-                await asyncio.to_thread(db.delete_draft_by_website, req.website)
+            except Exception as log_error:
+                print(f"[Send] Sent to {send_to} ({message_id}) but could not log the send: {log_error}")
+
+            try:
+                if import_lead is not None:   # IMPORT: link the history row (status was set to sent before sending)
+                    history_row = await asyncio.to_thread(db.get_email_history_by_message_id, message_id)
+                    await asyncio.to_thread(
+                        import_store.update_lead, import_lead["id"],
+                        history_id=history_row["id"] if history_row else None,
+                    )
+                else:
+                    # Remove from drafts since it's sent
+                    await asyncio.to_thread(db.delete_draft_by_website, req.website)
+            except Exception as bookkeeping_error:
+                print(f"[Send] Sent to {send_to} but the after-send update failed: {bookkeeping_error}")
 
             return {"status": "success"}
         else:
@@ -1833,6 +2218,13 @@ def _ses_delivery_stats() -> dict | None:
     return value
 
 
+def _reply_mailbox_labels() -> list[str]:
+    """Which reply mailboxes are configured (outreach and/or legacy)."""
+    from emailer.reply_checker import mailbox_labels
+
+    return mailbox_labels()
+
+
 @app.get("/api/history")
 async def get_history(_auth: None = Depends(require_api_key), _rl: None = Depends(rate_limit(120, 60))):
     try:
@@ -1844,7 +2236,7 @@ async def get_history(_auth: None = Depends(require_api_key), _rl: None = Depend
         return {
             "history": history,
             "tracking_enabled": bool(config.EMAIL_OPEN_TRACKING and config.APP_BASE_URL),
-            "reply_checking_enabled": bool(config.IMAP_HOST and config.IMAP_USER and config.IMAP_PASSWORD),
+            "reply_checking_enabled": bool(_reply_mailbox_labels()),
             # Reply rate per copy variant — the point of recording `variant`
             # at send time. Rows below the minimum-sends bar carry
             # enough_data: false and must not be read as a result yet.
@@ -1918,6 +2310,7 @@ class SendFollowupRequest(BaseModel):
 async def send_followup_route(
     req: SendFollowupRequest,
     _auth: None = Depends(require_api_key),
+    _prep: None = Depends(refuse_while_prep_locked),
     _rl: None = Depends(rate_limit(10, 60)),
 ):
     """
@@ -1926,9 +2319,12 @@ async def send_followup_route(
     history row itself rather than trusting them from the client — only
     the subject/body a human may have edited come from the request body.
     """
+    await _guard_send(_sender_address(ses), "", "followup", _sender_reply_to(ses),
+                      daily_cap_message=_followup_daily_cap_message)
+
     sent_today = await asyncio.to_thread(db.count_emails_sent_today)
     if sent_today >= config.DAILY_EMAIL_LIMIT:
-        raise HTTPException(status_code=429, detail=f"Daily sending limit reached ({sent_today}/{config.DAILY_EMAIL_LIMIT} in the last 24h).")
+        raise HTTPException(status_code=429, detail=_followup_daily_cap_message(sent_today, config.DAILY_EMAIL_LIMIT))
 
     original = await asyncio.to_thread(db.get_email_history_by_id, req.history_id)
     if not original:
@@ -1937,6 +2333,8 @@ async def send_followup_route(
     to_email = original.get("target_email", "")
     if not to_email:
         raise HTTPException(status_code=400, detail="That sent email has no recipient address on record.")
+
+    await _guard_legacy_route(to_email, original.get("sector") or "")
 
     _enforce_presend_gate(to_email, req.subject, req.body)
 
@@ -1949,6 +2347,11 @@ async def send_followup_route(
         raise HTTPException(status_code=500, detail=str(e))
 
     if not success:
+        # send_followup returns False for a guard refusal too (paused between
+        # the check above and the send, or during a retry wait). Ask the guard
+        # again so that case answers 423/409, not the suppression message.
+        await _guard_send(_sender_address(ses), to_email, "followup", _sender_reply_to(ses),
+                          daily_cap_message=_followup_daily_cap_message)
         raise HTTPException(status_code=400, detail="Send failed — recipient may be on the suppression list, or the transport rejected it. Check server logs.")
 
     await asyncio.to_thread(db.log_cost, "AWS SES", 0.0001, description=f"Follow-up to {to_email}")
@@ -1962,11 +2365,130 @@ async def send_followup_route(
     # category for filtering/counting purposes.
     await asyncio.to_thread(
         db.log_email, original.get("company", ""), original.get("website", ""),
-        to_email, config.FROM_EMAIL, req.subject, req.body,
+        to_email, _sender_address(ses), req.subject, req.body,
         variant="followup-ai", followup_of=req.history_id,
         sector=original.get("sector") or "", niche=original.get("niche") or "",
     )
     return {"status": "success"}
+
+
+class SendingPauseIn(BaseModel):
+    paused: bool
+
+
+def _day1_capacity() -> dict:
+    """followup_reserve and day1_remaining (outreach/sequence.day1_capacity):
+    the sends a day 1 batch may still use after holding back room for this
+    week's due follow-ups. None for both when they cannot be counted."""
+    try:
+        cap = outreach_sequence.day1_capacity()
+        return {"followup_reserve": cap["followup_reserve"], "day1_remaining": cap["day1_remaining"]}
+    except Exception as e:
+        print(f"[Outreach] Could not count the follow-up reserve: {e}")
+        return {"followup_reserve": None, "day1_remaining": None}
+
+
+def _sending_status(live_from) -> dict:
+    """send_guard.status plus the global AI switch, so the banner shown on
+    every tab can say "AI is off" without another request, and the day 1
+    room left after the follow-up reserve."""
+    return {**send_guard.status(live_from), "ai_enabled": ai_switch.ai_enabled(),
+            "prep_key_misconfigured": _prep_key_misconfigured(), **_day1_capacity(),
+            "prep_lock": prep_lock.state()}
+
+
+@app.get("/api/sending/status")
+async def sending_status(
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(rate_limit(120, 60)),
+):
+    """Global sending pause state, what blocks resuming, the outreach From,
+    and whether AI calls are on (ai_enabled, AI_CALLS_ENABLED)."""
+    return await asyncio.to_thread(_sending_status, _sender_address(ses))
+
+
+@app.post("/api/sending/pause")
+async def sending_pause(
+    req: SendingPauseIn,
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(rate_limit(10, 60)),
+):
+    """Pause (always allowed) or resume (409 outreach_not_ready with the
+    problems while the outreach sender is not set up, or while this process
+    still sends as another address and needs a restart). Returns the new status.
+    Resuming is refused (423 prep_running) while the weekly prep lock is on."""
+    if not req.paused:
+        await asyncio.to_thread(_refuse_if_prep_locked)
+    live_from = _sender_address(ses)
+    try:
+        await asyncio.to_thread(send_guard.set_paused, req.paused, live_from=live_from)
+    except send_guard.SendRefused as e:
+        raise HTTPException(status_code=409, detail=e.to_detail())
+    return await asyncio.to_thread(_sending_status, live_from)
+
+
+class PrepLockIn(BaseModel):
+    on: StrictBool
+    # The one time token "on" returned; needed to clear a live lock early.
+    token: str | None = Field(default=None, max_length=200)
+
+
+@app.post("/api/outreach/prep-lock")
+async def set_prep_lock(
+    req: PrepLockIn,
+    x_api_key: str | None = Header(default=None),
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(rate_limit(10, 60)),
+):
+    """Turn the weekly prep lock on (expires after OUTREACH_PREP_LOCK_HOURS)
+    or off. The prep key only, used by the launcher scripts around the claude
+    run (deploy/prep_launcher.py); any other key gets 403 prep_key_only, so
+    the main key in the frontend bundle can neither set nor clear it.
+    Turning it on returns a one time "token" (only its hash is kept);
+    clearing a live lock needs it (403 prep_lock_token), so the prep key
+    alone cannot unlock early; on while on is 409 prep_lock_active.
+    Returns the lock state."""
+    if not _is_prep_key(x_api_key):
+        raise HTTPException(status_code=403, detail={
+            "message": "Only the weekly prep launcher (the prep key) can set or clear the prep lock.",
+            "code": "prep_key_only"})
+    try:
+        return await asyncio.to_thread(prep_lock.set_lock, req.on, req.token)
+    except prep_lock.PrepLockError as e:
+        raise HTTPException(status_code=e.http_status, detail=e.to_detail())
+
+
+class WeeklyCapIn(BaseModel):
+    # StrictInt: true/false, "45" and 45.0 are 422, not silently coerced.
+    cap: StrictInt = Field(ge=1, le=500)
+
+
+@app.post("/api/sending/weekly-cap")
+async def sending_weekly_cap(
+    req: WeeklyCapIn,
+    _auth: None = Depends(require_api_key),
+    _prep: None = Depends(refuse_while_prep_locked),
+    _rl: None = Depends(rate_limit(10, 60)),
+):
+    """Set the owner's weekly send cap (1 to 500; 422 outside). Takes effect
+    for the next send; this week's count is kept. Returns the new status."""
+    try:
+        await asyncio.to_thread(send_guard.set_weekly_cap, req.cap)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail={"message": str(e), "code": "invalid_weekly_cap"})
+    return await asyncio.to_thread(_sending_status, _sender_address(ses))
+
+
+@app.post("/api/sending/test-connection")
+async def sending_test_connection(
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(rate_limit(5, 60)),
+):
+    """Log in to the outreach SMTP (or check SES) and IMAP mailbox. Sends
+    nothing. Returns {"smtp": "ok" | "error: ...", "imap": ...}; never a secret."""
+    from emailer import outreach_config
+
+    return await asyncio.to_thread(outreach_config.test_connection)
 
 
 @app.get("/api/sent-websites")
@@ -2122,26 +2644,48 @@ async def social_drafts_delete(
 async def social_send(
     req: SocialSendIn,
     _auth: None = Depends(require_api_key),
+    _prep: None = Depends(refuse_while_prep_locked),
     _rl: None = Depends(rate_limit(10, 60)),
 ):
     """Real send for a social EMAIL draft only. Thin wrapper over the
     configured sender: no screenshot, no review_warnings gate, no staleness
     check (that machinery is website-draft specific)."""
-    _enforce_presend_gate(req.target, req.subject, req.body)
     try:
         sender = get_sender()
+    except Exception as e:  # noqa: BLE001
+        return {"sent": False, "error": str(e)}
+    # The sender's real From, outside the try below, which would turn the
+    # refusal into {"sent": false}.
+    await _guard_send(_sender_address(sender), req.target, "social", _sender_reply_to(sender))
+    await _guard_legacy_route(req.target)
+    _enforce_presend_gate(req.target, req.subject, req.body)
+    try:
         message_id = await asyncio.to_thread(
             sender.send_email, req.target, req.subject, req.body
         )
         if not message_id:
             return {"sent": False, "error": "sender returned no message id"}
+    except send_guard.SendRefused as refused:
+        raise HTTPException(status_code=refused.http_status, detail=refused.to_detail())
+    except Exception as e:  # noqa: BLE001
+        return {"sent": False, "error": str(e)}
+    # It went out: a logging failure below must not report it as unsent.
+    # The history row is what the weekly and daily caps count.
+    try:
+        await asyncio.to_thread(
+            db.log_email, req.company, "", req.target, _sender_address(sender),
+            req.subject, req.body, message_id=message_id, variant="social-email",
+        )
+    except Exception as e:  # noqa: BLE001
+        print(f"[Social] Sent to {req.target} but could not log the send: {e}")
+    try:
         await asyncio.to_thread(
             db.log_cost, "Social Outreach", 0.0001,
             description=f"Social email to {req.company}",
         )
-        return {"sent": True}
     except Exception as e:  # noqa: BLE001
-        return {"sent": False, "error": str(e)}
+        print(f"[Social] Could not log the send cost: {e}")
+    return {"sent": True}
 
 
 async def _social_search_impl(req: SocialSearchIn, progress_key: str | None = None) -> dict:
@@ -2273,15 +2817,22 @@ async def _social_audit_impl(req: SocialAuditIn, progress_key: str | None = None
             issues.append(reach)
         issue_dicts = [_dataclass_asdict(i) for i in issues]
         outreach = {}
+        outreach_skip = {}
         total_cost = 0.0
-        for channel in ("email", "dm", "whatsapp"):
-            if progress_key:
-                _social_progress_set(_social_audit_progress, progress_key, f"Writing {platform} {channel}")
-            copy = await asyncio.to_thread(
-                generate_social_outreach, req.company, profile, issues, channel
-            )
-            outreach[channel] = {"subject": copy["subject"], "body": copy["body"]}
-            total_cost += copy.get("cost", 0.0)
+        try:
+            for channel in ("email", "dm", "whatsapp"):
+                if progress_key:
+                    _social_progress_set(_social_audit_progress, progress_key, f"Writing {platform} {channel}")
+                copy = await asyncio.to_thread(
+                    generate_social_outreach, req.company, profile, issues, channel
+                )
+                outreach[channel] = {"subject": copy["subject"], "body": copy["body"]}
+                total_cost += copy.get("cost", 0.0)
+        except AIDisabled as e:
+            # The profile audit needs no AI and is still returned; the copy is
+            # skipped and says so (no partial set of channels).
+            outreach = {}
+            outreach_skip = {"outreach_status": e.code, "outreach_note": e.message}
         if total_cost > 0:
             await asyncio.to_thread(
                 db.log_cost, "Social Outreach", total_cost,
@@ -2294,6 +2845,7 @@ async def _social_audit_impl(req: SocialAuditIn, progress_key: str | None = None
             "audience_quality": audience,
             # the typical (median) post, for the Social tab and its PDFs
             "engagement": engagement_summary(profile),
+            **outreach_skip,
         }
 
     return {"results": results}
@@ -2411,16 +2963,18 @@ async def import_batch_leads(
     state: str | None = None,
     q: str | None = None,
     audit_status: str | None = None,
+    include_archived: bool = False,
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
     _auth: None = Depends(require_api_key),
     _rl: None = Depends(rate_limit(120, 60)),
 ):
     def _load():
+        # include_archived: also the off target leads archived by the owner (D3).
         page = import_store.list_leads(
             batch_id, status=status, skip_reason=skip_reason, industry=industry,
             seniority=seniority, state=state, q=q, audit_status=audit_status,
-            limit=limit, offset=offset,
+            include_archived=include_archived, limit=limit, offset=offset,
         )
         page["leads"] = [_lead_out(lead) for lead in page["leads"]]
         page["facets"] = import_store.facets(batch_id)
@@ -2497,7 +3051,7 @@ async def import_draft(
     if lead.get("audit_status") == "done":
         call = functools.partial(
             import_drafting.draft_designed, lead, auditor,
-            your_name=your_name, reply_to=config.REPLY_TO_EMAIL,
+            your_name=your_name, reply_to=_sender_reply_to(ses),
         )
     else:
         call = functools.partial(import_drafting.draft_lead, lead, auditor, your_name=your_name)
@@ -2585,10 +3139,15 @@ async def import_status(
 ):
     sent_today = await asyncio.to_thread(db.count_emails_sent_today)
     rows = await asyncio.to_thread(db.get_variant_performance)
+    weekly = await asyncio.to_thread(send_guard.weekly_usage)
+    remaining = max(0, config.DAILY_EMAIL_LIMIT - sent_today)
     return {
         "sent_today": sent_today,
         "daily_limit": config.DAILY_EMAIL_LIMIT,
-        "remaining": max(0, config.DAILY_EMAIL_LIMIT - sent_today),
+        "remaining": remaining,
+        "weekly": weekly,
+        # what a send run may actually use: the smaller of the daily and weekly room
+        "send_remaining": min(remaining, weekly["remaining"]),
         "bounce": import_send_policy.bounce_status(
             rows, config.IMPORT_BOUNCE_MIN_SENT, config.IMPORT_BOUNCE_PAUSE_PCT
         ),
@@ -2614,6 +3173,9 @@ async def import_audit_start(
     # The audit stage runs for hours and costs money (vision calls), so selection is
     # always capped at 200 leads per request. Explicit ids from another batch, or not in
     # an auditable status, are silently dropped; `queued` reports how many were actually handed over.
+    # No shot can be verified without the vision check: refuse (409 ai_disabled)
+    # before anything is queued, so earlier audits and designed drafts are kept.
+    ai_switch.require_ai()
     if not await asyncio.to_thread(import_store.batch_exists, batch_id):
         raise HTTPException(status_code=404, detail="Import batch not found")
     if req.lead_ids is not None:
@@ -2688,7 +3250,7 @@ async def _run_report_job(job_id: str, website: str, company: str) -> None:
         job.update(stage="Writing the PDF", queued=False)
         built = reporting_report.build_report(
             company, website, collected,
-            contact_email=config.REPLY_TO_EMAIL or config.FROM_EMAIL or "",
+            contact_email=_sender_reply_to(ses) or "",
         )
         pdf = await reporting_report.render_pdf(reporting_report.render_html(built))
         os.makedirs(REPORTS_DIR, exist_ok=True)
@@ -2869,6 +3431,9 @@ class SocialPdfIssue(BaseModel):
     severity: str = Field(default="", max_length=10)
     label: str = Field(default="", max_length=200)
     detail: str = Field(default="", max_length=1000)
+    # A hand made outreach audit's own text (D5); empty -> the fixed copy by label.
+    why: str = Field(default="", max_length=1000)
+    fix: str = Field(default="", max_length=1000)
 
 
 class SocialPdfEmail(BaseModel):
@@ -2925,7 +3490,7 @@ async def social_pdf(
         page = reporting_social_pdf.build_long_html(
             data,
             sender_name=os.getenv("YOUR_NAME", "Kshitij Gupta"),
-            sender_email=config.REPLY_TO_EMAIL or config.FROM_EMAIL or "",
+            sender_email=_sender_reply_to(ses) or "",
         )
     # the long audit is full bleed pages in the website report's theme
     margin = 14 if req.mode == "small" else reporting_social_pdf.LONG_MARGIN_MM
@@ -3005,7 +3570,7 @@ async def combined_pdf(
     page = reporting_social_pdf.build_long_html(
         data,
         sender_name=os.getenv("YOUR_NAME", "Kshitij Gupta"),
-        sender_email=config.REPLY_TO_EMAIL or config.FROM_EMAIL or "",
+        sender_email=_sender_reply_to(ses) or "",
         start_page=website_pages + 1,
     )
     try:
@@ -3028,11 +3593,914 @@ async def combined_pdf(
                     headers={"Content-Disposition": f'attachment; filename="{name}-website-and-instagram-audit.pdf"'})
 
 
+# --- Outreach audits (D5) -------------------------------------------------------
+# The controller audits each lead by hand in a real browser and posts the audit
+# here. Copy rule problems answer 422 with the full list and nothing is saved.
+
+OUTREACH_AUDIT_PUT_RATE_LIMIT = rate_limit(30, 60)
+OUTREACH_AUDIT_GET_RATE_LIMIT = rate_limit(120, 60)
+OUTREACH_SHOT_POST_RATE_LIMIT = rate_limit(20, 60)
+OUTREACH_SHOT_GET_RATE_LIMIT = rate_limit(120, 60)
+OUTREACH_SHOT_DELETE_RATE_LIMIT = rate_limit(30, 60)
+
+# 5 MB decoded is at most 6,990,508 base64 characters; room for a data: prefix.
+_SHOT_B64_MAX = 7_000_100
+
+
+class OutreachScreenshotIn(BaseModel):
+    filename: str = Field(default="", max_length=200)
+    caption: str = Field(default="", max_length=300)
+    finding: int | None = Field(default=None, ge=1, le=outreach_audits.MAX_FINDINGS)
+    content_base64: str = Field(min_length=1, max_length=_SHOT_B64_MAX)
+
+
+async def _outreach_lead_or_404(lead_id: int) -> dict:
+    lead = await asyncio.to_thread(outreach_store.get_lead, lead_id)
+    if lead is None:
+        raise HTTPException(status_code=404, detail={"message": "No such outreach lead.", "code": "lead_not_found"})
+    return lead
+
+
+@app.put("/api/outreach/leads/{lead_id}/audit")
+async def put_outreach_audit(
+    lead_id: int = Path(ge=1),
+    payload: dict = Body(...),
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(OUTREACH_AUDIT_PUT_RATE_LIMIT),
+):
+    """Save the hand made audit for a lead (overwrites the previous one). A
+    queued lead goes back to ready with its rendered copy and PDF cleared."""
+    lead = await _outreach_lead_or_404(lead_id)
+    if lead.get("status") in outreach_service.LOCKED_STATUSES:
+        # The copy and PDF in flight were built from the current audit.
+        raise HTTPException(status_code=409, detail={
+            "message": f"This lead is '{lead['status']}', so its audit cannot be changed now.",
+            "code": "lead_in_sequence"})
+    clean, problems = outreach_audits.validate_manual_audit(payload, lead=lead)
+    if problems:
+        raise HTTPException(status_code=422, detail={
+            "message": "The audit breaks the audit rules, so nothing was saved.",
+            "code": "audit_rules", "problems": problems})
+    try:
+        saved = await asyncio.to_thread(outreach_audits.save_manual_audit, lead_id, clean,
+                                        auditor=clean["auditor"])
+    except LookupError:
+        raise HTTPException(status_code=404, detail={"message": "No such outreach lead.", "code": "lead_not_found"})
+    unqueued = bool(saved.pop("unqueued", False))
+    applied = saved.pop("applied", {})
+    fresh = await asyncio.to_thread(outreach_store.get_lead, lead_id) or {}
+    return {"audit": saved, "unqueued": unqueued, "applied": applied,
+            "lead": {"id": lead_id, "status": fresh.get("status"), "score": fresh.get("score"),
+                     "email": fresh.get("email"), "contact_name": fresh.get("contact_name"),
+                     "revenue_band": fresh.get("revenue_band")}}
+
+
+@app.get("/api/outreach/leads/{lead_id}/audit")
+async def get_outreach_audit(
+    lead_id: int = Path(ge=1),
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(OUTREACH_AUDIT_GET_RATE_LIMIT),
+):
+    """The lead's manual audit, automatic audit and the effective one, plus a
+    suggested brand_observation from the automatic findings (a starting
+    point for the hand written note, never saved or sent by itself)."""
+    await _outreach_lead_or_404(lead_id)
+    result = await asyncio.to_thread(outreach_audits.get_audits, lead_id)
+    auto = result.get("auto") or {}
+    result["suggested_observation"] = outreach_suggest.suggest_observation(auto.get("findings") or [])
+    return result
+
+
+@app.post("/api/outreach/leads/{lead_id}/audit/screenshots")
+async def post_outreach_audit_screenshot(
+    req: OutreachScreenshotIn,
+    lead_id: int = Path(ge=1),
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(OUTREACH_SHOT_POST_RATE_LIMIT),
+):
+    """One PNG or JPEG screenshot (base64 JSON, at most 5 MB decoded) for the
+    lead's manual audit. The stored name is generated; the client's is not used.
+    The caption is printed in the client PDF, so it must pass the audit copy
+    rules (422 audit_rules). A queued lead goes back to ready (its PDF changes)."""
+    import base64
+    import binascii
+    lead = await _outreach_lead_or_404(lead_id)
+    if lead.get("status") in outreach_service.LOCKED_STATUSES:
+        # The PDF in flight was built from the current screenshots.
+        raise HTTPException(status_code=409, detail={
+            "message": f"This lead is '{lead['status']}', so its screenshots cannot be changed now.",
+            "code": "lead_in_sequence"})
+
+    def bad(message):
+        return HTTPException(status_code=422, detail={
+            "message": message, "code": "screenshot_invalid", "problems": [message]})
+
+    text = req.content_base64.strip()
+    if text.startswith("data:"):
+        text = text.split(",", 1)[1] if "," in text else ""
+    try:
+        content = base64.b64decode(text, validate=True)
+    except (binascii.Error, ValueError):
+        raise bad("content_base64 is not valid base64")
+    try:
+        entry = await asyncio.to_thread(outreach_audits.save_screenshot, lead_id, req.filename, content,
+                                        caption=req.caption, finding=req.finding)
+    except LookupError:
+        raise HTTPException(status_code=409, detail={
+            "message": "Save the manual audit before adding screenshots.", "code": "audit_missing"})
+    except outreach_audits.CaptionRulesError as e:
+        raise HTTPException(status_code=422, detail={
+            "message": "The screenshot caption breaks the audit rules, so nothing was saved.",
+            "code": "audit_rules", "problems": e.problems})
+    except ValueError as e:
+        raise bad(str(e))
+    return {"screenshot": entry}
+
+
+@app.get("/api/outreach/leads/{lead_id}/audit/screenshots/{name}")
+async def get_outreach_audit_screenshot(
+    name: str,
+    lead_id: int = Path(ge=1),
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(OUTREACH_SHOT_GET_RATE_LIMIT),
+):
+    path = await asyncio.to_thread(outreach_audits.screenshot_path, lead_id, name)
+    if not path:
+        raise HTTPException(status_code=404, detail={"message": "No such screenshot.", "code": "screenshot_not_found"})
+    media = "image/png" if path.endswith(".png") else "image/jpeg"
+    return FileResponse(path, media_type=media, headers={
+        "X-Content-Type-Options": "nosniff", "Cache-Control": "private, max-age=300"})
+
+
+@app.delete("/api/outreach/leads/{lead_id}/audit/screenshots/{name}")
+async def delete_outreach_audit_screenshot(
+    name: str,
+    lead_id: int = Path(ge=1),
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(OUTREACH_SHOT_DELETE_RATE_LIMIT),
+):
+    """Remove one screenshot from the lead's manual audit (and its file). It
+    changes the client PDF, so a queued lead goes back to ready, and a lead
+    mid sequence is refused (409 lead_in_sequence) like an upload. Draft
+    state only: not prep locked and not on the prep key's route table."""
+    lead = await _outreach_lead_or_404(lead_id)
+    if lead.get("status") in outreach_service.LOCKED_STATUSES:
+        raise HTTPException(status_code=409, detail={
+            "message": f"This lead is '{lead['status']}', so its screenshots cannot be changed now.",
+            "code": "lead_in_sequence"})
+    try:
+        result = await asyncio.to_thread(outreach_audits.delete_screenshot, lead_id, name)
+    except LookupError:
+        raise HTTPException(status_code=404, detail={"message": "No such screenshot.", "code": "screenshot_not_found"})
+    return result
+
+
+# --- Audit with Claude (outreach/live_audit.py) -----------------------------------
+# One live Claude Code audit of one lead on this machine, with a visible browser.
+# Off unless OUTREACH_LIVE_AUDIT=true. The run talks to the app only through the
+# weekly job's client with the prep key, and the prep lock is on while it runs,
+# so it cannot send. None of these routes is on the prep key's route table.
+LIVE_AUDIT_START_RATE_LIMIT = rate_limit(6, 60)
+LIVE_AUDIT_READ_RATE_LIMIT = rate_limit(120, 60)
+
+
+def _is_loopback(request: Request) -> bool:
+    host = (request.client.host if request.client else "") or ""
+    return host in ("127.0.0.1", "::1", "localhost") or host.startswith("127.")
+
+
+def _live_audit_caller_ok(request: Request) -> None:
+    """Starting or stopping a run on this machine: with API_KEY unset (auth off)
+    only from this machine itself; with a key, require_api_key already ran."""
+    if not config.API_KEY and not _is_loopback(request):
+        raise HTTPException(status_code=403, detail={
+            "code": "live_audit_loopback_only",
+            "message": "Without an API key, Audit with Claude can only be started from the computer that runs the app."})
+
+
+def _live_audit_status() -> dict:
+    from outreach import live_audit
+    return {"enabled": live_audit.enabled(), "browser": live_audit.browser(),
+            "problems": live_audit.setup_problems(), "prep_lock": prep_lock.state(),
+            "instagram_login_saved": live_audit.has_saved_login(), "model": live_audit.claude_model(), "effort": live_audit.claude_effort(), "account": live_audit.account(), "usage": live_audit.usage_summary(),
+            "run": live_audit.current()}
+
+
+@app.get("/api/outreach/live-audit")
+async def live_audit_status(
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(LIVE_AUDIT_READ_RATE_LIMIT),
+):
+    """Whether Audit with Claude can run here (and why not), and the current or last run."""
+    return await asyncio.to_thread(_live_audit_status)
+
+
+@app.post("/api/outreach/leads/{lead_id}/live-audit")
+async def start_live_audit(
+    request: Request,
+    lead_id: int = Path(ge=1),
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(LIVE_AUDIT_START_RATE_LIMIT),
+):
+    """Start the live audit of one lead (409 with a plain message when it
+    cannot: switched off, no claude, no prep key, another run, the weekly job,
+    a send group going out, a lead mid sequence or without Instagram)."""
+    from outreach import live_audit
+    _live_audit_caller_ok(request)
+    lead = await _outreach_lead_or_404(lead_id)
+    batch_running = bool((outreach_runner.progress() or {}).get("running"))
+    try:
+        run = await asyncio.to_thread(live_audit.start, lead, batch_running=batch_running)
+    except live_audit.LiveAuditError as e:
+        raise HTTPException(status_code=e.status, detail=e.detail)
+    return {"run": run}
+
+
+@app.get("/api/outreach/leads/{lead_id}/live-audit")
+async def live_audit_feed(
+    lead_id: int = Path(ge=1),
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(LIVE_AUDIT_READ_RATE_LIMIT),
+):
+    """The live feed of this lead's audit run (plain text lines) and the run."""
+    from outreach import live_audit
+    run = live_audit.current()
+    return {"run": run if run and run.get("lead_id") == lead_id else None,
+            "progress": await asyncio.to_thread(live_audit.read_progress, lead_id)}
+
+
+@app.post("/api/outreach/live-audit/instagram-login")
+async def open_instagram_login(
+    request: Request,
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(LIVE_AUDIT_START_RATE_LIMIT),
+):
+    """Open a Chrome window on Instagram's sign in page with the audit browser's
+    saved profile. The owner signs in themselves; the app never sees the password."""
+    from outreach import live_audit
+    _live_audit_caller_ok(request)
+    try:
+        return await asyncio.to_thread(live_audit.open_instagram_login)
+    except live_audit.LiveAuditError as e:
+        raise HTTPException(status_code=e.status, detail=e.detail)
+
+
+@app.post("/api/outreach/live-audit/stop")
+async def stop_live_audit(
+    request: Request,
+    _auth: None = Depends(require_api_key),
+):
+    """Stop the running audit: the process is killed and the sending lock released."""
+    from outreach import live_audit
+    _live_audit_caller_ok(request)
+    return {"run": await asyncio.to_thread(live_audit.stop)}
+
+
+# --- Outreach leads (Task 7) ----------------------------------------------------
+# Add from Social / Full Audit / Import, edit, archive off target (preview then
+# confirm, D3: never deleted) and queue (render the copy and build the PDF).
+# The logic is in outreach/service.py; these routes are thin. Nothing here sends.
+
+# One limiter instance per read route (each has its own bucket).
+OUTREACH_META_RATE_LIMIT = rate_limit(120, 60)
+OUTREACH_LIST_RATE_LIMIT = rate_limit(120, 60)
+OUTREACH_GET_RATE_LIMIT = rate_limit(120, 60)
+OUTREACH_PDF_RATE_LIMIT = rate_limit(120, 60)
+OUTREACH_WRITE_RATE_LIMIT = rate_limit(30, 60)
+OUTREACH_QUEUE_RATE_LIMIT = rate_limit(10, 60)
+
+
+async def _outreach_call(fn, *args):
+    """Run a blocking outreach service call off the event loop and map FlowError to HTTP."""
+    try:
+        return await asyncio.to_thread(fn, *args)
+    except outreach_service.FlowError as e:
+        raise HTTPException(status_code=e.status_code, detail=e.detail)
+
+
+def _outreach_today():
+    return datetime.now(outreach_audits.IST).date()
+
+
+def _outreach_summary(lead: dict) -> dict:
+    """A lead for the list: without the (large) automatic snapshot."""
+    return {k: v for k, v in lead.items() if k != "auto_snapshot_json"}
+
+
+class OutreachFromImportIn(BaseModel):
+    import_lead_ids: list[StrictInt] = Field(min_length=1, max_length=500)
+
+
+class OutreachArchiveIn(BaseModel):
+    reason: str = Field(min_length=1, max_length=40)
+
+
+class OutreachArchiveOffTargetIn(BaseModel):
+    dry_run: bool = True
+    items: list[dict] = Field(default_factory=list, max_length=5000)
+
+
+@app.get("/api/outreach/meta")
+async def outreach_meta(
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(OUTREACH_META_RATE_LIMIT),
+):
+    return outreach_service.meta()
+
+
+@app.get("/api/outreach/leads")
+async def list_outreach_leads(
+    status: str | None = None,
+    geography: str | None = None,
+    include_archived: bool = False,
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(OUTREACH_LIST_RATE_LIMIT),
+):
+    rows = await asyncio.to_thread(outreach_store.list_leads, status=status or None,
+                                   geography=geography or None, include_archived=include_archived)
+    audited = await asyncio.to_thread(outreach_audits.manual_audit_lead_ids)
+    # has_manual_audit drives the plain next step shown on each row of the Outreach tab.
+    return {"leads": [dict(_outreach_summary(r), has_manual_audit=r.get("id") in audited) for r in rows]}
+
+
+_CSV_COLUMNS = (
+    ("id", "Lead ID"), ("company", "Company"), ("contact_name", "Contact"), ("email", "Email"),
+    ("website", "Website"), ("instagram_handle", "Instagram"), ("industry", "Industry"),
+    ("geography", "Geography"), ("score", "Score (of 5)"), ("status", "Status"),
+    ("source", "Source"), ("created_at", "Added on"),
+)
+
+
+def _csv_cell(value) -> str:
+    """One CSV cell. A leading = + - @ (or tab / CR) is prefixed with an
+    apostrophe so a spreadsheet never runs scraped text as a formula."""
+    text = "" if value is None else str(value)
+    if text[:1] in ("=", "+", "-", "@", "\t", "\r"):
+        text = "'" + text
+    return text
+
+
+@app.get("/api/outreach/leads.csv")
+async def export_outreach_leads_csv(
+    status: str | None = None,
+    include_archived: bool = False,
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(OUTREACH_LIST_RATE_LIMIT),
+):
+    """Every outreach lead as a spreadsheet (no snapshot, no rendered copy)."""
+    import csv
+    import io
+
+    rows = await asyncio.to_thread(outreach_store.list_leads, status=status or None,
+                                   geography=None, include_archived=include_archived)
+    labels = {**outreach_service.STATUS_LABELS}
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow([title for _, title in _CSV_COLUMNS])
+    for r in rows:
+        out = []
+        for key, _ in _CSV_COLUMNS:
+            value = r.get(key)
+            if key == "status":
+                value = labels.get(value, value)
+            elif key == "industry":
+                value = outreach_leads_rules.INDUSTRIES.get(value, value)
+            elif key == "geography":
+                value = outreach_leads_rules.GEOGRAPHIES.get(value, value)
+            out.append(_csv_cell(value))
+        writer.writerow(out)
+    stamp = datetime.now().strftime("%Y-%m-%d")
+    return Response(content="﻿" + buf.getvalue(), media_type="text/csv; charset=utf-8",
+                    headers={"Content-Disposition": f'attachment; filename="outreach-leads-{stamp}.csv"'})
+
+
+# ---------------------------------------------------------------------------
+# Find leads (2026-11-23): one button from niche + city to scored outreach
+# leads. Logic in outreach/prospect.py; it never sends or queues anything.
+
+FIND_LEADS_START_RATE_LIMIT = rate_limit(6, 60)
+
+
+@app.post("/api/find-leads/start")
+async def find_leads_start(
+    payload: dict = Body(...),
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(FIND_LEADS_START_RATE_LIMIT),
+):
+    params, problems = outreach_prospect.clean_params(payload)
+    if problems:
+        raise HTTPException(status_code=422, detail={"message": "Please fix this first:", "code": "invalid_fields",
+                                                     "problems": problems})
+    try:
+        job = outreach_prospect.start(params)
+    except outreach_prospect.Busy as e:
+        raise HTTPException(status_code=409, detail={"message": str(e), "code": "find_leads_running"})
+    return {"job": job}
+
+
+@app.get("/api/find-leads/status")
+async def find_leads_status(
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(rate_limit(300, 60)),
+):
+    return outreach_prospect.status()
+
+
+@app.post("/api/find-leads/cancel")
+async def find_leads_cancel(
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(OUTREACH_WRITE_RATE_LIMIT),
+):
+    return {"cancelled": outreach_prospect.cancel(), **outreach_prospect.status()}
+
+
+@app.get("/api/find-leads/guess-industry")
+async def find_leads_guess_industry(
+    niche: str = Query("", max_length=120),
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(rate_limit(300, 60)),
+):
+    return {"industry": outreach_prospect.guess_industry(niche)}
+
+
+@app.post("/api/outreach/leads")
+async def create_outreach_lead(
+    payload: dict = Body(...),
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(OUTREACH_WRITE_RATE_LIMIT),
+):
+    """Add a lead (the Social / Full Audit "Add to outreach" button, or by hand)."""
+    return {"lead": await _outreach_call(outreach_service.create_from_payload, payload)}
+
+
+@app.post("/api/outreach/leads/import-sheet")
+async def import_outreach_sheet(
+    request: Request,
+    filename: str = Query("", max_length=200),
+    geography: str = Query("india", max_length=20),
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(rate_limit(5, 60)),
+):
+    """Add leads from an Excel (.xlsx) or .csv file sent as the raw request body.
+    Adds leads only: nothing is audited or sent. Rows already in the list are skipped."""
+    declared = request.headers.get("content-length")
+    if declared and declared.isdigit() and int(declared) > outreach_sheet_import.MAX_BYTES:
+        raise HTTPException(status_code=413, detail={"message": "That file is too big (limit 5 MB).", "code": "sheet_too_big"})
+    data = await request.body()
+    try:
+        return await asyncio.to_thread(outreach_sheet_import.import_sheet, data, filename, geography)
+    except outreach_sheet_import.SheetError as e:
+        raise HTTPException(status_code=422, detail={"message": str(e), "code": "sheet_invalid"})
+
+
+@app.post("/api/outreach/leads/{lead_id}/lookup")
+async def lookup_outreach_lead(
+    lead_id: int = Path(ge=1),
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(rate_limit(60, 60)),
+):
+    """Fill the lead's empty Instagram handle and email from its own website.
+    Fills only empty fields; nothing is audited, queued or sent."""
+    from outreach import lookup as outreach_lookup
+    try:
+        return await outreach_lookup.lookup(lead_id)
+    except outreach_service.FlowError as e:
+        raise HTTPException(status_code=e.status_code, detail=e.detail)
+
+
+@app.post("/api/outreach/leads/from-import")
+async def create_outreach_leads_from_import(
+    req: OutreachFromImportIn,
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(OUTREACH_WRITE_RATE_LIMIT),
+):
+    return await _outreach_call(outreach_service.create_from_import, req.import_lead_ids)
+
+
+@app.get("/api/outreach/leads/{lead_id}")
+async def get_outreach_lead(
+    lead_id: int = Path(ge=1),
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(OUTREACH_GET_RATE_LIMIT),
+):
+    """The lead and every reason it cannot be queued today (empty = it can)."""
+    lead = await _outreach_lead_or_404(lead_id)
+    blockers = await _outreach_call(outreach_service.queue_blockers, lead_id, _outreach_today())
+    return {"lead": lead, "blockers": blockers}
+
+
+@app.patch("/api/outreach/leads/{lead_id}")
+async def patch_outreach_lead(
+    payload: dict = Body(...),
+    lead_id: int = Path(ge=1),
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(OUTREACH_WRITE_RATE_LIMIT),
+):
+    """Edit a lead. A queued lead goes back to ready (rendered copy and PDF cleared)."""
+    return await _outreach_call(outreach_service.update_fields, lead_id, payload)
+
+
+@app.delete("/api/outreach/leads/{lead_id}")
+async def delete_outreach_lead(
+    lead_id: int = Path(ge=1),
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(OUTREACH_WRITE_RATE_LIMIT),
+):
+    """Delete a lead that was never emailed (a lead that was is refused, 409)."""
+    return await _outreach_call(outreach_service.delete, lead_id)
+
+
+@app.post("/api/outreach/leads/{lead_id}/archive")
+async def archive_outreach_lead(
+    req: OutreachArchiveIn,
+    lead_id: int = Path(ge=1),
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(OUTREACH_WRITE_RATE_LIMIT),
+):
+    return {"lead": await _outreach_call(outreach_service.archive, lead_id, req.reason)}
+
+
+@app.post("/api/outreach/leads/{lead_id}/unarchive")
+async def unarchive_outreach_lead(
+    lead_id: int = Path(ge=1),
+    _auth: None = Depends(require_api_key),
+    # An archived sent_1 lead coming back is picked up by the in-app
+    # follow-up job, so this is locked while the weekly prep runs.
+    _prep: None = Depends(refuse_while_prep_locked),
+    _rl: None = Depends(OUTREACH_WRITE_RATE_LIMIT),
+):
+    return {"lead": await _outreach_call(outreach_service.unarchive, lead_id)}
+
+
+@app.post("/api/outreach/leads/{lead_id}/queue")
+async def queue_outreach_lead(
+    lead_id: int = Path(ge=1),
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(OUTREACH_QUEUE_RATE_LIMIT),
+):
+    """Run every gate, render the day 1 copy, build and store the client PDF,
+    set the lead queued. 409 with the list of blockers when it cannot be."""
+    try:
+        lead = await outreach_service.queue(lead_id, _outreach_today())
+    except outreach_service.FlowError as e:
+        raise HTTPException(status_code=e.status_code, detail=e.detail)
+    return {"lead": lead}
+
+
+@app.post("/api/outreach/leads/{lead_id}/unqueue")
+async def unqueue_outreach_lead(
+    lead_id: int = Path(ge=1),
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(OUTREACH_WRITE_RATE_LIMIT),
+):
+    return {"lead": await _outreach_call(outreach_service.unqueue, lead_id)}
+
+
+@app.get("/api/outreach/leads/{lead_id}/pdf")
+async def get_outreach_lead_pdf(
+    lead_id: int = Path(ge=1),
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(OUTREACH_PDF_RATE_LIMIT),
+):
+    path = await asyncio.to_thread(outreach_service.pdf_file, lead_id)
+    if not path:
+        raise HTTPException(status_code=404, detail={
+            "message": "No stored audit PDF for this lead (queue it to build one).", "code": "pdf_not_found"})
+    return FileResponse(path, media_type="application/pdf", headers={
+        "X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-store"})
+
+
+@app.post("/api/outreach/archive-off-target")
+async def archive_off_target(
+    req: OutreachArchiveOffTargetIn,
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(OUTREACH_WRITE_RATE_LIMIT),
+):
+    """dry_run true: the import and outreach leads that look off target (with
+    the matched words); nothing is archived. dry_run false: archive exactly
+    the confirmed items ({kind, id, reason}). Nothing is ever deleted (D3).
+    The confirmed archive is refused (423 prep_running) while the weekly prep
+    lock is on; the preview is not."""
+    if req.dry_run:
+        return await _outreach_call(outreach_service.off_target_preview)
+    await asyncio.to_thread(_refuse_if_prep_locked)
+    return await _outreach_call(outreach_service.archive_many, req.items)
+
+
+# --- Outreach day 1 batches (Task 8) -------------------------------------------
+# The only path a cold first touch takes: one geography per batch, paced, every
+# gate re-checked right before each send (outreach/runner.py). Sent with the
+# app's own sender, so the From is the address the readiness check verified.
+
+OUTREACH_BATCH_RATE_LIMIT = rate_limit(5, 60)
+OUTREACH_BATCH_PROGRESS_RATE_LIMIT = rate_limit(300, 60)
+OUTREACH_BATCH_CANCEL_RATE_LIMIT = rate_limit(10, 60)
+OUTREACH_RETRY_RATE_LIMIT = rate_limit(10, 60)
+
+
+class OutreachBatchIn(BaseModel):
+    lead_ids: list[StrictInt] = Field(min_length=1, max_length=config.WEEKLY_SEND_CAP_MAX)
+
+
+class OutreachRetryIn(BaseModel):
+    # The owner checked History and the Sent folder after an interrupted send.
+    confirm_not_sent: bool = False
+
+
+@app.post("/api/outreach/batches")
+async def start_outreach_batch(
+    req: OutreachBatchIn,
+    _auth: None = Depends(require_api_key),
+    _prep: None = Depends(refuse_while_prep_locked),
+    _rl: None = Depends(OUTREACH_BATCH_RATE_LIMIT),
+):
+    """Start sending day 1 to these queued leads (one geography only)."""
+    try:
+        return await outreach_runner.start_batch(req.lead_ids, sender=ses)
+    except outreach_service.FlowError as e:
+        raise HTTPException(status_code=e.status_code, detail=e.detail)
+
+
+@app.get("/api/outreach/batches/progress")
+async def outreach_batch_progress(
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(OUTREACH_BATCH_PROGRESS_RATE_LIMIT),
+):
+    # Settle sends a gone process left behind (stale lease only).
+    try:
+        await asyncio.to_thread(outreach_runner.reset_interrupted)
+    except Exception as e:
+        print(f"[Outreach] Could not settle interrupted sends: {e}")
+    return outreach_runner.progress()
+
+
+@app.post("/api/outreach/batches/cancel")
+async def cancel_outreach_batch(
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(OUTREACH_BATCH_CANCEL_RATE_LIMIT),
+):
+    """Stop before the next send; the leads not sent yet stay queued."""
+    return outreach_runner.cancel()
+
+
+@app.post("/api/outreach/leads/{lead_id}/retry")
+async def retry_outreach_lead(
+    req: OutreachRetryIn,
+    lead_id: int = Path(ge=1),
+    _auth: None = Depends(require_api_key),
+    _prep: None = Depends(refuse_while_prep_locked),
+    _rl: None = Depends(OUTREACH_RETRY_RATE_LIMIT),
+):
+    """Owner triggered retry of a failed lead: every queue check runs again and
+    it is queued again (fresh copy and PDF). Nothing is sent here. A lead whose
+    day 1 may have been delivered (check_delivery) is never retried."""
+    try:
+        lead = await outreach_runner.retry_failed(lead_id, _outreach_today(),
+                                                  confirm_not_sent=req.confirm_not_sent)
+    except outreach_service.FlowError as e:
+        raise HTTPException(status_code=e.status_code, detail=e.detail)
+    return {"lead": lead}
+
+
+OUTREACH_RESOLVE_RATE_LIMIT = rate_limit(10, 60)
+
+
+class OutreachResolveDeliveryIn(BaseModel):
+    outcome: Literal["sent", "not_sent"]
+    # For "not_sent" the owner types NOT SENT (outreach/runner.CONFIRM_NOT_SENT_TEXT).
+    confirm_text: str = Field(default="", max_length=40)
+
+
+@app.post("/api/outreach/leads/{lead_id}/resolve-delivery")
+async def resolve_outreach_delivery(
+    req: OutreachResolveDeliveryIn,
+    lead_id: int = Path(ge=1),
+    _auth: None = Depends(require_api_key),
+    _prep: None = Depends(refuse_while_prep_locked),
+    _rl: None = Depends(OUTREACH_RESOLVE_RATE_LIMIT),
+):
+    """The owner's verdict on a Check delivery lead after looking at History
+    and the outreach mailbox's Sent folder. Sends nothing (see
+    outreach/runner.resolve_delivery)."""
+    lead = await _outreach_call(
+        lambda: outreach_runner.resolve_delivery(lead_id, req.outcome, confirm_text=req.confirm_text))
+    return {"lead": lead}
+
+
+# --- Outreach day 4 follow-ups (Task 9) ------------------------------------------
+# outreach/sequence.py: the follow-up scans replies right before every send and
+# holds the shared outreach lease, so this app and the scheduler process never
+# send the same follow-up twice. The scheduler runs it Mon-Fri 10:30 IST; this
+# route runs it now, in the background, with the app's own sender.
+
+OUTREACH_FOLLOWUPS_RATE_LIMIT = rate_limit(120, 60)
+OUTREACH_FOLLOWUPS_RUN_RATE_LIMIT = rate_limit(2, 60)
+_followup_task: asyncio.Task | None = None
+
+
+@app.get("/api/outreach/followups")
+async def list_outreach_followups(
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(OUTREACH_FOLLOWUPS_RATE_LIMIT),
+):
+    """Leads waiting for their day 4 follow-up (due now and upcoming)."""
+    rows = await asyncio.to_thread(outreach_sequence.followup_queue)
+    return {"followups": rows, "running": outreach_sequence._route_running}
+
+
+async def _run_followups_in_background() -> None:
+    try:
+        await asyncio.to_thread(outreach_sequence.run_due_followups, sender=ses)
+    except Exception as e:
+        print(f"[Outreach] follow-up run from the app failed: {e}")
+    finally:
+        outreach_sequence._route_running = False
+
+
+@app.post("/api/outreach/followups/run", status_code=202)
+async def run_outreach_followups(
+    _auth: None = Depends(require_api_key),
+    _prep: None = Depends(refuse_while_prep_locked),
+    _rl: None = Depends(OUTREACH_FOLLOWUPS_RUN_RATE_LIMIT),
+):
+    """Send the due follow-ups now, in the background (GET .../last-run for
+    the result). 409 while a run started here is still going; a run in
+    another process is refused by the lease (skipped "busy")."""
+    global _followup_task
+    if outreach_sequence._route_running:
+        raise HTTPException(status_code=409, detail={"message": "Follow-ups are already being sent.",
+                                                     "code": "followups_running"})
+    outreach_sequence._route_running = True
+    _followup_task = asyncio.get_running_loop().create_task(_run_followups_in_background())
+    return {"started": True}
+
+
+@app.get("/api/outreach/followups/last-run")
+async def outreach_followups_last_run(
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(OUTREACH_FOLLOWUPS_RATE_LIMIT),
+):
+    """The last follow-up run's result (this app or the scheduler)."""
+    result = await asyncio.to_thread(outreach_sequence.last_run)
+    return {"running": outreach_sequence._route_running, "result": result}
+
+
+# ---- Replies inbox and weekly analytics (Task 10). A reply's id is its own
+# Message-ID (it contains "<", "@" and ">"), so it travels in the JSON body,
+# never in the path.
+
+OUTREACH_REPLIES_RATE_LIMIT = rate_limit(120, 60)
+OUTREACH_UNREAD_RATE_LIMIT = rate_limit(600, 60)
+
+
+class ReplyTagRequest(BaseModel):
+    id: str = Field(min_length=1, max_length=1000)
+    tag: str = Field(default="", max_length=40)
+
+
+class RepliesSeenRequest(BaseModel):
+    ids: list[str] = Field(max_length=1000)
+
+
+def _reply_tags() -> list[dict]:
+    return [{"value": t, "label": db.REPLY_TAG_LABELS[t]} for t in db.REPLY_TAGS]
+
+
+@app.get("/api/outreach/replies")
+async def list_outreach_replies(
+    filter: str = "all",
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(OUTREACH_REPLIES_RATE_LIMIT),
+):
+    """Genuine replies (no auto replies, no bounces), newest first, one page
+    at a time, with the owner's tag, the snippet and the company. filter:
+    all, unread, untagged or a tag. Snippets are plain text: render them as
+    text, never as HTML."""
+    if filter not in db.REPLY_FILTERS:
+        raise HTTPException(status_code=422, detail={
+            "message": f"Unknown filter. Use one of: {', '.join(db.REPLY_FILTERS)}.", "code": "unknown_filter"})
+    rows = await asyncio.to_thread(db.list_reply_inbox, filter, limit=limit, offset=offset)
+    total = await asyncio.to_thread(db.count_reply_inbox, filter)
+    unread = await asyncio.to_thread(db.unread_reply_count)
+    return {"replies": rows, "total": total, "limit": limit, "offset": offset, "unread": unread,
+            "tags": _reply_tags()}
+
+
+@app.post("/api/outreach/replies/tag")
+async def tag_outreach_reply(
+    req: ReplyTagRequest,
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(OUTREACH_REPLIES_RATE_LIMIT),
+):
+    """Set or clear ("") the owner's tag. Unsubscribe also suppresses the
+    sender, the address mailed and their co-recipients and stops the lead;
+    removing the tag later does not undo that.
+
+    While the weekly prep lock is on, only "unsubscribe" is accepted (it can
+    only stop sending, so the owner must always be able to honour an opt out);
+    any other tag change is refused with 423 prep_running."""
+    tag = req.tag.strip()
+    if tag != "unsubscribe":
+        await asyncio.to_thread(_refuse_if_prep_locked)
+    if tag and tag not in db.REPLY_TAGS:
+        raise HTTPException(status_code=422, detail={
+            "message": f"Unknown tag. Use one of: {', '.join(db.REPLY_TAGS)}, or an empty tag to clear it.",
+            "code": "unknown_tag"})
+    try:
+        result = await asyncio.to_thread(db.set_reply_tag, req.id, tag)
+    except sqlite3.OperationalError as e:
+        # The suppression is written before the tag, so nothing half done is
+        # shown: the tag simply was not saved. Trying again is safe.
+        print(f"[Replies] Could not tag {req.id}: {e}")
+        raise HTTPException(status_code=503, detail={
+            "message": "The database is busy, so the tag was not saved. Try again.", "code": "database_busy"})
+    if result is None:
+        raise HTTPException(status_code=404, detail={"message": "No such reply.", "code": "reply_not_found"})
+    suppressed = result.pop("suppressed", [])
+    changed = result.pop("leads_unsubscribed", 0)
+    return {"reply": result, "suppressed": suppressed, "leads_unsubscribed": changed}
+
+
+@app.post("/api/outreach/replies/seen")
+async def mark_outreach_replies_seen(
+    req: RepliesSeenRequest,
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(OUTREACH_REPLIES_RATE_LIMIT),
+):
+    marked = await asyncio.to_thread(db.mark_replies_seen, req.ids)
+    return {"marked": marked}
+
+
+@app.get("/api/outreach/replies/unread-count")
+async def outreach_unread_reply_count(
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(OUTREACH_UNREAD_RATE_LIMIT),
+):
+    """The navbar badge (polled every 60 s)."""
+    return {"unread": await asyncio.to_thread(db.unread_reply_count)}
+
+
+@app.get("/api/outreach/analytics/weekly")
+async def outreach_weekly_analytics(
+    weeks: int = Query(default=12, ge=1, le=outreach_analytics.MAX_WEEKS),
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(OUTREACH_REPLIES_RATE_LIMIT),
+):
+    """Day 1 cohort weeks (Monday 00:00 IST), newest first. open_rate is null
+    when open tracking is off ("not tracked")."""
+    rows = await asyncio.to_thread(outreach_analytics.weekly_table, weeks=weeks)
+    return {"weeks": rows, "open_tracking": outreach_analytics.open_tracking_on(),
+            "positive_tags": list(db.POSITIVE_REPLY_TAGS)}
+
+
+def _is_outreach_shot_path(directory: str, path: str) -> bool:
+    """True when `path` (relative to the public screenshots folder) points at
+    or into its outreach/ subfolder, however it is spelled: any case, trailing
+    dots or spaces, an NTFS stream suffix ("outreach::$INDEX_ALLOCATION"), or
+    a route that resolves there."""
+    first = re.split(r"[\\/]+", str(path or "").strip("\\/"))[0]
+    name = first.split(":", 1)[0].rstrip(" .").lower()
+    if name == "outreach":
+        return True
+    try:
+        root = os.path.normcase(os.path.realpath(os.path.join(directory, "outreach")))
+        full = os.path.normcase(os.path.realpath(os.path.join(directory, path)))
+    except (OSError, ValueError):
+        return True  # cannot tell, so do not serve it
+    return full == root or full.startswith(root.rstrip(os.sep) + os.sep)
+
+
+class _PublicScreenshots(StaticFiles):
+    """The public /screenshots mount (email images). Outreach audit
+    screenshots live in their own private folder (outreach/audits.SHOTS_DIR);
+    as defence in depth this mount still never serves anything under an
+    outreach/ subfolder."""
+
+    async def get_response(self, path, scope):
+        if _is_outreach_shot_path(str(self.directory), path):
+            from starlette.exceptions import HTTPException as StarletteHTTPException
+            raise StarletteHTTPException(status_code=404)
+        return await super().get_response(path, scope)
+
+
 # Mount screenshots folder
 os.makedirs(SCREENSHOTS_DIR, exist_ok=True)
-app.mount("/screenshots", StaticFiles(directory=SCREENSHOTS_DIR), name="screenshots")
+app.mount("/screenshots", _PublicScreenshots(directory=SCREENSHOTS_DIR), name="screenshots")
 
 # Mount Vite frontend (for production deployment on Railway)
+@app.middleware("http")
+async def _revalidate_html(request: Request, call_next):
+    """HTML pages (the app's index.html) are revalidated on every load, so
+    a browser never keeps showing an old build after an update. The hashed
+    JS/CSS files it points to still cache normally."""
+    response = await call_next(request)
+    if response.headers.get("content-type", "").startswith("text/html"):
+        response.headers.setdefault("Cache-Control", "no-cache")
+    return response
+
+
 frontend_dist = os.path.join(os.path.dirname(__file__), "frontend", "dist")
 if os.path.exists(frontend_dist):
     app.mount("/", StaticFiles(directory=frontend_dist, html=True), name="frontend")

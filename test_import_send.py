@@ -210,8 +210,13 @@ def test_a_db_failure_after_a_successful_send_cannot_lead_to_a_resend(env, monke
         raise RuntimeError("db down")
 
     monkeypatch.setattr(app_module.db, "log_email", boom)
-    assert _post(client, lead_id).status_code == 500
+    # The email went out: a logging error after it is printed, not reported as
+    # a failure (a 500 would invite a retry of a delivered email).
+    assert _post(client, lead_id).status_code == 200
     assert import_store.get_lead(lead_id)["status"] == "sent"
+    assert len(sender.calls) == 1
+    # and a second attempt is refused: the lead is no longer approved
+    assert _post(client, lead_id).status_code == 409
     assert len(sender.calls) == 1
 
 

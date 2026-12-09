@@ -1,9 +1,16 @@
-import { useState, useRef, useEffect, useMemo } from 'react';
+import { useState, useRef, useEffect, useMemo, useCallback } from 'react';
 import axios from 'axios';
 import { createPdfReport, downloadReportPdf, reportErrorMessage, blobErrorMessage } from './pdfReport';
 import { parseInstagramUsername, normaliseWebsite, defaultCompany } from './fullAudit';
 import ImportView from './ImportView.jsx';
-import { Search, Zap, Send, Loader2, X, Check, Activity, BarChart, FileText, Home, Clock, DollarSign, LayoutDashboard, Calendar, FileEdit, MapPin, Eye, EyeOff, MessageSquare, MessageCircle, AlertTriangle, RefreshCw, Sprout, Shirt, HelpCircle, Bot, FileSpreadsheet, Layers } from 'lucide-react';
+import SendingBanner from './SendingBanner.jsx';
+import OutreachView from './OutreachView.jsx';
+import FindLeadsView from './FindLeadsView.jsx';
+import Sidebar from './Sidebar.jsx';
+import './shell.css';
+import { createLead, unreadReplyCount } from './outreachApi';
+import { errText, errCode, isReviewWarning, stopsTheRun } from './apiErrors';
+import { Search, Zap, Send, Loader2, X, Check, Activity, BarChart, FileText, Clock, DollarSign, Calendar, FileEdit, MapPin, Eye, EyeOff, MessageSquare, MessageCircle, AlertTriangle, RefreshCw, Sprout, Shirt, Bot } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { NICHES, CITIES } from './searchOptions';
 import { AGRI_NICHES } from './agriNiches';
@@ -52,6 +59,31 @@ const LEAD_SORT_COMPARATORS = {
 // so the button always explains the page you're actually looking at rather
 // than one generic help screen nobody reads past the first line.
 const HELP_CONTENT = {
+  find: {
+    title: 'Find leads: from a search to leads ready to review',
+    tips: [
+      'Type the kind of business and a city, or click one of the suggestions, then press Find leads. That is the only click needed.',
+      'The app searches Google Maps, opens the Instagram linked from each business website, and scores it on the brief: a readable profile, 5,000 to 500,000 followers, at least 4 posts in the last 30 days, and selling straight to customers.',
+      'B2B, agriculture, textile and IT businesses are skipped before anything is read. Every skip shows its reason under "Why N were skipped".',
+      'Good leads go straight into Review & send with their numbers, the issues found on their Instagram and a suggested note. The email is only one the business publishes on its site or in its bio, never a guess.',
+      'Instagram is read gently (about 20 profiles an hour). When that limit is reached the run waits and carries on by itself; you can close this page.',
+      'Nothing is emailed from here. Each lead still needs your note and a Queue click in Review & send.',
+    ],
+  },
+  replies: {
+    title: 'Replies: answer the people who wrote back',
+    tips: [
+      'Every reply to an outreach email lands here and stops that lead\'s follow-up.',
+      'Tag each reply Hot, Follow-up, Not now or Unsubscribe. Unsubscribe also stops all future email to that address.',
+    ],
+  },
+  results: {
+    title: 'Results: is it working?',
+    tips: [
+      'One row per week: emails sent, replies and positive replies. Open rate shows only when open tracking is on.',
+      'The brief\'s bar for sending more each week is a reply rate above 10%.',
+    ],
+  },
   home: {
     title: 'Dashboard — finding & auditing leads',
     tips: [
@@ -111,6 +143,20 @@ const HELP_CONTENT = {
       'Nothing here is saved: the last result stays until you reload the page.',
     ],
   },
+  outreach: {
+    title: 'Review & send: researched leads, one geography per batch',
+    tips: [
+      'Leads arrive here from Find leads by themselves. You can also add them with "Add to outreach" in Social audit or Full audit, "Send to outreach" in CSV import, or by hand at the bottom of this page.',
+      'Open a lead and press "Use suggested note" to start the brand observation from what the automatic audit found, then check it on their Instagram and rewrite it in your own words.',
+      'Open a lead to fill in the email, industry, geography and the two checkboxes. The score needs 4 of 5 to send; the list under Queue says exactly what still blocks it.',
+      'Write the manual audit after looking at their Instagram in a real browser: one brand observation (35 words at most, no dashes), the numbers you counted, and 3 to 8 findings with why and fix. Only numbers you recorded can appear in the emails.',
+      'Queue renders the day 1 email, the day 4 follow-up and the client PDF exactly as they will go out. Read them in the lead. Editing the lead or its audit puts it back to Ready.',
+      'To send, choose one geography, tick the queued leads and click Send. Leads go out one at a time a few minutes apart, within the weekly cap, and you can Stop at any time.',
+      'Follow-ups go out by themselves on day 4 and 5 if there is no reply. A reply moves the lead to Replied - Manual and nothing more is sent.',
+      'Check delivery means it is not certain an email went out: look at History and the outreach mailbox Sent folder, then record what you found in the lead.',
+      'Archive off target shows leads that look like B2B, agriculture, textile or IT businesses and the word that matched. Only the ones you tick are archived, and they can be unarchived.',
+    ],
+  },
   import: {
     title: 'Import: emailing a lead list from a CSV',
     tips: [
@@ -134,7 +180,39 @@ if (import.meta.env.VITE_API_KEY) {
 }
 
 function App() {
-  const [currentView, setCurrentView] = useState('home');
+  const [currentView, setCurrentView] = useState('find');
+  // New reply badge on the Outreach nav button: unread genuine replies, polled once a minute.
+  const [unreadReplies, setUnreadReplies] = useState(0);
+  const [replyToast, setReplyToast] = useState('');
+  const lastUnread = useRef(null);
+  const applyUnread = useCallback((n) => {
+    const count = Number(n) || 0;
+    if (lastUnread.current !== null && count > lastUnread.current) {
+      const fresh = count - lastUnread.current;
+      setReplyToast(`${fresh} new repl${fresh === 1 ? 'y' : 'ies'} in Outreach`);
+    }
+    if (lastUnread.current === null && count > 0) setReplyToast(`${count} unread repl${count === 1 ? 'y' : 'ies'} waiting in Outreach`);
+    lastUnread.current = count;
+    setUnreadReplies(count);
+  }, []);
+  useEffect(() => {
+    let alive = true;
+    const poll = () => {
+      if (document.hidden) return;
+      unreadReplyCount().then((n) => { if (alive) applyUnread(n); })
+        .catch((err) => console.warn('Reply badge poll failed:', err?.message || err));
+    };
+    const onVisible = () => { if (!document.hidden) poll(); };
+    poll();
+    const t = setInterval(poll, 60000);
+    document.addEventListener('visibilitychange', onVisible);
+    return () => { alive = false; clearInterval(t); document.removeEventListener('visibilitychange', onVisible); };
+  }, [applyUnread]);
+  useEffect(() => {
+    if (!replyToast) return undefined;
+    const t = setTimeout(() => setReplyToast(''), 8000);
+    return () => clearTimeout(t);
+  }, [replyToast]);
   const [niche, setNiche] = useState('');
   const [city, setCity] = useState('');
   const [limit, setLimit] = useState(10);
@@ -313,6 +391,8 @@ function App() {
   const [socialActiveChannel, setSocialActiveChannel] = useState({});
   // Which "<index>-<platform>" Social PDF is being made right now.
   const [socialPdfBusy, setSocialPdfBusy] = useState({});
+  // Per Instagram result: { busy, ok, text } for the "Add to outreach" button.
+  const [outreachAdd, setOutreachAdd] = useState({});
   const [socialDrafts, setSocialDrafts] = useState([]);
   const [socialDraftsGroupBy, setSocialDraftsGroupBy] = useState('day');
   // Full Audit page (2026-11-03): one Instagram account + one website audited
@@ -1244,7 +1324,8 @@ function App() {
       // before showing "failed" and sending the human on a wasted, paid-for
       // retry of an audit that in fact already succeeded.
       let recovered = null;
-      if (lead.Website) {
+      // A definite refusal (AI is off) never ran anything, so there is nothing to recover.
+      if (lead.Website && errCode(err) !== 'ai_disabled') {
         try {
           const r = await axios.get(`${API_BASE}/api/audit/recover`, { params: { website: lead.Website } });
           recovered = r.data?.draft || null;
@@ -1269,7 +1350,7 @@ function App() {
           recoveredAfterDroppedConnection: true,
         });
       } else {
-        finishAudit({ error: err.response?.data?.detail || err.message });
+        finishAudit({ error: errText(err) });
       }
     }
   };
@@ -1466,16 +1547,19 @@ function App() {
   // /api/send returns 409 when the draft carries unacknowledged review
   // warnings or is old enough that its audit data may be stale. That's a
   // deliberate stop, not an error: show the human exactly what was flagged
-  // and only retry if they explicitly choose to send anyway.
+  // and only retry if they explicitly choose to send anyway. Every other 409
+  // (legacy_cold_disabled, main_domain_sender, outreach_*, presend_gate,
+  // missing_variables...) cannot be acknowledged away: the caller shows its
+  // message and nothing is resent.
   const sendWithAcknowledgement = async (payload) => {
     try {
       const res = await axios.post(`${API_BASE}/api/send`, payload);
       fetchSentWebsites(); // refresh the "Already sent" badge for this website right away
       return res;
     } catch (err) {
-      if (err.response?.status !== 409) throw err;
+      if (!isReviewWarning(err)) throw err;
 
-      const detail = err.response.data?.detail || {};
+      const detail = err.response.data.detail;
       const warnings = detail.warnings || [];
       const proceed = window.confirm(
         `${detail.message || 'This draft was flagged during review.'}\n\n` +
@@ -1521,7 +1605,7 @@ function App() {
       setLeads(finalLeads);
     } catch (err) {
       console.error('Send failed:', err);
-      alert(`Failed to send email: ${err.response?.data?.detail || err.message}`);
+      alert(`Failed to send email: ${errText(err)}`);
       const finalLeads = [...leads];
       finalLeads[index].auditState = 'done';
       setLeads(finalLeads);
@@ -1569,7 +1653,7 @@ function App() {
       fetchDraftedWebsites();
     } catch (err) {
       console.error('Draft send failed:', err);
-      alert(`Failed to send draft email: ${err.response?.data?.detail || err.message}`);
+      alert(`Failed to send draft email: ${errText(err)}`);
       setDrafts(originalDrafts);
     }
   };
@@ -1605,6 +1689,8 @@ function App() {
     let sent = 0;
     let failed = 0;
     let stoppedAtDailyCap = false;
+    let stoppedAtWeeklyCap = false;
+    let stoppedReason = '';
     let rateLimitWaits = 0;
 
     for (let idx = 0; idx < sendable.length; idx++) {
@@ -1626,7 +1712,19 @@ function App() {
         setDrafts(prev => prev.filter(d => d.id !== draft.id));
       } catch (err) {
         const detail = typeof err.response?.data?.detail === 'string' ? err.response.data.detail : '';
-        if (err.response?.status === 429 && /daily sending limit/i.test(detail)) {
+        const capCode = errCode(err);
+        if (capCode === 'weekly_cap') {
+          // The weekly cap (resets Monday 00:00 IST). Retrying cannot help.
+          stoppedAtWeeklyCap = true;
+          break;
+        }
+        if (capCode !== 'daily_cap' && stopsTheRun(err)) {
+          // Paused, a cold recipient on a legacy route, or a sender problem:
+          // every remaining draft would be refused the same way.
+          stoppedReason = errText(err);
+          break;
+        }
+        if (err.response?.status === 429 && (capCode === 'daily_cap' || /daily sending limit/i.test(detail))) {
           // The real cap — SES warm-up ceiling. Retrying just 429s again
           // until the rolling 24h window clears, so stop the whole run.
           stoppedAtDailyCap = true;
@@ -1667,6 +1765,8 @@ function App() {
       `Send All finished.\n\nSent: ${sent}` +
       (failed ? `\nFailed: ${failed}` : '') +
       (stoppedAtDailyCap ? `\nStopped: hit the daily sending cap (SES warm-up limit) — run again tomorrow for the rest.` : '') +
+      (stoppedAtWeeklyCap ? `\nStopped: hit the weekly sending cap. It resets on Monday at 00:00 India time.` : '') +
+      (stoppedReason ? `\nStopped: ${stoppedReason}` : '') +
       (rateLimitWaits > 6 ? `\nStopped: the send endpoint kept rate-limiting — wait a few minutes and run again for the rest.` : '') +
       (sendAllStopRef.current ? `\nStopped early by you.` : '')
     );
@@ -2810,7 +2910,7 @@ function App() {
         alert(`Send failed: ${res.data.error || 'unknown'}`);
       }
     } catch (err) {
-      alert(`Send failed: ${err.response?.data?.detail || err.message}`);
+      alert(`Send failed: ${errText(err)}`);
     }
   };
 
@@ -2918,11 +3018,44 @@ function App() {
     }
   };
 
+  // "Add to outreach": the business and its automatic Instagram audit become an
+  // outreach lead (needs research until it has an email and a manual audit).
+  // Only the audit itself goes over, never the AI email drafted here.
+  // Keyed by the handle, not the result's position, so a new search never
+  // shows another business as added.
+  const outreachAddKey = (biz, view) => `ig-${biz.audit?.instagram?.profile?.handle || view.key}`;
+  const addToOutreach = async (biz, view) => {
+    const data = biz.audit?.instagram;
+    if (!data?.profile) return;
+    const key = outreachAddKey(biz, view);
+    setOutreachAdd(prev => ({ ...prev, [key]: { busy: true, ok: false, text: '' } }));
+    const auto_snapshot = { platform: 'instagram' };
+    ['profile', 'issues', 'lead_score', 'audience_quality', 'engagement', 'note'].forEach(k => {
+      if (data[k] !== undefined && data[k] !== null) auto_snapshot[k] = data[k];
+    });
+    try {
+      const lead = await createLead({
+        company: (biz.company || '').slice(0, 200),
+        website: (biz.website || '').slice(0, 500),
+        instagram_handle: data.profile.handle || '',
+        source: view.source || 'social',
+        auto_snapshot,
+      });
+      setOutreachAdd(prev => ({ ...prev, [key]: {
+        busy: false, ok: true,
+        text: `Added to Outreach as lead ${lead.id} (score ${lead.score ?? 0} of 5). Open the Outreach tab to add the email and write the audit.`,
+      } }));
+    } catch (err) {
+      setOutreachAdd(prev => ({ ...prev, [key]: { busy: false, ok: false, text: errText(err) } }));
+    }
+  };
+
   // The Social tab's view of result `i` in socialBusinesses. renderSocialAuditResult
   // takes any business object plus such a view, so the Full Audit page can render
   // a business it holds in its own state with the same block.
   const socialResultView = (i) => ({
     key: String(i),
+    source: 'social',
     setCopy: (platform, channel, field, value) => setSocialCopy(i, platform, channel, field, value),
     onCombined: (biz, platform) => handleSocialCombinedPdf(biz, i, platform),
   });
@@ -2986,6 +3119,22 @@ function App() {
                 </select>
               )}
             </div>
+            {platform === 'instagram' && data.profile && (
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', margin: '0 0 6px' }}>
+                <button
+                  type="button"
+                  disabled={!!outreachAdd[outreachAddKey(biz, view)]?.busy || !!outreachAdd[outreachAddKey(biz, view)]?.ok}
+                  onClick={() => addToOutreach(biz, view)}
+                  title="Add this business and its Instagram audit to the Outreach tab. Nothing is sent."
+                  style={{ fontSize: '12px', padding: '4px 12px', borderRadius: '8px', border: '1px solid #2563eb', background: 'transparent', color: '#2563eb', fontWeight: 600, cursor: outreachAdd[outreachAddKey(biz, view)]?.busy || outreachAdd[outreachAddKey(biz, view)]?.ok ? 'default' : 'pointer' }}
+                >
+                  {outreachAdd[outreachAddKey(biz, view)]?.busy ? 'Adding...' : (outreachAdd[outreachAddKey(biz, view)]?.ok ? 'Added to outreach' : 'Add to outreach')}
+                </button>
+                {outreachAdd[outreachAddKey(biz, view)]?.text && (
+                  <span style={{ fontSize: '12px', color: outreachAdd[outreachAddKey(biz, view)].ok ? '#059669' : '#dc2626' }}>{outreachAdd[outreachAddKey(biz, view)].text}</span>
+                )}
+              </div>
+            )}
             {data.lead_score && (data.lead_score.reasons || []).length > 0 && (
               <ul style={{ margin: '0 0 6px', paddingLeft: '18px', color: '#64748b', fontSize: '12px' }}>
                 {data.lead_score.reasons.map((r, k) => <li key={k}>{r}</li>)}
@@ -3060,6 +3209,11 @@ function App() {
                       <button type="button" onClick={() => saveSocialDraft(biz, platform, active)}
                         style={{ fontSize: '12px', padding: '5px 12px', borderRadius: '8px', border: 'none', background: '#10b981', color: '#fff', fontWeight: 600, cursor: 'pointer' }}>Save draft</button>
                     </div>
+                  </div>
+                )}
+                {data.outreach_status === 'ai_disabled' && (
+                  <div role="note" style={{ marginTop: '10px', fontSize: '12px', color: '#92400e' }}>
+                    AI is off, so no outreach copy was written. The Outreach tab writes its emails without AI.
                   </div>
                 )}
               </>
@@ -3360,6 +3514,7 @@ function App() {
     const siteDone = run?.site.state === 'done';
     const fullView = {
       key: 'full',
+      source: 'full_audit',
       setCopy: setFullCopy,
       onCombined: () => handleFullCombinedPdf(),
       combinedReady: !blocker,
@@ -3720,7 +3875,7 @@ function App() {
       }));
     } catch (err) {
       console.error('Generate follow-up failed:', err);
-      alert(`Could not draft a follow-up: ${err.response?.data?.detail || err.message}`);
+      alert(`Could not draft a follow-up: ${errText(err)}`);
       setFollowupDrafts(prev => ({ ...prev, [logId]: { ...prev[logId], loading: false } }));
     }
   };
@@ -3745,7 +3900,7 @@ function App() {
       setHistoryLogs(res.data.history);
     } catch (err) {
       console.error('Send follow-up failed:', err);
-      alert(`Could not send the follow-up: ${err.response?.data?.detail || err.message}`);
+      alert(`Could not send the follow-up: ${errText(err)}`);
       setFollowupDrafts(prev => ({ ...prev, [logId]: { ...prev[logId], sending: false } }));
     }
   };
@@ -4251,98 +4406,28 @@ function App() {
   };
 
   return (
-    <div className="app-container" style={{ display: 'flex', flexDirection: 'column', minHeight: '100vh', padding: 0 }}>
-      <div className="bg-glow-left"></div>
-      <div className="bg-glow-right"></div>
-      
-      {/* Top Navigation */}
-      <nav style={{ background: 'rgba(15, 23, 42, 0.7)', backdropFilter: 'blur(20px)', border: '1px solid rgba(255,255,255,0.1)', padding: '12px 32px', display: 'flex', flexDirection: 'row', alignItems: 'center', gap: '32px', zIndex: 10, borderRadius: '50px', margin: '24px auto 0 auto', width: '92%', maxWidth: '1200px', boxShadow: '0 8px 32px rgba(0,0,0,0.2)' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '12px', color: '#fff' }}>
-          <Zap className="logo-icon" size={28} />
-          <h1 style={{ margin: 0, fontSize: '20px', letterSpacing: '-0.5px' }}>Lead Audit AI</h1>
-        </div>
-        
-        <div style={{ display: 'flex', alignItems: 'center', gap: '16px', marginLeft: 'auto' }}>
-          <button 
-            onClick={() => setCurrentView('home')}
-            style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '10px 16px', background: currentView === 'home' ? 'rgba(255,255,255,0.15)' : 'transparent', border: 'none', borderRadius: '8px', color: currentView === 'home' ? '#fff' : '#94a3b8', cursor: 'pointer', fontSize: '15px', fontWeight: currentView === 'home' ? 'bold' : 'normal', transition: 'all 0.2s' }}
-          >
-            <Home size={18} /> Dashboard
-          </button>
-          <button
-            onClick={() => setCurrentView('agriculture')}
-            style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '10px 16px', background: currentView === 'agriculture' ? 'rgba(255,255,255,0.15)' : 'transparent', border: 'none', borderRadius: '8px', color: currentView === 'agriculture' ? '#fff' : '#94a3b8', cursor: 'pointer', fontSize: '15px', fontWeight: currentView === 'agriculture' ? 'bold' : 'normal', transition: 'all 0.2s' }}
-          >
-            <Sprout size={18} /> Agriculture
-          </button>
-          <button
-            onClick={() => setCurrentView('social')}
-            style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '10px 16px', background: currentView === 'social' ? 'rgba(255,255,255,0.15)' : 'transparent', border: 'none', borderRadius: '8px', color: currentView === 'social' ? '#fff' : '#94a3b8', cursor: 'pointer', fontSize: '15px', fontWeight: currentView === 'social' ? 'bold' : 'normal', transition: 'all 0.2s' }}
-          >
-            <MessageCircle size={18} /> Social
-          </button>
-          <button
-            onClick={() => setCurrentView('fullaudit')}
-            style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '10px 16px', background: currentView === 'fullaudit' ? 'rgba(255,255,255,0.15)' : 'transparent', border: 'none', borderRadius: '8px', color: currentView === 'fullaudit' ? '#fff' : '#94a3b8', cursor: 'pointer', fontSize: '15px', fontWeight: currentView === 'fullaudit' ? 'bold' : 'normal', transition: 'all 0.2s' }}
-          >
-            <Layers size={18} /> Full Audit
-          </button>
-          <button
-            onClick={() => setCurrentView('drafts')}
-            style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '10px 16px', background: currentView === 'drafts' ? 'rgba(255,255,255,0.15)' : 'transparent', border: 'none', borderRadius: '8px', color: currentView === 'drafts' ? '#fff' : '#94a3b8', cursor: 'pointer', fontSize: '15px', fontWeight: currentView === 'drafts' ? 'bold' : 'normal', transition: 'all 0.2s' }}
-          >
-            <FileEdit size={18} /> Drafts
-          </button>
-          <button 
-            onClick={() => setCurrentView('cost')}
-            style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '10px 16px', background: currentView === 'cost' ? 'rgba(255,255,255,0.15)' : 'transparent', border: 'none', borderRadius: '8px', color: currentView === 'cost' ? '#fff' : '#94a3b8', cursor: 'pointer', fontSize: '15px', fontWeight: currentView === 'cost' ? 'bold' : 'normal', transition: 'all 0.2s' }}
-          >
-            <LayoutDashboard size={18} /> Costs
-          </button>
-          <button 
-            onClick={() => setCurrentView('history')}
-            style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '10px 16px', background: currentView === 'history' ? 'rgba(255,255,255,0.15)' : 'transparent', border: 'none', borderRadius: '8px', color: currentView === 'history' ? '#fff' : '#94a3b8', cursor: 'pointer', fontSize: '15px', fontWeight: currentView === 'history' ? 'bold' : 'normal', transition: 'all 0.2s' }}
-          >
-            <Clock size={18} /> History
-          </button>
-          <button
-            onClick={() => setCurrentView('import')}
-            style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '10px 16px', background: currentView === 'import' ? 'rgba(255,255,255,0.15)' : 'transparent', border: 'none', borderRadius: '8px', color: currentView === 'import' ? '#fff' : '#94a3b8', cursor: 'pointer', fontSize: '15px', fontWeight: currentView === 'import' ? 'bold' : 'normal', transition: 'all 0.2s' }}
-          >
-            <FileSpreadsheet size={18} /> Import
-          </button>
-          
-          {/* Global Total Cost Pill in Navbar */}
-          <div 
-            style={{ marginLeft: '16px', background: 'rgba(16, 185, 129, 0.1)', padding: '6px 16px', borderRadius: '50px', border: '1px solid rgba(16, 185, 129, 0.3)', display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer' }}
-            onClick={() => setCurrentView('cost')}
-          >
-            <span style={{ fontSize: '11px', color: '#94a3b8', textTransform: 'uppercase', letterSpacing: '1px' }}>Cost</span>
-            <span style={{ fontSize: '16px', fontWeight: 'bold', color: '#10b981' }}>${totalAllTime.toFixed(5)}</span>
-          </div>
+    <div className="shell">
+      <Sidebar
+        currentView={currentView}
+        onNavigate={(view) => { setShowHelp(false); setCurrentView(view); }}
+        unreadReplies={unreadReplies}
+        totalCost={totalAllTime}
+        helpOpen={showHelp}
+        onHelp={() => setShowHelp(v => !v)}
+      />
 
-          <button
-            type="button"
-            onClick={() => setShowHelp(v => !v)}
-            title="How to use this page"
-            style={{ marginLeft: '12px', width: 34, height: 34, borderRadius: '50%', background: showHelp ? 'rgba(255,255,255,0.15)' : 'transparent', border: '1px solid rgba(255,255,255,0.2)', color: '#e2e8f0', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
-          >
-            <HelpCircle size={18} />
-          </button>
-        </div>
-      </nav>
-
+      <div className="shell-main">
       {showHelp && HELP_CONTENT[currentView] && (
         <>
           <div onClick={() => setShowHelp(false)} style={{ position: 'fixed', inset: 0, zIndex: 19 }} />
-          <div style={{
-            position: 'fixed', top: 92, right: '4%', maxWidth: 420, width: '92%',
-            background: 'rgba(15, 23, 42, 0.97)', border: '1px solid rgba(255,255,255,0.15)',
-            borderRadius: 16, padding: '20px 22px', boxShadow: '0 12px 40px rgba(0,0,0,0.4)', zIndex: 20,
+          <div role="dialog" aria-label={HELP_CONTENT[currentView].title} style={{
+            position: 'fixed', bottom: 24, left: 264, maxWidth: 440, width: 'calc(100% - 48px)',
+            background: '#1b2236', border: '1px solid #3a4360',
+            borderRadius: 14, padding: '20px 22px', boxShadow: '0 12px 40px rgba(0,0,0,0.3)', zIndex: 20,
           }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 12 }}>
               <h3 style={{ margin: 0, color: '#fff', fontSize: 16 }}>{HELP_CONTENT[currentView].title}</h3>
-              <button type="button" onClick={() => setShowHelp(false)} style={{ background: 'transparent', border: 'none', color: '#94a3b8', cursor: 'pointer', padding: 0 }}>
+              <button type="button" aria-label="Close help" onClick={() => setShowHelp(false)} style={{ background: 'transparent', border: 'none', color: '#94a3b8', cursor: 'pointer', padding: 0 }}>
                 <X size={18} />
               </button>
             </div>
@@ -4355,8 +4440,10 @@ function App() {
         </>
       )}
 
+      <SendingBanner compact />
       {/* Main Content */}
-      <main className="main-content" style={{ flex: 1, padding: '40px', overflowY: 'auto' }}>
+      <main className="main-content shell-content">
+        {currentView === 'find' && <FindLeadsView onOpenReview={() => setCurrentView('outreach')} />}
         {currentView === 'home' && renderHome()}
         {currentView === 'agriculture' && renderAgriculture()}
         {currentView === 'social' && renderSocial()}
@@ -4365,7 +4452,17 @@ function App() {
         {currentView === 'history' && renderHistory()}
         {currentView === 'cost' && renderCost()}
         {currentView === 'import' && <ImportView />}
+        {replyToast && (
+          <div role="status" onClick={() => { setReplyToast(''); setCurrentView('replies'); }}
+            style={{ position: 'fixed', bottom: '24px', right: '24px', zIndex: 1000, background: '#1b2236', color: '#fff', padding: '12px 18px', borderRadius: '10px', boxShadow: '0 6px 24px rgba(0,0,0,0.35)', cursor: 'pointer', fontSize: '14px' }}>
+            {replyToast}. Click to open.
+          </div>
+        )}
+        {currentView === 'outreach' && <OutreachView unreadReplies={unreadReplies} onUnreadChange={applyUnread} />}
+        {currentView === 'replies' && <OutreachView key="replies" initialTab="replies" unreadReplies={unreadReplies} onUnreadChange={applyUnread} />}
+        {currentView === 'results' && <OutreachView key="results" initialTab="analytics" unreadReplies={unreadReplies} onUnreadChange={applyUnread} />}
       </main>
+      </div>
     </div>
   );
 }

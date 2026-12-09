@@ -10,8 +10,17 @@ def get_sender():
     Both senders expose the same interface, so callers never need to know
     which one they got. Defaults to SES, so an environment that has never
     heard of EMAIL_PROVIDER keeps its existing behaviour.
+
+    Once OUTREACH_FROM_EMAIL is set, the outreach mailbox (SMTP or SES, see
+    emailer/outreach_config.py) is the only sender: all mail, cold and warm,
+    goes from it. Without it the legacy sender is returned, and while
+    OUTREACH_REQUIRED is on the send guard refuses every send it attempts.
     """
-    provider = (config.EMAIL_PROVIDER or "ses").strip().lower()
+    if (config.OUTREACH_FROM_EMAIL or "").strip():
+        from emailer import outreach_config
+        return outreach_config.build_sender()
+
+    provider =(config.EMAIL_PROVIDER or "ses").strip().lower()
 
     if provider == "gmail":
         from emailer.gmail_sender import GmailSender

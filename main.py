@@ -8,9 +8,11 @@ import random
 import sys
 
 import config
+from analyzer import ai_switch
 from analyzer.ai_audit import AIAuditor
 from analyzer.budget_signal import estimate_budget_fit, clears_min_tier
 from emailer import get_sender
+from emailer import send_guard
 from enrichment.decision_maker import DecisionMaker
 from scrapers.instagram import InstagramScraper
 from scrapers.website import WebsiteScraper
@@ -206,6 +208,14 @@ _MAX_SEND_DELAY_SECONDS = 240
 async def run_batch():
     """Run a batch of emails for pending leads."""
     global emails_sent
+    if send_guard.is_paused():
+        print("[Batch] Sending is paused; nothing to do.")
+        return
+    if not ai_switch.ai_enabled():
+        # Every lead in this batch needs an AI draft; stop before touching any
+        # of them rather than marking each one failed in the CRM.
+        print(f"[Batch] {ai_switch.MESSAGE} The batch needs AI; nothing to do.")
+        return
     emails_sent = 0
 
     print("--- Starting Lead Audit Bot Batch ---")
@@ -254,59 +264,11 @@ async def run_batch():
     stats = sheets.get_stats()
     print(f"\nBatch done! Current CRM stats: {stats}")
 
-async def run_followups():
-    """Run follow-up drip campaigns."""
-    print("--- Starting Follow-up Batch ---")
-
-    leads = sheets.get_leads_for_followup(max_stage=2)
-    print(f"Leads ready for follow-up: {len(leads)}")
-
-    for lead in leads:
-        company = lead.get("Company", "")
-        website = lead.get("Website", "")
-        contact = lead.get("Contact Name", "")
-        email = lead.get("Email", "")
-        subject = lead.get("Email Subject", "")
-        stage = lead.get("Follow-up Stage", 0)
-        original_message_id = lead.get("Message ID", "")
-
-        if not email or not subject:
-            continue
-
-        new_stage = int(stage) + 1
-        print(f"Sending Follow-up {new_stage} to {company} ({email})")
-
-        body = ses.generate_followup(contact, new_stage, YOUR_NAME)
-        success = ses.send_followup(email, subject, body, in_reply_to=original_message_id)
-
-        if success and "row_number" in lead:
-            sheets.increment_followup(lead["row_number"], new_stage)
-
-        if success:
-            # Previously never logged at all — this whole automated path
-            # only bumped the Sheets stage counter, so a follow-up sent
-            # this way was invisible in the History tab and its content
-            # unrecoverable (live-reported 2026-09-25: "i wasnt able to
-            # see the follow ups mail that i sent"). Now matches what
-            # /api/send-followup already does for a manually-sent
-            # follow-up: log the real send, and where the original is
-            # findable by its Message-ID, link followup_of and inherit
-            # sector/niche so it lands in the right History category too.
-            # send_followup() swallows its own message_id and doesn't
-            # return it (see its docstring), so this row's message_id
-            # stays blank — a second follow-up off THIS one won't have
-            # anything to thread against, same limitation the manual path
-            # already has.
-            original = await asyncio.to_thread(db.get_email_history_by_message_id, original_message_id)
-            await asyncio.to_thread(
-                db.log_email, company, website, email, config.FROM_EMAIL, subject, body,
-                variant="followup-auto",
-                followup_of=(original.get("id") if original else None),
-                sector=(original.get("sector") or "") if original else "",
-                niche=(original.get("niche") or "") if original else "",
-            )
-
-    print("--- Follow-up Batch Complete ---")
+# run_followups() (the old Sheets drip, stage 1 and 2 follow-ups after any
+# first touch) was deleted in the outreach rework's final review: nothing
+# called it (the scheduler stopped running it, there is no CLI entry point)
+# and it could send a third email to an outreach lead. The only automated
+# follow-up is the outreach day 4 one (outreach/sequence.py).
 
 
 if __name__ == "__main__":

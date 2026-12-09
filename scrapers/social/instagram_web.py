@@ -153,6 +153,17 @@ class InstagramThrottle:
                     f"to Instagram). Try again in about {mins} minutes.")
         return None
 
+    def seconds_until_free(self) -> float:
+        """How long until blocked_note() would allow a load (0 = now). For a
+        caller that prefers waiting politely over giving up (the Find leads
+        job). Consumes no slot."""
+        now = self._clock()
+        wait = max(0.0, self._locked_until - now)
+        self._prune(now)
+        if len(self._loads) >= self.max_per_hour:
+            wait = max(wait, self._loads[0] + 3600 - now)
+        return wait
+
     def acquire(self) -> str | None:
         """Take one load slot (waiting out the minimum interval). Returns
         None when the load may go ahead, else the note to show instead."""

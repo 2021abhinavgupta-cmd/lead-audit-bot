@@ -2,6 +2,8 @@ import { useState, useEffect, useCallback, useRef } from 'react';
 import axios from 'axios';
 import { Upload, Loader2, Check, X, AlertTriangle, Send, RotateCcw, Ban, Sparkles, FileText } from 'lucide-react';
 import { createPdfReport, reportErrorMessage } from './pdfReport';
+import { errText, stopsTheRun } from './apiErrors';
+import { createFromImport } from './outreachApi';
 
 const API_BASE = '';
 const PAGE = 50;
@@ -13,6 +15,11 @@ const SKIP_LABELS = {
   second_contact: 'Second contact', manual: 'Skipped by you',
 };
 const RESTORABLE = ['gov_domain', 'second_contact', 'manual'];
+// Why an import lead was not copied to Outreach (outreach/service.create_from_import).
+const OUTREACH_SKIP_LABELS = {
+  not_found: 'not found', archived: 'archived', no_email: 'no valid email', suppressed: 'unsubscribed',
+  already_emailed: 'already emailed', duplicate: 'already in Outreach',
+};
 const STATUS_COLOR = {
   ready: '#38bdf8', drafted: '#a78bfa', approved: '#10b981', sent: '#64748b',
   failed: '#f87171', skipped: '#f59e0b',
@@ -28,12 +35,6 @@ const FAILED_NOTE = 'Check History before retrying: a timeout can mean the email
 const AUDITABLE = ['ready', 'drafted'];
 const RE_AUDITABLE_AUDITS = ['failed', 'no_flaws', 'text_only', 'done'];
 
-const errText = (err) => {
-  const d = err?.response?.data?.detail;
-  if (!d) return err?.message || 'Request failed';
-  if (typeof d === 'string') return d;
-  return d.message || JSON.stringify(d);
-};
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const card = { padding: 16, background: 'rgba(255,255,255,0.04)', border: '1px solid rgba(255,255,255,0.1)', borderRadius: 12 };
@@ -68,6 +69,9 @@ export default function ImportView() {
   const [auditProg, setAuditProg] = useState(null);  // { running, total, done, no_flaws, failed, current }
   const [auditStarting, setAuditStarting] = useState(false);
   const [reportBusy, setReportBusy] = useState(false);
+  const [showArchived, setShowArchived] = useState(false);
+  const [toOutreachBusy, setToOutreachBusy] = useState(false);
+  const [outreachNote, setOutreachNote] = useState('');
 
   // The full design review as a PDF, for a lead who replied "yes". Takes about a minute.
   const makeReport = async (lead) => {
@@ -103,6 +107,8 @@ export default function ImportView() {
     if (!batchId) return Promise.resolve();
     const params = { limit: PAGE, offset };
     Object.entries(filters).forEach(([k, v]) => { if (v) params[k] = v; });
+    // Archived (off target) leads are hidden unless asked for (D3: never deleted).
+    if (showArchived) params.include_archived = true;
     return axios.get(`${API_BASE}/api/import/batches/${batchId}/leads`, { params })
       .then((r) => {
         if (!mountedRef.current) return;
@@ -112,7 +118,7 @@ export default function ImportView() {
         setPage(r.data);
       })
       .catch((e) => { if (mountedRef.current) setMessage(errText(e)); });
-  }, [batchId, filters, offset]);
+  }, [batchId, filters, offset, showArchived]);
 
   // Default pick: the stored batch if it still exists, else the newest batch with
   // work in progress (ready/drafted/approved), else the newest batch.
@@ -239,7 +245,7 @@ export default function ImportView() {
   };
 
   const toggle = (id) => setSelected((s) => { const n = new Set(s); if (n.has(id)) n.delete(id); else n.add(id); return n; });
-  const readyOnPage = page.leads.filter((l) => ['ready', 'failed'].includes(l.status));
+  const readyOnPage = page.leads.filter((l) => ['ready', 'failed'].includes(l.status) && !l.archived_at);
 
   const draftSelected = async () => {
     if (runningRef.current) return;
@@ -278,6 +284,7 @@ export default function ImportView() {
         }
         let attempt = 0;
         let abandoned = false;
+        let halted = false;
         while (attempt < 2) {
           try { await axios.post(`${API_BASE}/api/import/leads/${id}/draft`); break; } catch (err) {
             if (err.response?.status === 429 && attempt === 0) {
@@ -288,16 +295,42 @@ export default function ImportView() {
               continue;
             }
             failed += 1; note = errText(err);
+            // AI is off: every remaining draft would be refused the same way.
+            if (stopsTheRun(err)) { halted = true; break; }
             if (err.response?.status === 429) { await sleep(15000); }
             break;
           }
         }
         if (abandoned) { note = 'Stopped.'; break; }
+        if (halted) break;
         done += 1; setJobSafe({ kind: 'Drafting', done, total: ids.length, failed, note });
       }
       setJobSafe({ kind: 'Drafting', done, total: ids.length, failed, note: note || 'Finished.', finished: true });
       if (mountedRef.current) { setSelected(new Set()); loadLeads(); loadBatches(); }
     } finally { runningRef.current = false; }
+  };
+
+  // Copies the selected leads to the Outreach tab. They arrive as Needs
+  // Research (an import row has no Instagram handle). Nothing is sent.
+  const sendToOutreach = async () => {
+    const ids = [...selected];
+    if (!ids.length) return;
+    setToOutreachBusy(true); setOutreachNote(''); setMessage('');
+    try {
+      const res = await createFromImport(ids);
+      const created = res.created || [];
+      const skipped = res.skipped || [];
+      const reasons = {};
+      skipped.forEach((x) => { const k = OUTREACH_SKIP_LABELS[x.reason] || x.reason; reasons[k] = (reasons[k] || 0) + 1; });
+      const why = Object.entries(reasons).map(([k, n]) => `${n} ${k}`).join(', ');
+      setOutreachNote(`${created.length} added to Outreach (as Needs Research: add the Instagram handle and audit there).`
+        + (skipped.length ? ` ${skipped.length} skipped: ${why}.` : ''));
+      if (mountedRef.current) setSelected(new Set());
+    } catch (err) {
+      if (mountedRef.current) setMessage(errText(err));
+    } finally {
+      if (mountedRef.current) setToOutreachBusy(false);
+    }
   };
 
   const sendApproved = async () => {
@@ -306,7 +339,7 @@ export default function ImportView() {
     stopRef.current = false;
     setStarting(true);
     try {
-      const remaining = status?.remaining ?? 0;
+      const remaining = status ? (status.send_remaining ?? status.remaining ?? 0) : 0;
       let queue = [];
       try {
         const list = await axios.get(`${API_BASE}/api/import/batches/${batchId}/leads`, { params: { status: 'approved', limit: 200 } });
@@ -331,6 +364,9 @@ export default function ImportView() {
           } catch (err) {
             const detail = errText(err);
             if (err.response?.status === 429 && /Daily sending limit/i.test(detail)) { note = detail; stopRef.current = true; break; }
+            // Caps, paused, a cold recipient, a sender problem: every remaining
+            // lead would be refused the same way, so stop now (no retry, no pause).
+            if (stopsTheRun(err)) { note = detail; stopRef.current = true; break; }
             if (err.response?.status === 429 && attempt === 0) { attempt += 1; await sleep(20000); continue; }
             if (err.response?.data?.detail?.code === 'import_paused') { note = detail; stopRef.current = true; break; }
             failed += 1; note = detail; break;
@@ -412,7 +448,9 @@ export default function ImportView() {
   const facets = page.facets || {};
   const busy = (!!job && !job.finished) || starting;
   const approvedCount = facets.status?.approved || 0;
-  const sendDisabled = busy || !status || status.remaining <= 0 || approvedCount === 0 || usBlocked || !!status?.bounce?.paused;
+  // The smaller of today's and this week's room (weekly cap, Monday IST reset).
+  const sendRemaining = status ? (status.send_remaining ?? status.remaining ?? 0) : 0;
+  const sendDisabled = busy || !status || sendRemaining <= 0 || approvedCount === 0 || usBlocked || !!status?.bounce?.paused;
 
   return (
     <div className="glass" style={{ padding: 24, display: 'flex', flexDirection: 'column', gap: 20 }}>
@@ -445,6 +483,7 @@ export default function ImportView() {
         {status && (
           <span style={{ color: '#cbd5e1', fontSize: 13 }}>
             Sent today {status.sent_today} of {status.daily_limit}, {status.remaining} left
+            {status.weekly && ` · this week ${status.weekly.sent} of ${status.weekly.cap}`}
             {status.bounce?.sent > 0 && ` · bounce rate ${status.bounce.rate_pct}% over ${status.bounce.sent} sent`}
           </span>
         )}
@@ -502,17 +541,27 @@ export default function ImportView() {
             </select>
             <input style={{ ...input, minWidth: 180 }} placeholder="Search name, company, email" value={filters.q}
               onChange={(e) => { setFilters({ ...filters, q: e.target.value }); setOffset(0); }} />
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, color: '#94a3b8', fontSize: 13 }}>
+              <input type="checkbox" checked={showArchived} onChange={(e) => { setShowArchived(e.target.checked); setOffset(0); }} />
+              Show archived (off target)
+            </label>
           </div>
+          {outreachNote && <div style={{ ...card, borderColor: '#10b981', color: '#065f46' }}>{outreachNote}</div>}
 
           <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
             <button style={btn('#a78bfa', busy || selected.size === 0)} disabled={busy || selected.size === 0} onClick={draftSelected}>
               <Sparkles size={14} /> Draft {selected.size} selected
             </button>
+            <button style={btn('#2563eb', busy || toOutreachBusy || selected.size === 0)} disabled={busy || toOutreachBusy || selected.size === 0}
+              title="Send to outreach: copy the selected leads to the Outreach tab for research and a hand made audit. Nothing is sent."
+              onClick={sendToOutreach}>
+              {toOutreachBusy ? <Loader2 size={14} /> : <Send size={14} />} Send {selected.size} to outreach
+            </button>
             <button style={btn('#38bdf8', busy)} disabled={busy} onClick={() => setSelected(new Set(readyOnPage.map((l) => l.id)))}>
               Select all ready on this page
             </button>
             <button style={btn('#10b981', sendDisabled)} disabled={sendDisabled} onClick={sendApproved}>
-              <Send size={14} /> Send up to {Math.min(approvedCount, status?.remaining ?? 0)} approved
+              <Send size={14} /> Send up to {Math.min(approvedCount, sendRemaining)} approved
             </button>
             {busy && <button style={btn('#f87171')} onClick={() => { stopRef.current = true; }}><X size={14} /> Stop</button>}
           </div>
@@ -562,7 +611,7 @@ export default function ImportView() {
                 {page.leads.map((l) => (
                   <tr key={l.id} style={{ borderBottom: '1px solid rgba(255,255,255,0.05)' }}>
                     <td style={{ padding: 8 }}>
-                      {['ready', 'failed'].includes(l.status) && (
+                      {['ready', 'failed'].includes(l.status) && !l.archived_at && (
                         <input type="checkbox" checked={selected.has(l.id)} onChange={() => toggle(l.id)} disabled={busy} />
                       )}
                     </td>
@@ -572,6 +621,7 @@ export default function ImportView() {
                     <td style={{ padding: 8, color: '#94a3b8' }}>{l.email}</td>
                     <td style={{ padding: 8, color: STATUS_COLOR[l.status] || '#cbd5e1' }}>
                       {l.status}{l.skip_reason ? `: ${SKIP_LABELS[l.skip_reason] || l.skip_reason}` : ''}
+                      {l.archived_at && <div style={{ color: '#94a3b8', fontSize: 11 }}>Archived: {String(l.archived_reason || 'off target').replace(/_/g, ' ')}</div>}
                       {l.error && <div style={{ color: '#f87171', fontSize: 11 }}>{l.error}</div>}
                       {l.status === 'failed' && <div style={{ color: '#fbbf24', fontSize: 11 }}>{FAILED_NOTE}</div>}
                     </td>
