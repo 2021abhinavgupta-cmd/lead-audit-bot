@@ -98,6 +98,9 @@ class Deps:
     check_link: object        # sync (url) -> dict | None
     find_email: object        # sync (website) -> str
     sleep: object = asyncio.sleep
+    # sync (company, city) -> instagram url | "". Web search fallback when the
+    # site has no Instagram link (or the listing has no site). None = off.
+    search_handle: object = None
 
 
 def default_deps() -> Deps:
@@ -105,7 +108,7 @@ def default_deps() -> Deps:
     from enrichment.decision_maker import DecisionMaker
     from scrapers.google_maps import GoogleMapsScraper
     from scrapers.social import instagram_web
-    from scrapers.social.discover import find_social_handles
+    from scrapers.social.discover import find_social_handles, search_instagram_handle
 
     maps = GoogleMapsScraper()
     finder = DecisionMaker()
@@ -128,6 +131,7 @@ def default_deps() -> Deps:
         ig_wait_seconds=instagram_web._THROTTLE.seconds_until_free,
         check_link=check_bio_link,
         find_email=email,
+        search_handle=search_instagram_handle,
     )
 
 
@@ -215,10 +219,15 @@ def clean_params(raw: dict) -> tuple[dict, list[str]]:
         min_score = int(raw.get("min_score") or leads.MIN_SEND_SCORE)
     except (TypeError, ValueError):
         min_score = leads.MIN_SEND_SCORE
-    min_score = max(3, min(5, min_score))
+    # The owner's override: add small / low score accounts too and tick "send
+    # anyway" on each (outreach/service._check ignores score, industry list and
+    # company size for a lead with allow_override). Needs a readable profile
+    # still, so the floor is 1.
+    override = raw.get("override") is True
+    min_score = 1 if override else max(3, min(5, min_score))
     params = {
         "niche": niche, "city": city, "industry": industry, "geography": geography,
-        "target": target, "min_score": min_score,
+        "target": target, "min_score": min_score, "override": override,
         "sells_d2c": raw.get("sells_d2c", True) is not False,
         "candidates": max(target, min(MAX_CANDIDATES, target * 4)),
     }
@@ -345,20 +354,34 @@ async def _one(job: Job, deps: Deps, maps_row: dict, n: int) -> None:
                 f"Looks like {leads.ARCHIVE_REASONS.get(off, 'an off target business').lower()}, "
                 "which the brief says not to contact.")
         return
-    if not website:
-        _record(job, row, "skipped", "no_website", "No website on the Google listing, so no Instagram link to follow.")
-        return
-
     job.stage = f"{prefix}: looking for its Instagram"
-    try:
-        handles = await deps.find_handles(website) or {}
-    except Exception as e:  # noqa: BLE001
-        print(f"[FindLeads] handle lookup failed for {website}: {e}")
-        handles = {}
+    handles = {}
+    if website:
+        try:
+            handles = await deps.find_handles(website) or {}
+        except Exception as e:  # noqa: BLE001
+            print(f"[FindLeads] handle lookup failed for {website}: {e}")
+            handles = {}
     handle = leads.normalise_handle(handles.get("instagram") or "")
+    found_by_search = False
+    if not handle and deps.search_handle:
+        # Not on its own site: search the web for "<name> <city> instagram".
+        job.stage = f"{prefix}: searching Google for its Instagram"
+        try:
+            url = await asyncio.to_thread(deps.search_handle, company, p["city"])
+        except Exception as e:  # noqa: BLE001
+            print(f"[FindLeads] instagram search failed for {company}: {e}")
+            url = ""
+        handle = leads.normalise_handle(url or "")
+        found_by_search = bool(handle)
     row["handle"] = handle
     if not handle:
-        _record(job, row, "skipped", "no_instagram", "Its website does not link to an Instagram account.")
+        if not website:
+            _record(job, row, "skipped", "no_website",
+                    "No website on the Google listing, and a search found no Instagram account for it.")
+        else:
+            _record(job, row, "skipped", "no_instagram",
+                    "Its website does not link to an Instagram account, and a search found none.")
         return
     existing = await asyncio.to_thread(service._duplicate, None, handle)
     if existing:
@@ -425,7 +448,7 @@ async def _one(job: Job, deps: Deps, maps_row: dict, n: int) -> None:
 
     job.stage = f"{prefix}: looking for a published email"
     email = _bio_email(profile)
-    if not email:
+    if not email and website:
         email = (await asyncio.to_thread(deps.find_email, website) or "").strip().lower()
     if email and not service._EMAIL_RE.match(email):
         email = ""
@@ -446,6 +469,8 @@ async def _one(job: Job, deps: Deps, maps_row: dict, n: int) -> None:
     }
     if email:
         payload["email"] = email
+    if p.get("override"):
+        payload["allow_override"] = True
     try:
         lead = await asyncio.to_thread(service.create_from_payload, payload)
     except service.FlowError as e:
@@ -458,6 +483,8 @@ async def _one(job: Job, deps: Deps, maps_row: dict, n: int) -> None:
     hint = suggest.suggest_observation(issue_dicts)
     _record(job, row, "added", "added",
             ("Added. " if email else "Added, but no published email was found: add one in Review. ")
+            + ("Instagram found by web search, check it is the right account. " if found_by_search else "")
+            + ("Added with override (send anyway). " if p.get("override") and score["score"] < leads.MIN_SEND_SCORE else "")
             + (f"Top issue: {issue_dicts[0]['label']}." if issue_dicts else "No issues found on the profile."),
             lead_id=lead["id"], score=lead.get("score"), followers=profile.followers, email=email,
             suggestion=hint["text"])

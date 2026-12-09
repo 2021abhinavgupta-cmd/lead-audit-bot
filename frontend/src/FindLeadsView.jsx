@@ -44,6 +44,7 @@ export default function FindLeadsView({ onOpenReview }) {
   const [geography, setGeography] = useState('india');
   const [sellsD2c, setSellsD2c] = useState(true);
   const [sendableOnly, setSendableOnly] = useState(true);
+  const [override, setOverride] = useState(false);
   const [industries, setIndustries] = useState({});
   const [job, setJob] = useState(null);
   const [problem, setProblem] = useState('');
@@ -91,6 +92,7 @@ export default function FindLeadsView({ onOpenReview }) {
       const j = await startFindLeads({
         niche: niche.trim(), city: city.trim(), target: Number(target) || 10,
         industry: industry || undefined, geography, sells_d2c: sellsD2c, min_score: sendableOnly ? 4 : 3,
+        override,
       });
       setJob(j);
     } catch (err) {
@@ -187,6 +189,11 @@ export default function FindLeadsView({ onOpenReview }) {
               <input type="checkbox" checked={sendableOnly} onChange={(e) => setSendableOnly(e.target.checked)}
                 disabled={running} />
               Only add leads good enough to email (score 4 of 5)
+            </label>
+            <label className="fl-check" title="Adds small, low score accounts too and ticks Send anyway on each lead, so they can still be queued and emailed.">
+              <input type="checkbox" checked={override} onChange={(e) => setOverride(e.target.checked)}
+                disabled={running} />
+              <b>Override:</b> also add small or low score accounts and allow sending to them
             </label>
           </div>
         </div>
