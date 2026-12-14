@@ -671,12 +671,7 @@ class BaseSender:
             # No pictures (every outreach cold email): the same plain layout as the
             # follow-up. No agency name or logo header and no empty footer panel
             # (owner and brief: outreach never carries the agency name).
-            plain_html = html_escape(body, quote=False).replace(chr(10), "<br>")
-            themed = (
-                "<div style=\"font-family: -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, "
-                "Arial, sans-serif; max-width: 600px; color: #1a1a1a; line-height: 1.6;\">"
-                f"{plain_html}{pixel}</div>"
-            )
+            themed = themed_email.render_plain(subject, body, pixel=pixel)
 
         if attachments:
             alt.attach(MIMEText(themed, "html", "utf-8"))
@@ -788,14 +783,8 @@ class BaseSender:
         it). Without a PDF the structure is exactly as before."""
         body = self._with_footer(body, to_email)
         message_id = message_id or make_msgid(domain=self._msgid_domain())
-        html_body = html_escape(body, quote=False).replace("\n", "<br>")
         pixel = pixel_html(tracking_id_for(message_id))
-        html_template = f"""
-                <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 600px; color: #1a1a1a; line-height: 1.6;">
-                    {html_body}
-                    {pixel}
-                </div>
-                """
+        html_template = themed_email.render_plain(subject, body, pixel=pixel)
 
         alt = MIMEMultipart("alternative")
         alt.attach(MIMEText(body, "plain", "utf-8"))

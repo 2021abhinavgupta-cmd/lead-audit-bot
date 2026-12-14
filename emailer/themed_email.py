@@ -1,15 +1,24 @@
 """
-The warm-light theme (same palette as the Import designed email) for ordinary
-first-touch emails: the reviewed body text laid out in the theme, with any
-audit screenshots in a panel underneath. Pure function: no network, no DB.
+Outreach email theme, in the audit PDF's colours (reporting/theme.py): a white
+card on off-white, a blue bar with a lime edge on top, navy text. Pure function:
+no network, no DB.
 
 The text the reviewer edited stays the source of truth. This only changes how
 it is drawn, so editing a draft in the dashboard still changes the email.
 The footer is inserted by the sender at FOOTER_MARKER, like the designed email.
+No agency name or logo is drawn: outreach never carries it (owner and brief).
 """
 from html import escape
 
-from importer.email_html import ACCENT, CREAM, FONT, FOOTER_MARKER, INK, PANEL
+from importer.email_html import FONT, FOOTER_MARKER
+
+BLUE = "#1542CC"
+NAVY = "#122542"
+LIME = "#D8F564"
+OFFWHITE = "#EDEDE9"
+ORANGE = "#FF8901"
+WHITE = "#FFFFFF"
+INK = NAVY
 
 IMG_MAX_WIDTH = 520
 
@@ -45,32 +54,54 @@ def _evidence(images: list[tuple[str, str]]) -> str:
         for cid, caption in images
     )
     return (
-        f'<tr><td bgcolor="{CREAM}" style="background-color:{CREAM};padding:4px 40px 24px 40px;">'
+        f'<tr><td bgcolor="{WHITE}" style="background-color:{WHITE};padding:4px 40px 24px 40px;">'
         f'<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr>'
-        f'<td bgcolor="{PANEL}" style="background-color:{PANEL};border-radius:8px;padding:20px 24px;">'
+        f'<td bgcolor="{OFFWHITE}" style="background-color:{OFFWHITE};border-radius:8px;padding:20px 24px;">'
         f'<p style="margin:0;font-family:{FONT};font-size:12px;font-weight:bold;letter-spacing:1px;'
-        f'text-transform:uppercase;color:{ACCENT};">What we saw on your site</p>'
+        f'text-transform:uppercase;color:{ORANGE};">What we saw on your site</p>'
         f'{figures}</td></tr></table></td></tr>'
     )
 
 
-def render(subject: str, body: str, images: list[tuple[str, str]] | None = None,
-           pixel: str = "") -> str:
+def _shell(inner: str, subject: str, pixel: str) -> str:
+    """White card on an off-white page, a blue bar with a lime edge on top."""
     return (
         '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width,initial-scale=1">'
         f'<title>{_e(subject)}</title></head>'
-        f'<body style="margin:0;padding:0;background-color:{CREAM};" bgcolor="{CREAM}">'
+        f'<body style="margin:0;padding:0;background-color:{OFFWHITE};" bgcolor="{OFFWHITE}">'
         f'<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" '
-        f'bgcolor="{CREAM}" style="background-color:{CREAM};"><tr><td align="center">'
+        f'bgcolor="{OFFWHITE}" style="background-color:{OFFWHITE};">'
+        f'<tr><td align="center" style="padding:24px 12px;">'
         f'<table role="presentation" width="600" cellpadding="0" cellspacing="0" border="0" '
-        f'bgcolor="{CREAM}" style="width:600px;max-width:600px;background-color:{CREAM};">'
-        f'<tr><td bgcolor="{CREAM}" style="background-color:{CREAM};padding:32px 40px 8px 40px;">'
-        f'<p style="margin:0 0 18px 0;font-family:{FONT};font-size:12px;font-weight:bold;'
-        f'letter-spacing:1px;text-transform:uppercase;color:{ACCENT};">MMGA</p>'
+        f'bgcolor="{WHITE}" style="width:600px;max-width:600px;background-color:{WHITE};">'
+        f'<tr><td height="8" bgcolor="{BLUE}" style="height:8px;line-height:8px;font-size:0;'
+        f'background-color:{BLUE};">&nbsp;</td></tr>'
+        f'<tr><td height="4" bgcolor="{LIME}" style="height:4px;line-height:4px;font-size:0;'
+        f'background-color:{LIME};">&nbsp;</td></tr>'
+        f'{inner}</table>{pixel}</td></tr></table></body></html>'
+    )
+
+
+def _body_row(body: str) -> str:
+    return (
+        f'<tr><td bgcolor="{WHITE}" style="background-color:{WHITE};padding:32px 40px 24px 40px;">'
         f'{_paragraphs(body)}</td></tr>'
+    )
+
+
+def render_plain(subject: str, body: str, pixel: str = "") -> str:
+    """Picture-free email (cold emails and follow-ups): the reviewed text in the
+    PDF's colours, no header name, no footer panel."""
+    return _shell(_body_row(body), subject, pixel)
+
+
+def render(subject: str, body: str, images: list[tuple[str, str]] | None = None,
+           pixel: str = "") -> str:
+    return _shell(
+        _body_row(body)
         + _evidence(images or [])
-        + f'<tr><td bgcolor="{PANEL}" style="background-color:{PANEL};padding:20px 40px;'
-        f'font-family:{FONT};font-size:12px;line-height:18px;color:{INK};">{FOOTER_MARKER}</td></tr>'
-        f'</table>{pixel}</td></tr></table></body></html>'
+        + f'<tr><td bgcolor="{OFFWHITE}" style="background-color:{OFFWHITE};padding:20px 40px;'
+        f'font-family:{FONT};font-size:12px;line-height:18px;color:{INK};">{FOOTER_MARKER}</td></tr>',
+        subject, pixel,
     )
