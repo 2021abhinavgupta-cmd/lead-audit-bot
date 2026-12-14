@@ -8,6 +8,7 @@ import {
 import { errText } from './apiErrors';
 import OutreachLeadDrawer from './OutreachLeadDrawer.jsx';
 import RepliesPanel, { AnalyticsTable } from './RepliesPanel.jsx';
+import SentPanel from './SentPanel.jsx';
 import { card, btn, solidBtn, input, errorBox, warnBox, okBox, fmtTime, label, useDialog, onRowKey, tourSeen } from './outreachUi';
 import { stageOf, stageCounts, sortForList, SIDE_GROUPS } from './outreachNext';
 import { ProgressStrip, LeadCard, SendCard, Tour } from './OutreachGuide.jsx';
@@ -59,7 +60,8 @@ function DialogFrame({ label: name, onClose, children }) {
 
 const TAB_TITLES = {
   leads: ['Review & send', 'Four steps: find the lead, check it, read its emails, send. Open a lead to see its next step. The follow-up goes by itself 4 days later, only if there is no reply.'],
-  replies: ['Replies', 'Everyone who answered an outreach email. Tag each one so the hot leads do not get lost.'],
+  sent: ['Sent & follow-ups', 'Every email that went out: day 1, the follow-up 4 days later, and who replied. Click a row to open the lead.'],
+  replies: ['Replies','Everyone who answered an outreach email. Tag each one so the hot leads do not get lost.'],
   analytics: ['Results', 'One row per week: emails sent, replies and positive replies.'],
 };
 
@@ -336,7 +338,7 @@ export default function OutreachView({ unreadReplies = 0, onUnreadChange, initia
       {message && <div style={errorBox}>{message}</div>}
 
       <div role="tablist" aria-label="Outreach sections" style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-        {[['leads', 'Leads'], ['replies', unreadReplies ? `Replies (${unreadReplies} new)` : 'Replies'], ['analytics', 'Analytics']].map(([key, text]) => (
+        {[['leads', 'Leads'], ['sent', 'Sent & follow-ups'], ['replies', unreadReplies ? `Replies (${unreadReplies} new)` : 'Replies'], ['analytics', 'Analytics']].map(([key, text]) => (
           <button key={key} type="button" role="tab" aria-selected={tab === key} onClick={() => setTab(key)}
             style={{ ...btn('#2563eb'), ...(tab === key ? { background: '#2563eb', color: '#fff' } : {}) }}>{text}</button>
         ))}
@@ -350,6 +352,7 @@ export default function OutreachView({ unreadReplies = 0, onUnreadChange, initia
         </div>
       )}
 
+      {tab === 'sent' && <SentPanel onOpenLead={setOpenId} />}
       {tab === 'replies' && <RepliesPanel onUnreadChange={onUnreadChange} />}
       {tab === 'analytics' && <AnalyticsTable />}
 

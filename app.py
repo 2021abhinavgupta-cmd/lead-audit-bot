@@ -4389,6 +4389,24 @@ async def list_outreach_replies(
             "tags": _reply_tags()}
 
 
+@app.get("/api/outreach/sent")
+async def list_outreach_sent(
+    filter: str = "all",
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    _auth: None = Depends(require_api_key),
+    _rl: None = Depends(OUTREACH_REPLIES_RATE_LIMIT),
+):
+    """Everyone whose day 1 email went out, newest first, with the day 1 and
+    follow-up subjects and times, when the follow-up is due, and whether they
+    replied. filter: all, awaiting, followup_sent or replied. Read only."""
+    if filter not in db.SENT_FILTERS:
+        raise HTTPException(status_code=422, detail={
+            "message": f"Unknown filter. Use one of: {', '.join(db.SENT_FILTERS)}.", "code": "unknown_filter"})
+    rows, total = await asyncio.to_thread(db.list_sent_outreach, filter, limit=limit, offset=offset)
+    return {"sent": rows, "total": total, "limit": limit, "offset": offset}
+
+
 @app.post("/api/outreach/replies/tag")
 async def tag_outreach_reply(
     req: ReplyTagRequest,

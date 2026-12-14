@@ -114,7 +114,8 @@ export const archiveOffTarget = (items) => axios.post(`${BASE}/archive-off-targe
   .then((r) => r.data);
 
 // Replies inbox (genuine replies only). { replies, total, limit, offset, unread, tags }
-export const listReplies = (params = {}) => axios.get(`${BASE}/replies`, { params }).then((r) => r.data);
+export const listSent = (params = {}) => axios.get(`${BASE}/sent`, { params }).then((r) => r.data);
+export const listReplies =(params = {}) => axios.get(`${BASE}/replies`, { params }).then((r) => r.data);
 // { reply, suppressed, leads_unsubscribed }; tag '' clears it.
 export const tagReply = (id, tag) => axios.post(`${BASE}/replies/tag`, { id, tag }).then((r) => r.data);
 export const markRepliesSeen = (ids) => axios.post(`${BASE}/replies/seen`, { ids }).then((r) => r.data);

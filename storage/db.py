@@ -1092,6 +1092,44 @@ def list_reply_inbox(filter: str = "all", *, limit: int | None = None, offset: i
     return _inbox_rows(where, params, limit=limit, offset=offset)
 
 
+SENT_FILTERS = ("all", "awaiting", "followup_sent", "replied")
+
+
+def list_sent_outreach(filter: str = "all", *, limit: int = 50, offset: int = 0) -> tuple[list[dict], int]:
+    """The Sent page: every outreach lead whose day 1 went out, newest first,
+    with both touches (subject and time from History), the follow-up due time,
+    and whether the person replied. Returns (rows, total). filter: all,
+    awaiting (day 1 sent, follow-up not yet), followup_sent, replied; anything
+    else raises ValueError. Read only."""
+    if filter not in SENT_FILTERS:
+        raise ValueError(f"unknown sent filter {filter!r}")
+    where = {
+        "all": "",
+        "awaiting": " AND ol.touch2_sent_at IS NULL AND ol.replied_at IS NULL",
+        "followup_sent": " AND ol.touch2_sent_at IS NOT NULL",
+        "replied": " AND ol.replied_at IS NOT NULL",
+    }[filter]
+    init_db()
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    try:
+        total = conn.execute(
+            "SELECT COUNT(*) FROM outreach_leads ol WHERE ol.touch1_sent_at IS NOT NULL" + where).fetchone()[0]
+        rows = [dict(r) for r in conn.execute(
+            "SELECT ol.id, ol.company, ol.email, ol.status, ol.inactive_reason, ol.replied_at, "
+            "ol.touch1_sent_at, ol.touch2_due_at, ol.touch2_sent_at, "
+            "h1.subject AS subject_1, h2.subject AS subject_2 "
+            "FROM outreach_leads ol "
+            "LEFT JOIN email_history h1 ON h1.id = ol.touch1_history_id "
+            "LEFT JOIN email_history h2 ON h2.id = ol.touch2_history_id "
+            "WHERE ol.touch1_sent_at IS NOT NULL" + where +
+            " ORDER BY ol.touch1_sent_at DESC, ol.id DESC LIMIT ? OFFSET ?",
+            (int(limit), max(0, int(offset))))]
+        return rows, total
+    finally:
+        conn.close()
+
+
 def count_reply_inbox(filter: str = "all") -> int:
     """How many inbox rows `filter` matches (for paging)."""
     where, params = _filter_clause(filter)
