@@ -526,7 +526,8 @@ def _fit_finding(issue: dict, shots: list[dict]) -> dict:
     col = (_FP_CONTENT_MM - _FP_GAP_MM) / 2
     for body, tpt in ((15, 34), (14, 31.7), (13, 29), (12, 27), (11, 25), (10.5, 24)):
         title_h = _text_mm(title, 165, tpt, em=0.55, leading=1.1) + 8.5
-        left = _card_mm(found, col, body) + _card_mm(why, col, body) + _FP_GAP_MM
+        # one card with two sections: one set of padding, plus a divider and one more heading
+        left = _card_mm(found, col, body) + _card_mm(why, col, body) - 12 + 9
         right = _card_mm(fix, col, body)
         text_h = max(left, right)
         room = _FP_BUDGET_MM - _FP_HEAD_MM - title_h - text_h - _FP_GAP_MM

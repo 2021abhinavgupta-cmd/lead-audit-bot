@@ -78,7 +78,7 @@ def _check(issues_sizes):
     assert fps, "no finding pages"
     for p in fps:
         assert not p["bad"], p
-        assert p["left"] == 2 and p["right"] == 1, p      # problem + effect left, fix right
+        assert p["left"] == 1 and p["right"] == 1, p      # problem + effect in ONE card on the left, fix right
     return fps
 
 

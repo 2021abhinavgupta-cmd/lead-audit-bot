@@ -380,6 +380,7 @@ FINDING_PAGE_CSS = f"""
   border-radius:4.2mm; padding:3.2mm; box-shadow:0 0.8mm 3mm rgba(18,37,66,.10); }}
 .fp figure.shotwide img {{ flex:1 1 0; min-height:0; width:100%; object-fit:contain; border-radius:2mm; box-shadow:none; }}
 .fp figure.shotwide figcaption {{ flex:none; margin-top:2mm; font-size:10.4pt; color:{NAVY}; text-align:left; }}
+.fp .card.pair .sec + .sec {{ margin-top:4.5mm; padding-top:4.5mm; border-top:0.3mm solid rgba(18,37,66,.12); }}
 .fp .card ul.pts {{ list-style:none; margin:0; padding:0; }}
 .fp .card ul.pts li {{ position:relative; padding-left:5mm; margin:0 0 2.2mm; font-size:var(--bsize, 13pt); line-height:1.42;
   color:{NAVY}; text-align:justify; text-justify:inter-word; hyphens:auto; -webkit-hyphens:auto; text-wrap:pretty; }}
@@ -435,6 +436,16 @@ def _card(kind: str, heading: str, text: str, *, wide: bool = False) -> str:
             f'<ul class="pts">{items}</ul></div>')
 
 
+def _card_pair(first: tuple[str, str, str], second: tuple[str, str, str]) -> str:
+    """One card holding two headed sections ((kind, heading, text) each): the
+    problem and how it affects the business read as one thought."""
+    def section(kind: str, heading: str, text: str) -> str:
+        items = "".join(f"<li>{_highlight(pt)}</li>" for pt in bullet_points(text))
+        return (f'<div class="sec"><h4><span class="ic">{_ICONS[kind]}</span>{escape(heading)}</h4>'
+                f'<ul class="pts">{items}</ul></div>')
+    return f'<div class="card pair">{section(*first)}{section(*second)}</div>'
+
+
 def _figure(src: str, caption: str, cls: str) -> str:
     cap = f'<figcaption class="cap">{escape(caption)}</figcaption>' if caption else ""
     return f'<figure class="{cls}" style="margin:0"><img src="{src}" alt="">{cap}</figure>'
@@ -452,7 +463,7 @@ def finding_page(*, number: int, impact: str, tag: str, title: str, found: str, 
     """One finding on its own page in the card layout. shot / extras: {"src": data URI
     (already checked by the caller), "caption": text}. Sizes and the column split
     (cols, sized to the screenshot's shape) come from the caller's fit."""
-    left = _card("found", "The problem", found) + _card("why", "How it affects you", why)
+    left = _card_pair(("found", "The problem", found), ("why", "How it affects you", why))
     right = _card("do", "The fix", fix)
     grids = f'<div class="grid2"><div class="colL">{left}</div><div class="colR">{right}</div></div>'
     if shot:
