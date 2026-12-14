@@ -4086,7 +4086,8 @@ async def get_outreach_lead(
     """The lead and every reason it cannot be queued today (empty = it can)."""
     lead = await _outreach_lead_or_404(lead_id)
     blockers = await _outreach_call(outreach_service.queue_blockers, lead_id, _outreach_today())
-    return {"lead": lead, "blockers": blockers}
+    warnings = await _outreach_call(outreach_service.audit_warnings, lead_id)
+    return {"lead": lead, "blockers": blockers, "warnings": warnings}
 
 
 @app.patch("/api/outreach/leads/{lead_id}")

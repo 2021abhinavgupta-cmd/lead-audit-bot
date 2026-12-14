@@ -142,6 +142,7 @@ function EmailCard({ title, when, to, subject, body, attachment }) {
 export default function OutreachLeadDrawer({ leadId, meta, onClose, onChanged, onOpenReplies, onChooseForSend }) {
   const [lead, setLead] = useState(null);
   const [blockers, setBlockers] = useState([]);
+  const [warnings, setWarnings] = useState([]);
   const [audits, setAudits] = useState(null);
   const [sending, setSending] = useState(null);
   const [fields, setFields] = useState(null);
@@ -172,6 +173,7 @@ export default function OutreachLeadDrawer({ leadId, meta, onClose, onChanged, o
       }
       setLead(data.lead);
       setBlockers(data.blockers || []);
+      setWarnings(data.warnings || []);
       setFields(fieldsFrom(data.lead));
       setAudits(audit);
     } catch (err) {
@@ -665,6 +667,7 @@ Its audit and screenshots go too. This cannot be undone. (Only leads that were n
               </button>
             </div>
             {blockers.length > 0 && <div style={small}>Not possible yet: see "What happens next" at the top for why.</div>}
+            {warnings.map((w) => <div key={w} style={{ ...small, color: '#9a5b00' }}>Heads up: {w}</div>)}
           </div>
         )}
         {lead.status === 'queued' && (

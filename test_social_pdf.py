@@ -152,9 +152,9 @@ def test_long_has_a_card_with_fix_text_for_every_issue(seen):
     assert "<title>Instagram audit for Acme Co</title>" in html
     assert "Instagram audit" in text and "A free review for" in text and "Acme Co" in text
     assert "@acme.cakes" in text and "3 November 2026" in text
-    assert text.count("What we found") == len(ISSUES)
-    assert text.count("Why it matters") == len(ISSUES)
-    assert text.count("What we would do") == len(ISSUES)
+    assert text.count("The problem") == len(ISSUES)
+    assert text.count("How it affects you") == len(ISSUES)
+    assert text.count("The fix") == len(ISSUES)
     for issue in ISSUES:
         assert issue["detail"] in text
         assert social_pdf.fix_for(issue["label"]) in text

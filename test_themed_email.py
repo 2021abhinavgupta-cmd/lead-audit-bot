@@ -33,7 +33,7 @@ def _img(tmp_path, name):
 def test_the_html_uses_the_theme_and_the_reviewed_text(monkeypatch):
     monkeypatch.setattr(config, "MAILING_ADDRESS", "")
     plain, html = _parts(_sender()._build_initial_message("a@b.com", "Subj", BODY, "<m@x>"))
-    assert CREAM in html and ACCENT in html
+    assert CREAM not in html     # a picture-free email is plain text in a div: no MMGA header (owner, 2026-11-23)
     assert "Your contact page hides your phone number." in html
     assert "It costs calls." in html and "<br>" in html     # single newline stays a line break
     assert plain == BODY                                     # text part unchanged

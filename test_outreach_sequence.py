@@ -348,7 +348,7 @@ async def test_no_stored_copy_and_old_audit_marks_failed(env, monkeypatch):
     monkeypatch.setattr(config, "OUTREACH_AUDIT_MAX_AGE_DAYS", 1)
     conn = sqlite3.connect(db.DB_PATH)
     conn.execute("UPDATE outreach_audits SET audited_on = ? WHERE lead_id = ?",
-                 ((_today() - timedelta(days=20)).isoformat(), lead["id"]))
+                 ((DUE_NOW.date() - timedelta(days=20)).isoformat(), lead["id"]))
     conn.commit()
     conn.close()
     sender = MimeSender()

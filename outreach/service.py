@@ -184,6 +184,21 @@ def _duplicate_error(existing: dict) -> FlowError:
 
 # ---------------------------------------------------------------- scoring
 
+def audit_warnings(lead_id: int) -> list[str]:
+    """Things that do not stop a send but leave a gap in the PDF: a finding
+    without its marked screenshot gets a page with nothing to look at."""
+    manual = _manual_audit(lead_id)
+    if not manual:
+        return []
+    shot_for = {s.get("finding") for s in manual.get("screenshots") or [] if isinstance(s, dict)}
+    out = []
+    for n, f in enumerate(manual.get("findings") or [], 1):
+        if isinstance(f, dict) and n not in shot_for:
+            out.append(f"Finding {n} ({f.get('label') or 'untitled'}) has no marked screenshot, so its PDF page has a gap. "
+                       "Run Audit with Claude again or add one under Screenshots.")
+    return out
+
+
 def _manual_audit(lead_id: int) -> dict | None:
     return audits.get_audits(lead_id)["manual"]
 
@@ -724,7 +739,21 @@ def _pdf_data(lead: dict, manual: dict) -> dict:
             "issues": issues, "timestamp": str(manual.get("audited_on") or "")}
     if more:
         data["more_shots"] = more
+    site = _demo_site_url(lead.get("id"))
+    if site:
+        data["site_url"] = site
     return data
+
+
+def _demo_site_url(lead_id) -> str:
+    """The public link of the concept website built for this lead, if one was
+    published: one line in data/demo-sites/<lead id>.url (https only)."""
+    try:
+        with open(os.path.join("data", "demo-sites", f"{int(lead_id)}.url"), encoding="utf-8") as fh:
+            url = fh.read().strip()
+    except (OSError, TypeError, ValueError):
+        return ""
+    return url if url.startswith("https://") and " " not in url else ""
 
 
 def _prepare(lead_id: int, today: date) -> dict:

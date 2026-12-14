@@ -152,7 +152,7 @@ def test_instagram_page_numbers_continue_from_the_website_pages(env):
         job_id = _report_job(env)
         assert c.post("/api/combined-pdf", json=combined_body(job_id)).status_code == 200
     html = env["social_html"][0]
-    numbers = [int(n) for n in re.findall(r'class="footer"><span>[^<]*</span><span>(\d+)</span>', html)]
+    numbers = [int(n) for n in re.findall(r'class="footer"><span>[^<]*</span>(?:<span class="rule"></span>)?<span>(\d+)</span>', html)]
     # the website part has WEBSITE_PAGES pages, so the Instagram cover is the next one
     # and the first numbered Instagram page is the one after it
     assert numbers[0] == WEBSITE_PAGES + 2

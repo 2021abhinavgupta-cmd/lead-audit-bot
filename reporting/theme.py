@@ -140,6 +140,11 @@ p {{ font-size:13pt; line-height:1.5; margin:0 0 4.2mm; }}
 .first b {{ display:block; font-size:16.25pt; line-height:1.3; margin-bottom:1mm; }}
 .tight .first li {{ font-size:11.5pt; padding-bottom:4.2mm; }} .tight .first b {{ font-size:13pt; }}
 .app li {{ font-size:13pt; line-height:1.45; margin-bottom:3mm; }}
+.sitebox {{ display:block; margin-top:8.5mm; border:0.5mm solid {LIME}; border-radius:4.2mm; padding:6.35mm 8mm;
+  color:#fff; text-decoration:none; }}
+.sitebox span {{ display:block; font-size:10.4pt; font-weight:bold; letter-spacing:2px; text-transform:uppercase; color:{LIME}; }}
+.sitebox b {{ display:block; font-size:16.25pt; margin:2mm 0; }}
+.sitebox i {{ display:block; font-style:normal; font-size:13pt; color:{LIME}; text-decoration:underline; word-break:break-all; }}
 .cta {{ background:{LIME}; color:{NAVY}; border-radius:4.2mm; padding:8.5mm 10mm; margin-top:8.5mm; }}
 .cta p {{ color:{NAVY}; font-size:14.5pt; margin:0 0 2.1mm; }} .cta h2 {{ color:{NAVY}; margin:0 0 3mm; font-size:31.7pt; }}
 
@@ -301,7 +306,8 @@ def cta_text(contact_email: str) -> str:
             "No call needed.")
 
 
-def closing_page(steps: list[tuple[str, str]], *, contact_email: str, number: int, sign: str = "") -> str:
+def closing_page(steps: list[tuple[str, str]], *, contact_email: str, number: int, sign: str = "",
+                 site_url: str = "") -> str:
     """The blue last page: 'What we'd do first' as 01/02/03, and the lime box held
     at the bottom of the page. Long fixes get smaller type, and past that the
     titles only (each fix is on its finding's page anyway)."""
@@ -312,11 +318,16 @@ def closing_page(steps: list[tuple[str, str]], *, contact_email: str, number: in
     else:
         tight = total > 480
     tight_cls = ' class="tight"' if tight else ""
+    site = ""
+    if site_url.startswith("https://"):
+        shown = escape(site_url.split("://", 1)[1].rstrip("/"))
+        site = (f'<a class="sitebox" href="{escape(site_url, quote=True)}"><span>See how it could look</span>'
+                f'<b>We built a small concept site with these fixes</b><i>{shown}</i></a>')
     return page(
         '<div style="display:flex;flex-direction:column;height:100%">'
         "<p class=\"kicker\">Where to start</p><h1>What we'd do first</h1>"
         + f'<div{tight_cls} style="margin-top:4.2mm">' + first_list(steps) + "</div>"
-        + '<div class="cta" style="margin-top:auto;margin-bottom:6.35mm"><h2>Want us to do it?</h2>'
+        + site + '<div class="cta" style="margin-top:auto;margin-bottom:6.35mm"><h2>Want us to do it?</h2>'
         + f'<p>{cta_text(contact_email)}</p>{sign_html}</div></div>'
         + footer(BRAND_LINE, number), dark=True)
 
@@ -362,7 +373,19 @@ FINDING_PAGE_CSS = f"""
 .fp .card h4 .ic svg circle[fill="currentColor"] {{ fill:{ORANGE}; }}
 .fp .card p {{ font-size:var(--bsize, 13pt); line-height:1.45; margin:0; color:{NAVY}; }}
 .fp .card.wide p {{ font-size:calc(var(--bsize, 13pt) * 1.12); }}
-.fp .card p b.hl {{ color:{ORANGE}; }}
+.fp .card p b.hl, .fp .card li b.hl {{ color:{ORANGE}; }}
+.fp .grid2 {{ display:grid; grid-template-columns:1fr 1fr; gap:5mm; align-items:start; }}
+.fp .colL {{ display:flex; flex-direction:column; gap:5mm; }}
+.fp figure.shotwide {{ margin:5mm 0 0; flex:1 1 0; min-height:38mm; display:flex; flex-direction:column; background:#fff;
+  border-radius:4.2mm; padding:3.2mm; box-shadow:0 0.8mm 3mm rgba(18,37,66,.10); }}
+.fp figure.shotwide img {{ flex:1 1 0; min-height:0; width:100%; object-fit:contain; border-radius:2mm; box-shadow:none; }}
+.fp figure.shotwide figcaption {{ flex:none; margin-top:2mm; font-size:10.4pt; color:{NAVY}; text-align:left; }}
+.fp .card ul.pts {{ list-style:none; margin:0; padding:0; }}
+.fp .card ul.pts li {{ position:relative; padding-left:5mm; margin:0 0 2.2mm; font-size:var(--bsize, 13pt); line-height:1.42;
+  color:{NAVY}; text-align:justify; text-justify:inter-word; hyphens:auto; -webkit-hyphens:auto; text-wrap:pretty; }}
+.fp .card ul.pts li:last-child {{ margin-bottom:0; }}
+.fp .card ul.pts li:before {{ content:""; position:absolute; left:0; top:.52em; width:2mm; height:2mm; border-radius:50%; background:{ORANGE}; }}
+.fp .card.wide ul.pts li {{ font-size:calc(var(--bsize, 13pt) * 1.08); }}
 .fp .shotcard {{ background:#fff; border-radius:4.2mm; padding:3.2mm; box-shadow:0 0.8mm 3mm rgba(18,37,66,.10);
                  display:flex; flex-direction:column; justify-content:center; }}
 .fp .shotcard img {{ width:100%; height:auto; max-height:var(--shoth, 90mm); object-fit:contain;
@@ -384,9 +407,32 @@ def _highlight(text: str) -> str:
     return _NUM_RE.sub(lambda m: f'<b class="hl">{m.group(0)}</b>', escape(text or "", quote=False))
 
 
+_SENT_RE = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9])")
+MAX_POINTS = 3
+
+
+def bullet_points(text: str) -> list[str]:
+    """Split a finding's text into short points: one per sentence, a long
+    sentence at its first ';' or ', then', at most MAX_POINTS."""
+    pts: list[str] = []
+    for sent in _SENT_RE.split((text or "").strip()):
+        sent = sent.strip()
+        if not sent:
+            continue
+        if len(sent) > 120:
+            m = re.search(r"; |, then | and then ", sent)
+            if m and 30 < m.start() < len(sent) - 25:
+                a, b = sent[:m.start()], sent[m.end():]
+                pts += [a.strip().rstrip(",;") + ".", b[:1].upper() + b[1:]]
+                continue
+        pts.append(sent)
+    return pts[:MAX_POINTS] or [text.strip()]
+
+
 def _card(kind: str, heading: str, text: str, *, wide: bool = False) -> str:
+    items = "".join(f"<li>{_highlight(pt)}</li>" for pt in bullet_points(text))
     return (f'<div class="card{" wide" if wide else ""}"><h4><span class="ic">{_ICONS[kind]}</span>{escape(heading)}</h4>'
-            f'<p>{_highlight(text)}</p></div>')
+            f'<ul class="pts">{items}</ul></div>')
 
 
 def _figure(src: str, caption: str, cls: str) -> str:
@@ -406,18 +452,11 @@ def finding_page(*, number: int, impact: str, tag: str, title: str, found: str, 
     """One finding on its own page in the card layout. shot / extras: {"src": data URI
     (already checked by the caller), "caption": text}. Sizes and the column split
     (cols, sized to the screenshot's shape) come from the caller's fit."""
-    why_do = _card("why", "Why it matters", why) + _card("do", "What we would do", fix)
-    if shot and layout == "portrait":
-        # a tall phone capture: the screenshot down the left, the three cards stacked on the right
-        grids = (f'<div class="grid portrait">{_figure(shot["src"], shot.get("caption") or "", "shotcard")}'
-                 f'{_card("found", "What we found", found)}{why_do}</div>')
-    else:
-        if shot:
-            row1 = (_figure(shot["src"], shot.get("caption") or "", "shotcard")
-                    + _card("found", "What we found", found))
-        else:
-            row1 = _card("found", "What we found", found, wide=True)
-        grids = f'<div class="grid">{row1}</div><div class="grid halves">{why_do}</div>'
+    left = _card("found", "The problem", found) + _card("why", "How it affects you", why)
+    right = _card("do", "The fix", fix)
+    grids = f'<div class="grid2"><div class="colL">{left}</div><div class="colR">{right}</div></div>'
+    if shot:
+        grids += _figure(shot["src"], shot.get("caption") or "", "shotwide")
     strip = ""
     if extras:
         strip = '<div class="strip">' + "".join(_figure(e["src"], e.get("caption") or "", "x") for e in extras) + "</div>"

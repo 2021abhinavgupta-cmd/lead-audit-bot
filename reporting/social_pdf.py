@@ -500,7 +500,8 @@ def _text_mm(text: str, width_mm: float, pt: float, *, em: float = 0.5, leading:
 
 
 def _card_mm(text: str, width_mm: float, pt: float) -> float:
-    return 12 + 10 + _text_mm(text, width_mm - 13, pt)
+    pts = theme.bullet_points(text)
+    return 12 + 10 + sum(_text_mm(p, width_mm - 15, pt) + 2.2 for p in pts)
 
 
 def _split_for(aspect: float) -> tuple[str, float]:
@@ -515,51 +516,33 @@ def _split_for(aspect: float) -> tuple[str, float]:
 
 
 def _fit_finding(issue: dict, shots: list[dict]) -> dict:
-    """Text sizes, the column split and screenshot places for one finding page:
-    the largest type that fits (13 pt is the floor for the first tries, because
-    the PDF is mostly read on a phone)."""
+    """Text size and screenshot height for one finding page: problem and effect
+    stacked on the left, the fix on the right, the marked screenshot full width
+    underneath. The largest type that still leaves the screenshot at least
+    55 mm tall (13 pt is the floor for the first tries: the PDF is read on a phone)."""
     found, why, fix = issue.get("detail") or "", why_text(issue), fix_text(issue)
-    usable = _FP_CONTENT_MM - _FP_GAP_MM
-    half = usable / 2
     title = issue.get("label") or ""
     first, rest = (shots[0], shots[1:]) if shots else (None, [])
-    cols, share = _split_for(first["aspect"]) if first else ("1fr 1fr", 0.5)
-    shot_w, text_w = usable * share, usable * (1 - share)
-    portrait = bool(first) and cols == "4fr 8fr"
-    for extras_here in ([True, False] if rest else [False]):
-        for body, tpt, max_shot in ((15, 34, 120), (14, 31.7, 100), (13, 29, 88), (12, 27, 70), (11, 25, 56)):
-            title_h = _text_mm(title, 165, tpt, em=0.55, leading=1.1) + 8.5
-            if portrait:
-                natural = (shot_w - 6.4) / first["aspect"]
-                cap = _text_mm(first["caption"], shot_w - 8, 10.4, leading=1.4) + 2 if first["caption"] else 0
-                stack = (_card_mm(found, text_w, body) + _card_mm(why, text_w, body)
-                         + _card_mm(fix, text_w, body) + 2 * _FP_GAP_MM)
-                total = _FP_HEAD_MM + title_h + max(min(max_shot, natural) + 6.4 + cap, stack)
-                if extras_here and rest:
-                    total += _FP_GAP_MM + 44 + 6.4 + 10
-                if total <= _FP_BUDGET_MM:
-                    return {"shot": first, "extras": rest if extras_here else [], "later": [] if extras_here else rest,
-                            "body_pt": body, "title_pt": tpt, "shot_mm": round(max_shot, 1), "cols": cols,
-                            "layout": "portrait"}
-                continue
-            if first:
-                natural = (shot_w - 6.4) / first["aspect"]
-                shot_h = min(max_shot, natural)
-                cap = _text_mm(first["caption"], shot_w - 8, 10.4, leading=1.4) + 2 if first["caption"] else 0
-                row1 = max(shot_h + 6.4 + cap, _card_mm(found, text_w, body))
-            else:
-                row1 = _card_mm(found, _FP_CONTENT_MM, body * 1.12)
-            row2 = max(_card_mm(why, half, body), _card_mm(fix, half, body))
-            total = _FP_HEAD_MM + title_h + row1 + _FP_GAP_MM + row2
-            if extras_here and rest:
-                total += _FP_GAP_MM + 44 + 6.4 + 10
-            if total <= _FP_BUDGET_MM:
-                return {"shot": first, "extras": rest if extras_here else [], "later": [] if extras_here else rest,
-                        "body_pt": body, "title_pt": tpt, "shot_mm": round(max_shot, 1), "cols": cols,
-                        "layout": "split"}
+    col = (_FP_CONTENT_MM - _FP_GAP_MM) / 2
+    for body, tpt in ((15, 34), (14, 31.7), (13, 29), (12, 27), (11, 25), (10.5, 24)):
+        title_h = _text_mm(title, 165, tpt, em=0.55, leading=1.1) + 8.5
+        left = _card_mm(found, col, body) + _card_mm(why, col, body) + _FP_GAP_MM
+        right = _card_mm(fix, col, body)
+        text_h = max(left, right)
+        room = _FP_BUDGET_MM - _FP_HEAD_MM - title_h - text_h - _FP_GAP_MM
+        if first:
+            cap = _text_mm(first["caption"], _FP_CONTENT_MM - 8, 10.4, leading=1.4) + 2 if first["caption"] else 0
+            natural = (_FP_CONTENT_MM - 6.4) / first["aspect"]
+            shot_h = min(natural, room - 6.4 - cap)
+            if shot_h >= 55 or (shot_h >= 40 and body <= 11):
+                return {"shot": first, "extras": [], "later": rest, "body_pt": body, "title_pt": tpt,
+                        "shot_mm": round(shot_h, 1), "cols": "1fr 1fr", "layout": "stack"}
+        elif room >= 0:
+            return {"shot": None, "extras": [], "later": rest, "body_pt": body, "title_pt": tpt,
+                    "shot_mm": 56, "cols": "1fr 1fr", "layout": "stack"}
     # Very long text: the cards alone at the smallest size, every screenshot on the next page.
-    return {"shot": None, "extras": [], "later": shots, "body_pt": 10.5, "title_pt": 24, "shot_mm": 56, "cols": "1fr 1fr",
-            "layout": "split"}
+    return {"shot": None, "extras": [], "later": shots, "body_pt": 10.5, "title_pt": 24, "shot_mm": 56,
+            "cols": "1fr 1fr", "layout": "stack"}
 
 
 def _fit_summary(steps: list[tuple[str, str]], lead: str, n_lines: int) -> tuple[list[tuple[str, str]], bool]:
@@ -665,6 +648,7 @@ def build_long_html(data: dict, *, sender_name: str = "", sender_email: str = ""
         n += 1
 
     pages.append(theme.closing_page(top, contact_email=(sender_email or "").strip(), number=n,
-                                    sign=(sender_name or "").strip()))
+                                    sign=(sender_name or "").strip(),
+                                    site_url=(data.get("site_url") or "").strip()))
     return theme.document(f"{platform} audit for {company}", pages,
                           extra_css=_LONG_CSS + theme.FINDING_PAGE_CSS + (_SHOT_CSS if any_shots else ""))

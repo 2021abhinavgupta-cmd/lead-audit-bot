@@ -176,8 +176,8 @@ def test_queue_puts_each_screenshot_under_its_finding_and_none_in_the_day1_email
     gift = html.index("The old gift page link")
     contact = html.index("The phone line in the bio stops halfway")
     reel = html.index("A reel from another account")
-    # each screenshot sits in its finding's card (left of the finding's text), findings in order
-    assert gift < first < contact < reel < html.index("More evidence") < html.index("The full profile")
+    # each screenshot sits on its finding's page under the text, findings in order
+    assert first < gift < contact < reel < html.index("More evidence") < html.index("The full profile")
     lead = store.get_lead(lead_id)
     for text in (lead["body_1"], lead["subject_1"], lead["body_2"]):
         assert "data:image" not in text and "<img" not in text

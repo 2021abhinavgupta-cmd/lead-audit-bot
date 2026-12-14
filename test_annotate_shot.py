@@ -9,7 +9,8 @@ import pytest
 from PIL import Image
 
 ROOT = Path(__file__).resolve().parent
-RED = (0xE1, 0x1D, 0x48)
+RED = (0xF0, 0x8A, 0x1C)
+BLUE = (0x15, 0x42, 0xCC)
 
 
 def _mod():
@@ -50,7 +51,7 @@ def test_box_arrow_and_label_draw_red_pixels(work):
         assert _close(im.getpixel((110, 80)), (255, 255, 255))  # inside stays clear
         assert _close(im.getpixel((250, 200)), RED)      # on the arrow shaft
         chip = [im.getpixel((x, y)) for x in range(60, 120) for y in range(200, 220)]
-        assert any(_close(p, RED) for p in chip) and any(_close(p, (255, 255, 255), 40) for p in chip)
+        assert any(_close(p, BLUE) for p in chip) and any(_close(p, (255, 255, 255), 40) for p in chip)
     assert src.read_bytes() != out.read_bytes()
 
 
@@ -59,7 +60,7 @@ def test_label_also_takes_the_at_word_form(work):
     _white(src)
     assert _mod().main([str(src), str(out), "--label", "Contact line", "at", "20,20"]) == 0
     with Image.open(out) as im:
-        assert any(_close(im.convert("RGB").getpixel((x, 25)), RED) for x in range(20, 60))
+        assert any(_close(im.convert("RGB").getpixel((x, 25)), BLUE) for x in range(20, 60))
 
 
 def test_refuses_paths_outside_data(work, tmp_path):
@@ -105,3 +106,14 @@ def test_label_with_digits_is_refused_because_it_is_not_copy_checked(work):
     assert mod.main([str(src), str(work / "o.png"), "--label", "Long posting gap", "--at", "1,1"]) == 0
     prompt = (ROOT / "deploy" / "weekly-outreach-prompt.md").read_text(encoding="utf-8")
     assert "no digits" in prompt
+
+
+def test_a_box_gets_the_cursor_and_the_marked_by_mmga_pill(work):
+    src, out = work / "in.png", work / "out.png"
+    _white(src)
+    assert _mod().main([str(src), str(out), "--box", "40,40,120,80"]) == 0
+    with Image.open(out) as im:
+        px = im.convert("RGB")
+        blues = sum(1 for x in range(0, px.width) for y in range(0, px.height) if _close(px.getpixel((x, y)), BLUE, 6))
+        limes = sum(1 for x in range(0, px.width) for y in range(0, px.height) if _close(px.getpixel((x, y)), (0xD8, 0xF5, 0x64), 6))
+    assert blues > 200 and limes > 20      # the blue pill and the lime cursor / pill outline
